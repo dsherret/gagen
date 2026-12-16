@@ -744,6 +744,46 @@ jobs:
   );
 });
 
+Deno.test("an artifact uses separate upload and download versions", () => {
+  setup();
+  const dist = artifact("dist", { version: { upload: "v7", download: "v8" } });
+
+  assertEquals(
+    workflow({
+      name: "test",
+      on: {},
+      jobs: [
+        job("build", {
+          runsOn: "ubuntu-latest",
+          steps: [dist.upload({ path: "out" })],
+        }),
+        job("test", { runsOn: "ubuntu-latest", steps: [dist.download()] }),
+      ],
+    }).toYamlString(),
+    `name: test
+on: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upload artifact dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: out
+  test:
+    needs:
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+`,
+  );
+});
+
 Deno.test("a download needs every job that uploads the artifact", () => {
   setup();
   const dist = artifact("dist");

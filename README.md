@@ -764,3 +764,12 @@ const buildOutput = artifact("build-output", {
   retentionDays: 5,
 });
 ```
+
+When the upload and download actions are on different versions, pass them
+separately:
+
+```ts
+const buildOutput = artifact("build-output", {
+  version: { upload: "v7", download: "v8" },
+});
+```
