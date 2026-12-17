@@ -756,20 +756,19 @@ const wf = workflow({
 Upload requires `path` (a glob pattern for files to upload). Download accepts an
 optional `dirPath` (the directory to download into).
 
-The artifact version and default retention days can be configured:
+The upload/download actions and default retention days can be configured:
 
 ```ts
 const buildOutput = artifact("build-output", {
-  version: "v3",
+  uses: {
+    upload: "actions/upload-artifact@v7",
+    download: "actions/download-artifact@v8",
+  },
   retentionDays: 5,
 });
 ```
 
-When the upload and download actions are on different versions, pass them
-separately:
-
-```ts
-const buildOutput = artifact("build-output", {
-  version: { upload: "v7", download: "v8" },
-});
-```
+Each side of `uses` is optional (defaulting to `actions/upload-artifact@v6` and
+`actions/download-artifact@v6`). Because `uses` takes full `owner/repo@ref`
+references, `--pull-versions` updates them automatically and custom or forked
+actions work as well.

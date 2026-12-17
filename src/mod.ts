@@ -75,7 +75,7 @@ export type {
 export { Artifact, artifact } from "./artifact.ts";
 export type {
   ArtifactOptions,
-  ArtifactVersions,
+  ArtifactUses,
   DownloadConfig,
   UploadConfig,
 } from "./artifact.ts";

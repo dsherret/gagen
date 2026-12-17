@@ -744,9 +744,14 @@ jobs:
   );
 });
 
-Deno.test("an artifact uses separate upload and download versions", () => {
+Deno.test("an artifact uses custom upload and download actions", () => {
   setup();
-  const dist = artifact("dist", { version: { upload: "v7", download: "v8" } });
+  const dist = artifact("dist", {
+    uses: {
+      upload: "actions/upload-artifact@v7",
+      download: "actions/download-artifact@v8",
+    },
+  });
 
   assertEquals(
     workflow({
@@ -776,6 +781,93 @@ jobs:
       - build
     runs-on: ubuntu-latest
     steps:
+      - name: Download artifact dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+`,
+  );
+});
+
+Deno.test("an artifact can override only upload or download uses", () => {
+  setup();
+  const uploadOnly = artifact("a", {
+    uses: { upload: "my-org/upload-artifact@v7" },
+  });
+  const downloadOnly = artifact("b", {
+    uses: { download: "my-org/download-artifact@v8" },
+  });
+
+  assertEquals(
+    stepsYaml([
+      uploadOnly.upload({ path: "out" }),
+      uploadOnly.download(),
+      downloadOnly.upload({ path: "out" }),
+      downloadOnly.download(),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upload artifact a
+        uses: my-org/upload-artifact@v7
+        with:
+          name: a
+          path: out
+      - name: Download artifact a
+        uses: actions/download-artifact@v6
+        with:
+          name: a
+      - name: Upload artifact b
+        uses: actions/upload-artifact@v6
+        with:
+          name: b
+          path: out
+      - name: Download artifact b
+        uses: my-org/download-artifact@v8
+        with:
+          name: b
+`,
+  );
+});
+
+Deno.test("an artifact throws when both uses and version are specified", () => {
+  assertThrows(
+    () =>
+      artifact("dist", {
+        uses: { upload: "actions/upload-artifact@v7" },
+        version: "v6",
+      }),
+    Error,
+    "Cannot specify both `uses` and `version` on an artifact.",
+  );
+});
+
+Deno.test("mutating the uses object passed to artifact does not affect it", () => {
+  setup();
+  const uses = {
+    upload: "actions/upload-artifact@v7",
+    download: "actions/download-artifact@v8",
+  };
+  const dist = artifact("dist", { uses });
+  uses.upload = "actions/upload-artifact@v99";
+  uses.download = "actions/download-artifact@v99";
+
+  assertEquals(
+    stepsYaml([dist.upload({ path: "out" }), dist.download()]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upload artifact dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: out
       - name: Download artifact dist
         uses: actions/download-artifact@v8
         with:
