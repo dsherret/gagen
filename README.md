@@ -766,10 +766,10 @@ const buildOutput = artifact("build-output", {
 ```
 
 When the upload and download actions are on different versions, pass them
-separately. Each side is optional (defaulting to `v6`) and accepts either a
-version (ex. `"v7"`) or a full action reference (ex.
-`"actions/upload-artifact@v7"`), which `--pull-versions` updates automatically
-and also supports custom or forked actions:
+separately. Each side is optional (defaulting to `v7` for uploads and `v8` for
+downloads) and accepts either a version (ex. `"v7"`) or a full action reference
+(ex. `"actions/upload-artifact@v7"`), which `--pull-versions` updates
+automatically and also supports custom or forked actions:
 
 ```ts
 const buildOutput = artifact("build-output", {

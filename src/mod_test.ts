@@ -4731,7 +4731,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact build-output
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: dist/
@@ -4761,7 +4761,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact build-output
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: dist/
@@ -4793,12 +4793,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact build-output
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: dist/
       - name: Download artifact build-output
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: build-output
           path: dist/
@@ -4830,7 +4830,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact build-output
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: dist/
@@ -4840,7 +4840,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download artifact build-output
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: build-output
           path: dist/
@@ -4900,7 +4900,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact build-output
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: dist/
@@ -4931,7 +4931,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact build-output
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: dist/

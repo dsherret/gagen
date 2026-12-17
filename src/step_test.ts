@@ -727,7 +727,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact dist
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: out
@@ -737,7 +737,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download artifact dist
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: dist
 `,
@@ -746,7 +746,7 @@ jobs:
 
 Deno.test("an artifact uses separate upload and download versions", () => {
   setup();
-  const dist = artifact("dist", { version: { upload: "v7", download: "v8" } });
+  const dist = artifact("dist", { version: { upload: "v5", download: "v6" } });
 
   assertEquals(
     workflow({
@@ -767,7 +767,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact dist
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v5
         with:
           name: dist
           path: out
@@ -777,7 +777,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download artifact dist
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v6
         with:
           name: dist
 `,
@@ -788,7 +788,7 @@ Deno.test("an artifact version object accepts full action refs and optional side
   setup();
   const full = artifact("full", {
     version: {
-      upload: "actions/upload-artifact@v7",
+      upload: "actions/upload-artifact@v7.0.2",
       download: "my-org/download-artifact@v8.0.2",
     },
   });
@@ -815,7 +815,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact full
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: full
           path: out
@@ -829,11 +829,11 @@ jobs:
           name: a
           path: out
       - name: Download artifact a
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: a
       - name: Upload artifact b
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: b
           path: out
@@ -856,8 +856,8 @@ Deno.test("an artifact rejects a full action ref passed as a single version stri
 Deno.test("mutating the version object passed to artifact does not affect it", () => {
   setup();
   const version = {
-    upload: "actions/upload-artifact@v7",
-    download: "v8",
+    upload: "actions/upload-artifact@v5",
+    download: "v6",
   };
   const dist = artifact("dist", { version });
   version.upload = "actions/upload-artifact@v99";
@@ -872,12 +872,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact dist
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v5
         with:
           name: dist
           path: out
       - name: Download artifact dist
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v6
         with:
           name: dist
 `,
@@ -911,7 +911,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Upload artifact dist
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: linux
@@ -919,7 +919,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Upload artifact dist
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: macos
@@ -930,7 +930,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download artifact dist
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: dist
 `,
@@ -970,7 +970,7 @@ jobs:
           - macos-latest
     steps:
       - name: 'Upload artifact dist-\${{ matrix.os }}'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: 'dist-\${{ matrix.os }}'
           path: out
@@ -980,7 +980,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 'Download artifact dist-\${{ matrix.os }}'
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: 'dist-\${{ matrix.os }}'
           path: in

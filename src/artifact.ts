@@ -22,12 +22,12 @@ export interface DownloadConfig {
 export interface ArtifactVersions {
   /**
    * Version (ex. `v7`) or full action reference (ex.
-   * `actions/upload-artifact@v7`) for uploads. Defaults to `v6`.
+   * `actions/upload-artifact@v7`) for uploads. Defaults to `v7`.
    */
   upload?: string;
   /**
    * Version (ex. `v8`) or full action reference (ex.
-   * `actions/download-artifact@v8`) for downloads. Defaults to `v6`.
+   * `actions/download-artifact@v8`) for downloads. Defaults to `v8`.
    */
   download?: string;
 }
@@ -37,7 +37,8 @@ export interface ArtifactOptions {
   /**
    * Version of the upload/download actions to use, or an object specifying
    * separate versions or full action references (ex.
-   * `actions/upload-artifact@v7`) for each. Defaults to `v6`.
+   * `actions/upload-artifact@v7`) for each. Defaults to `v7` for uploads and
+   * `v8` for downloads.
    */
   version?: string | ArtifactVersions;
   /** Default retention for uploads of this artifact. */
@@ -73,9 +74,14 @@ export class Artifact {
       };
     } else {
       this.#uses = {
-        upload: resolveArtifactUses("actions/upload-artifact", version?.upload),
+        upload: resolveArtifactUses(
+          "actions/upload-artifact",
+          DEFAULT_UPLOAD_VERSION,
+          version?.upload,
+        ),
         download: resolveArtifactUses(
           "actions/download-artifact",
+          DEFAULT_DOWNLOAD_VERSION,
           version?.download,
         ),
       };
@@ -129,14 +135,16 @@ export function artifact(
   return new Artifact(name, options);
 }
 
-const DEFAULT_VERSION = "v6";
+const DEFAULT_UPLOAD_VERSION = "v7";
+const DEFAULT_DOWNLOAD_VERSION = "v8";
 
 function resolveArtifactUses(
   defaultRepo: string,
+  defaultVersion: string,
   version: string | undefined,
 ): string {
   if (version == null) {
-    return `${defaultRepo}@${DEFAULT_VERSION}`;
+    return `${defaultRepo}@${defaultVersion}`;
   }
   return isFullActionRef(version) ? version : `${defaultRepo}@${version}`;
 }
