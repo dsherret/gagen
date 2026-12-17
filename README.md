@@ -20,7 +20,7 @@ initial code is more easily maintainable.
 import { conditions, step, workflow } from "gagen";
 
 const checkout = step({
-  uses: "actions/checkout@v6",
+  uses: "actions/checkout@v7",
 });
 
 const test = step.dependsOn(checkout)({
@@ -82,11 +82,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Clippy
         if: github.ref != 'refs/heads/main'
         run: cargo clippy
-      - uses: denoland/setup-deno@667a34cdef165d8d2b2e98dde39547c9daac7282 # v2
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
         if: github.ref != 'refs/heads/main'
       - name: Deno Lint
         if: github.ref != 'refs/heads/main'
@@ -167,7 +167,7 @@ For example, if you write the following step in a workflow:
 
 ```ts
 step({
-  uses: "actions/checkout@v6",
+  uses: "actions/checkout@v7",
 })
 ```
 
@@ -175,7 +175,7 @@ It will output:
 
 ```yaml
 steps:
-  - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v6
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 ```
 
 The inline comment records the original ref so gagen can re-resolve it when you
@@ -344,7 +344,7 @@ Conditions on leaf steps automatically propagate backward to their dependencies.
 This avoids running expensive setup steps when they aren't needed:
 
 ```ts
-const checkout = step({ uses: "actions/checkout@v6" });
+const checkout = step({ uses: "actions/checkout@v7" });
 const build = step.dependsOn(checkout)({ run: "cargo build" });
 const test = step.dependsOn(build).if(expr("matrix.job").equals("test"))({
   run: "cargo test",
@@ -425,7 +425,7 @@ Steps shared across multiple dependency chains are deduplicated and
 topologically sorted:
 
 ```ts
-const checkout = step({ name: "Checkout", uses: "actions/checkout@v6" });
+const checkout = step({ name: "Checkout", uses: "actions/checkout@v7" });
 const buildA = step.dependsOn(checkout)({ name: "Build A", run: "make a" });
 const buildB = step.dependsOn(checkout)({ name: "Build B", run: "make b" });
 const integrate = step.dependsOn(buildA, buildB)({
@@ -456,7 +456,7 @@ const setupDeno = step({
 });
 
 // ensure checkout runs after setupDeno, without making checkout depend on it
-const checkout = step.comesAfter(setupDeno)({ uses: "actions/checkout@v6" });
+const checkout = step.comesAfter(setupDeno)({ uses: "actions/checkout@v7" });
 const build = step.dependsOn(checkout)({ run: "cargo build" });
 const lint = step.dependsOn(setupDeno, checkout)({ run: "deno lint" });
 
@@ -683,7 +683,7 @@ const install = step({
 const restore = step({
   id: "restore",
   if: inputs.cache.equals("true"),
-  uses: "actions/cache/restore@v5",
+  uses: "actions/cache/restore@v6",
   with: { path: "~/.cache/tool", key: "tool-${{ runner.os }}" },
   outputs: ["cache-matched-key"] as const,
 });
@@ -766,10 +766,10 @@ const buildOutput = artifact("build-output", {
 ```
 
 When the upload and download actions are on different versions, pass them
-separately. Each side is optional (defaulting to `v6`) and accepts either a
-version (ex. `"v7"`) or a full action reference (ex.
-`"actions/upload-artifact@v7"`), which `--pull-versions` updates automatically
-and also supports custom or forked actions:
+separately. Each side is optional (defaulting to `v7` for uploads and `v8` for
+downloads) and accepts either a version (ex. `"v7"`) or a full action reference
+(ex. `"actions/upload-artifact@v7"`), which `--pull-versions` updates
+automatically and also supports custom or forked actions:
 
 ```ts
 const buildOutput = artifact("build-output", {
