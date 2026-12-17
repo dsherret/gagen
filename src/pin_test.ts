@@ -742,9 +742,9 @@ const url = "https://github.com/actions/checkout@v6";`;
   assertEquals(changes, []);
 });
 
-Deno.test("pullVersionsInSource rewrites artifact uses literals", () => {
+Deno.test("pullVersionsInSource rewrites full action refs in artifact version", () => {
   const source = `const dist = artifact("dist", {
-  uses: {
+  version: {
     upload: "actions/upload-artifact@v7",
     download: "actions/download-artifact@v8",
   },
@@ -757,7 +757,7 @@ Deno.test("pullVersionsInSource rewrites artifact uses literals", () => {
   assertEquals(
     content,
     `const dist = artifact("dist", {
-  uses: {
+  version: {
     upload: "actions/upload-artifact@v8",
     download: "actions/download-artifact@v9",
   },
