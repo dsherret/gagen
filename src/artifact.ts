@@ -14,10 +14,19 @@ export interface DownloadConfig {
   dirPath?: string;
 }
 
+/** Versions of `actions/upload-artifact` and `actions/download-artifact`, which are released independently. */
+export interface ArtifactVersions {
+  upload: string;
+  download: string;
+}
+
 /** Options for {@linkcode artifact}. */
 export interface ArtifactOptions {
-  /** Version of the upload/download actions to use. Defaults to `v6`. */
-  version?: string;
+  /**
+   * Version of the upload/download actions to use. Pass an object when the two
+   * actions are on different versions. Defaults to `v6`.
+   */
+  version?: string | ArtifactVersions;
   /** Default retention for uploads of this artifact. */
   retentionDays?: number;
 }
@@ -30,7 +39,7 @@ export interface ArtifactOptions {
 export class Artifact {
   /** The artifact name shared by its upload and download steps. */
   readonly name: string;
-  readonly #version: string;
+  readonly #version: ArtifactVersions;
   readonly #retentionDays?: number;
   // shared by reference with every download step, so uploads created after a
   // download still contribute to that download's inferred `needs`
@@ -38,7 +47,10 @@ export class Artifact {
 
   constructor(name: string, options?: ArtifactOptions) {
     this.name = name;
-    this.#version = options?.version ?? "v6";
+    const version = options?.version ?? "v6";
+    this.#version = typeof version === "string"
+      ? { upload: version, download: version }
+      : version;
     this.#retentionDays = options?.retentionDays;
   }
 
@@ -54,7 +66,7 @@ export class Artifact {
     }
     const uploadStep = new Step({
       name: `Upload artifact ${this.name}`,
-      uses: `actions/upload-artifact@${this.#version}`,
+      uses: `actions/upload-artifact@${this.#version.upload}`,
       with: withObj,
     });
     this.#uploadSteps.push(uploadStep);
@@ -72,7 +84,7 @@ export class Artifact {
     return new Step(
       {
         name: `Download artifact ${this.name}`,
-        uses: `actions/download-artifact@${this.#version}`,
+        uses: `actions/download-artifact@${this.#version.download}`,
         with: withObj,
       },
       this.#uploadSteps,
