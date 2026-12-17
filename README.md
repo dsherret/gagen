@@ -773,9 +773,6 @@ and also supports custom or forked actions:
 
 ```ts
 const buildOutput = artifact("build-output", {
-  version: {
-    upload: "actions/upload-artifact@v7",
-    download: "actions/download-artifact@v8",
-  },
+  version: { upload: "v7", download: "v8" },
 });
 ```
