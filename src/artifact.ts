@@ -1,3 +1,4 @@
+import { parseActionUses } from "./pin.ts";
 import { Step } from "./step.ts";
 
 /** Options for {@linkcode Artifact.upload}. */
@@ -14,17 +15,29 @@ export interface DownloadConfig {
   dirPath?: string;
 }
 
-/** Versions of `actions/upload-artifact` and `actions/download-artifact`, which are released independently. */
+/**
+ * Versions or full action references for `actions/upload-artifact` and
+ * `actions/download-artifact`.
+ */
 export interface ArtifactVersions {
-  upload: string;
-  download: string;
+  /**
+   * Version (ex. `v7`) or full action reference (ex.
+   * `actions/upload-artifact@v7`) for uploads. Defaults to `v6`.
+   */
+  upload?: string;
+  /**
+   * Version (ex. `v8`) or full action reference (ex.
+   * `actions/download-artifact@v8`) for downloads. Defaults to `v6`.
+   */
+  download?: string;
 }
 
 /** Options for {@linkcode artifact}. */
 export interface ArtifactOptions {
   /**
-   * Version of the upload/download actions to use. Pass an object when the two
-   * actions are on different versions. Defaults to `v6`.
+   * Version of the upload/download actions to use, or an object specifying
+   * separate versions or full action references (ex.
+   * `actions/upload-artifact@v7`) for each. Defaults to `v6`.
    */
   version?: string | ArtifactVersions;
   /** Default retention for uploads of this artifact. */
@@ -39,7 +52,7 @@ export interface ArtifactOptions {
 export class Artifact {
   /** The artifact name shared by its upload and download steps. */
   readonly name: string;
-  readonly #version: ArtifactVersions;
+  readonly #uses: { readonly upload: string; readonly download: string };
   readonly #retentionDays?: number;
   // shared by reference with every download step, so uploads created after a
   // download still contribute to that download's inferred `needs`
@@ -47,10 +60,26 @@ export class Artifact {
 
   constructor(name: string, options?: ArtifactOptions) {
     this.name = name;
-    const version = options?.version ?? "v6";
-    this.#version = typeof version === "string"
-      ? { upload: version, download: version }
-      : version;
+    const version = options?.version;
+    if (typeof version === "string") {
+      if (isFullActionRef(version)) {
+        throw new Error(
+          "Pass full action references via `version: { upload, download }` instead of a single string.",
+        );
+      }
+      this.#uses = {
+        upload: `actions/upload-artifact@${version}`,
+        download: `actions/download-artifact@${version}`,
+      };
+    } else {
+      this.#uses = {
+        upload: resolveArtifactUses("actions/upload-artifact", version?.upload),
+        download: resolveArtifactUses(
+          "actions/download-artifact",
+          version?.download,
+        ),
+      };
+    }
     this.#retentionDays = options?.retentionDays;
   }
 
@@ -66,7 +95,7 @@ export class Artifact {
     }
     const uploadStep = new Step({
       name: `Upload artifact ${this.name}`,
-      uses: `actions/upload-artifact@${this.#version.upload}`,
+      uses: this.#uses.upload,
       with: withObj,
     });
     this.#uploadSteps.push(uploadStep);
@@ -84,7 +113,7 @@ export class Artifact {
     return new Step(
       {
         name: `Download artifact ${this.name}`,
-        uses: `actions/download-artifact@${this.#version.download}`,
+        uses: this.#uses.download,
         with: withObj,
       },
       this.#uploadSteps,
@@ -98,4 +127,28 @@ export function artifact(
   options?: ArtifactOptions,
 ): Artifact {
   return new Artifact(name, options);
+}
+
+const DEFAULT_VERSION = "v6";
+
+function resolveArtifactUses(
+  defaultRepo: string,
+  version: string | undefined,
+): string {
+  if (version == null) {
+    return `${defaultRepo}@${DEFAULT_VERSION}`;
+  }
+  return isFullActionRef(version) ? version : `${defaultRepo}@${version}`;
+}
+
+function isFullActionRef(value: string): boolean {
+  if (
+    value.startsWith("./") ||
+    value.startsWith("../") ||
+    value.startsWith("$/") ||
+    value.startsWith("docker://")
+  ) {
+    return true;
+  }
+  return parseActionUses(value) != null;
 }

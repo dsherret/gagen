@@ -742,6 +742,33 @@ const url = "https://github.com/actions/checkout@v6";`;
   assertEquals(changes, []);
 });
 
+Deno.test("pullVersionsInSource rewrites full action refs in artifact version", () => {
+  const source = `const dist = artifact("dist", {
+  version: {
+    upload: "actions/upload-artifact@v7",
+    download: "actions/download-artifact@v8",
+  },
+});`;
+  const versions = new Map([
+    ["actions/upload-artifact", "v8"],
+    ["actions/download-artifact", "v9"],
+  ]);
+  const { content, changes } = pullVersionsInSource(source, versions);
+  assertEquals(
+    content,
+    `const dist = artifact("dist", {
+  version: {
+    upload: "actions/upload-artifact@v8",
+    download: "actions/download-artifact@v9",
+  },
+});`,
+  );
+  assertEquals(changes, [
+    { action: "actions/upload-artifact", from: "v7", to: "v8" },
+    { action: "actions/download-artifact", from: "v8", to: "v9" },
+  ]);
+});
+
 // --- writeOrLint's lint path ---
 
 Deno.test("writeOrLint --lint passes when two refs resolve to the same commit", async () => {

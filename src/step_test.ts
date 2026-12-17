@@ -784,6 +784,106 @@ jobs:
   );
 });
 
+Deno.test("an artifact version object accepts full action refs and optional sides", () => {
+  setup();
+  const full = artifact("full", {
+    version: {
+      upload: "actions/upload-artifact@v7",
+      download: "my-org/download-artifact@v8.0.2",
+    },
+  });
+  const uploadOnly = artifact("a", {
+    version: { upload: "$/.github/actions/upload" },
+  });
+  const downloadOnly = artifact("b", {
+    version: { download: "feature/branch" },
+  });
+
+  assertEquals(
+    stepsYaml([
+      full.upload({ path: "out" }),
+      full.download(),
+      uploadOnly.upload({ path: "out" }),
+      uploadOnly.download(),
+      downloadOnly.upload({ path: "out" }),
+      downloadOnly.download(),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upload artifact full
+        uses: actions/upload-artifact@v7
+        with:
+          name: full
+          path: out
+      - name: Download artifact full
+        uses: my-org/download-artifact@v8.0.2
+        with:
+          name: full
+      - name: Upload artifact a
+        uses: $/.github/actions/upload
+        with:
+          name: a
+          path: out
+      - name: Download artifact a
+        uses: actions/download-artifact@v6
+        with:
+          name: a
+      - name: Upload artifact b
+        uses: actions/upload-artifact@v6
+        with:
+          name: b
+          path: out
+      - name: Download artifact b
+        uses: actions/download-artifact@feature/branch
+        with:
+          name: b
+`,
+  );
+});
+
+Deno.test("an artifact rejects a full action ref passed as a single version string", () => {
+  assertThrows(
+    () => artifact("dist", { version: "actions/upload-artifact@v7" }),
+    Error,
+    "Pass full action references via `version: { upload, download }` instead of a single string.",
+  );
+});
+
+Deno.test("mutating the version object passed to artifact does not affect it", () => {
+  setup();
+  const version = {
+    upload: "actions/upload-artifact@v7",
+    download: "v8",
+  };
+  const dist = artifact("dist", { version });
+  version.upload = "actions/upload-artifact@v99";
+  version.download = "v99";
+
+  assertEquals(
+    stepsYaml([dist.upload({ path: "out" }), dist.download()]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upload artifact dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: out
+      - name: Download artifact dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+`,
+  );
+});
+
 Deno.test("a download needs every job that uploads the artifact", () => {
   setup();
   const dist = artifact("dist");
