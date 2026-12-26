@@ -236,23 +236,27 @@ function propagatableConfigIf(step: Step<string>): ConditionLike | undefined {
  * cannot be propagated to dependencies; both mean the dependency stays ungated,
  * which is always the safe direction.
  */
-function propagatableRunCondition(item: StepLike): ConditionLike | undefined {
+function propagatableRunCondition(
+  item: StepLike,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): ConditionLike | undefined {
   const normalized = normalizeStepLike(item);
 
   if (normalized instanceof StepRef) {
     return combineAndConditions(
       propagatableCondition(normalized.condition),
-      propagatableRunCondition(normalized.step),
+      propagatableRunCondition(normalized.step, forcedDropped),
     );
   }
 
   if (normalized.children.length === 0) {
+    if (forcedDropped?.has(normalized)) return conditions.isFalse();
     return propagatableConfigIf(normalized);
   }
 
   const childConditions: Condition[] = [];
   for (const child of normalized.children) {
-    const condition = propagatableRunCondition(child);
+    const condition = propagatableRunCondition(child, forcedDropped);
     if (condition == null) return undefined;
     childConditions.push(toCondition(condition));
   }
@@ -372,7 +376,7 @@ function flattenStepLike(
       const depBaseCtx = propagatableCondition(newContext);
       let compositeDepsCtx: ConditionLike | undefined = depBaseCtx;
       if (item.dependencies.length > 0) {
-        const membersCondition = propagatableRunCondition(step);
+        const membersCondition = propagatableRunCondition(step, forcedDropped);
         if (membersCondition != null) {
           compositeDepsCtx = combineAndConditions(depBaseCtx, membersCondition);
         }
