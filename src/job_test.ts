@@ -1,6 +1,7 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { parse } from "@std/yaml/parse";
 import {
+  artifact,
   concat,
   conditions,
   expr,
@@ -446,6 +447,109 @@ Deno.test("a job output referencing an always-false step throws", () => {
     () => wf.toYamlString(),
     Error,
     'Job "a" output "value" references step "dropped", which is not one of the job\'s steps.',
+  );
+});
+
+Deno.test("always-false steps do not infer cross-job needs or register as artifact owners", () => {
+  setup();
+  const { job: external } = producerJob("external");
+
+  // dropped step referencing a job outside this workflow does not throw or emit needs
+  const wf1 = workflow({
+    name: "ci",
+    on: {},
+    jobs: [
+      job("build", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step.if(conditions.isFalse())({
+            name: "Use external",
+            run: "echo $V",
+            env: { V: external.outputs.value },
+          }),
+          step({ name: "Test", run: "echo test" }),
+        ],
+      }),
+    ],
+  });
+  assertEquals(
+    wf1.toYamlString(),
+    `name: ci
+on: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test
+        run: echo test
+`,
+  );
+
+  // dropped upload does not register as an artifact owner, and dropped download does not infer needs
+  const dist = artifact("dist");
+  const wf2 = workflow({
+    name: "ci",
+    on: {},
+    jobs: [
+      job("build_disabled", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step({ name: "Build", run: "make" }),
+          step.if(conditions.isFalse())(dist.upload({ path: "out" })),
+        ],
+      }),
+      job("build_real", {
+        runsOn: "ubuntu-latest",
+        steps: [dist.upload({ path: "out" })],
+      }),
+      job("download_real", {
+        runsOn: "ubuntu-latest",
+        steps: [dist.download()],
+      }),
+      job("download_disabled", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step({ name: "Other", run: "echo ok" }),
+          step.if(conditions.isFalse())(dist.download()),
+        ],
+      }),
+    ],
+  });
+  const parsed = parse(wf2.toYamlString()) as {
+    jobs: Record<string, { needs?: string[] }>;
+  };
+  assertEquals(parsed.jobs.download_real.needs, ["build_real"]);
+  assertEquals(parsed.jobs.download_disabled.needs, undefined);
+
+  // visible step with an extra always-false context referencing an external job
+  const shared = step({ name: "Shared", run: "echo shared" });
+  const wf3 = workflow({
+    name: "ci",
+    on: {},
+    jobs: [
+      job("build", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step.if(conditions.isBranch("main"))(shared),
+          step.if(
+            conditions.isFalse().and(external.outputs.value.equals("1")),
+          )(shared),
+        ],
+      }),
+    ],
+  });
+  assertEquals(
+    wf3.toYamlString(),
+    `name: ci
+on: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: github.ref == 'refs/heads/main'
+        run: echo shared
+`,
   );
 });
 

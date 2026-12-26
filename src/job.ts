@@ -630,7 +630,11 @@ export class Job implements ExpressionSource {
   [internal.resolveSteps](): Step<string>[] {
     const { graph, leafSteps } = this.#buildGraph();
     const priority = computePriorities(graph, leafSteps);
-    return topoSort(new Set(graph.keys()), priority, graph);
+    const ordered = topoSort(new Set(graph.keys()), priority, graph);
+    return ordered.filter((s) => {
+      const cond = effectiveConditionOf(s, graph.get(s)!);
+      return cond == null || !isAlwaysFalse(cond);
+    });
   }
 
   /**
@@ -1572,8 +1576,11 @@ function collectJobSourcesFromGraph(
   stepOwners?: Map<Step<string>, Job[]>,
 ): void {
   for (const [step, entry] of graph) {
+    const effective = effectiveConditionOf(step, entry);
+    if (effective != null && isAlwaysFalse(effective)) continue;
     collectJobSources(step.config.if, out);
     for (const ctx of entry.contexts) {
+      if (isAlwaysFalse(ctx)) continue;
       collectJobSources(ctx, out);
     }
     if (step.config.with) collectJobSources(step.config.with, out);
