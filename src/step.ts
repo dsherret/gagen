@@ -4,6 +4,7 @@ import {
   type ExpressionSource,
   ExpressionValue,
   isAlwaysTrue,
+  propertyAccess,
   RawCondition,
   sourcesFrom,
 } from "./expression.ts";
@@ -153,7 +154,10 @@ export class Step<O extends string = never> implements ExpressionSource {
       for (const name of config.outputs) {
         (outputs as Record<string, ExpressionValue>)[name] =
           new ExpressionValue(
-            `steps.${this.#id}.outputs.${name}`,
+            propertyAccess(
+              `${propertyAccess("steps", this.#id)}.outputs`,
+              name,
+            ),
             this,
           );
       }

@@ -674,6 +674,18 @@ export function isAlwaysFalse(
   return false;
 }
 
+const VALID_PROPERTY_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+/**
+ * Formats a GitHub Actions context property lookup, using dot notation when
+ * `property` is a valid identifier and bracket index syntax otherwise.
+ */
+export function propertyAccess(target: string, property: string): string {
+  return VALID_PROPERTY_IDENTIFIER.test(property)
+    ? `${target}.${property}`
+    : `${target}[${formatLiteral(property)}]`;
+}
+
 /**
  * Renders a value as a GitHub Actions literal. Strings are single quoted with
  * any embedded single quotes doubled, which is how they are escaped.
