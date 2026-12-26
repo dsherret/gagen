@@ -290,6 +290,7 @@ const NEGATED_OP: Record<ComparisonOp, ComparisonOp> = {
 export class ComparisonCondition extends Condition {
   readonly #left: string;
   readonly #op: ComparisonOp;
+  readonly #rawRight: Operand;
   /** The rendered right side: a formatted literal or a raw expression. */
   readonly #right: string;
 
@@ -302,6 +303,7 @@ export class ComparisonCondition extends Condition {
     super(sources);
     this.#left = left;
     this.#op = op;
+    this.#rawRight = right;
     this.#right = formatOperand(right);
   }
 
@@ -309,7 +311,7 @@ export class ComparisonCondition extends Condition {
     return new ComparisonCondition(
       this.#left,
       NEGATED_OP[this.#op],
-      new ExpressionValue(this.#right),
+      this.#rawRight,
       this.sources,
     );
   }
@@ -320,7 +322,7 @@ export class ComparisonCondition extends Condition {
     return new ComparisonCondition(
       this.#left,
       this.#op,
-      new ExpressionValue(this.#right),
+      this.#rawRight,
       mergeSources(this.sources, sources),
     );
   }
