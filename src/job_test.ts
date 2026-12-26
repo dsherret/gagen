@@ -398,6 +398,31 @@ Deno.test("a job rebuilt by a factory satisfies a need by id, not identity", () 
   });
 });
 
+Deno.test("inferNeeds deduplicates factory-rebuilt jobs by id and excludes self by id", () => {
+  setup();
+  const inWorkflow = producerJob("setup").job;
+  const referenced = producerJob("setup").job;
+  const selfCopy = producerJob("build").job;
+  const wf = workflow({
+    name: "ci",
+    on: {},
+    jobs: [
+      inWorkflow,
+      job("build", {
+        runsOn: "ubuntu-latest",
+        needs: [inWorkflow, selfCopy],
+        env: { V: referenced.outputs.value },
+        steps: [step({ run: "b" })],
+      }),
+    ],
+  });
+
+  const parsed = parse(wf.toYamlString()) as {
+    jobs: { build: { needs: string[] } };
+  };
+  assertEquals(parsed.jobs.build.needs, ["setup"]);
+});
+
 // --- job outputs ---
 
 Deno.test("a job output referencing a step from another job throws", () => {
