@@ -791,8 +791,18 @@ export class Job implements ExpressionSource {
       collectJobSourcesFromGraph(graph, jobSources, stepOwners);
     }
 
-    // filter out self-references (can happen with cross-job deps in the same job)
-    return [...jobSources].filter((j) => j !== this);
+    // filter out self-references (can happen with cross-job deps in the same
+    // job) and deduplicate by id so factory-rebuilt Job instances don't emit
+    // duplicate needs
+    const seen = new Set<string>([this.#id]);
+    const unique: Job[] = [];
+    for (const j of jobSources) {
+      if (!seen.has(j.id)) {
+        seen.add(j.id);
+        unique.push(j);
+      }
+    }
+    return unique;
   }
 
   /** Serializes the job to its GitHub Actions YAML object representation. */
