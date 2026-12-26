@@ -1,5 +1,5 @@
 import * as internal from "./internal.ts";
-import { Condition, ExpressionValue } from "./expression.ts";
+import { Condition, ExpressionValue, propertyAccess } from "./expression.ts";
 
 /** The keys of a matrix definition, including keys introduced by `include`. */
 export type ExtractMatrixKeys<T> =
@@ -48,7 +48,7 @@ export class Matrix<_K extends string> {
         );
       }
       (this as Record<string, unknown>)[key] = new ExpressionValue(
-        `matrix.${key}`,
+        propertyAccess("matrix", key),
       );
     }
   }

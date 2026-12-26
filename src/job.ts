@@ -7,6 +7,7 @@ import {
   ExpressionValue,
   isAlwaysFalse,
   isAlwaysTrue,
+  propertyAccess,
 } from "./expression.ts";
 import {
   defineMatrix,
@@ -552,7 +553,7 @@ export class Job implements ExpressionSource {
       for (const [name, stepOutput] of Object.entries(init.outputs)) {
         this.#outputDefs[name] = stepOutput;
         outputs[name] = new ExpressionValue(
-          `needs.${this.#id}.outputs.${name}`,
+          propertyAccess(`needs.${this.#id}.outputs`, name),
           this,
         );
       }

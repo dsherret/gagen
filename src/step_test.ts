@@ -1161,6 +1161,41 @@ Deno.test("job.defineMatrix types include keys as a union across heterogeneous e
   void emptyInclude.nonexistent;
 });
 
+Deno.test("non-identifier matrix keys and output names use bracket index notation", () => {
+  const matrix = job.defineMatrix({
+    "node.version": [18, 20],
+    "32bit": [true, false],
+    "os-name": ["ubuntu-latest"],
+  });
+  assertEquals(matrix["node.version"].expression, "matrix['node.version']");
+  assertEquals(matrix["32bit"].expression, "matrix['32bit']");
+  assertEquals(matrix["os-name"].expression, "matrix.os-name");
+
+  const producer = step({
+    id: "get.info",
+    run: "echo",
+    outputs: ["build.version", "plain-out"],
+  });
+  assertEquals(
+    producer.outputs["build.version"].expression,
+    "steps['get.info'].outputs['build.version']",
+  );
+  assertEquals(
+    producer.outputs["plain-out"].expression,
+    "steps['get.info'].outputs.plain-out",
+  );
+
+  const build = job("build", {
+    runsOn: "ubuntu-latest",
+    steps: [producer],
+    outputs: { "pkg.ver": producer.outputs["build.version"] },
+  });
+  assertEquals(
+    build.outputs["pkg.ver"].expression,
+    "needs.build.outputs['pkg.ver']",
+  );
+});
+
 Deno.test("matrixDefOf exposes the unserialized definition and its sources", () => {
   setup();
   const produce = step({

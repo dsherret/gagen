@@ -1,5 +1,5 @@
 import * as internal from "./internal.ts";
-import { ExpressionValue } from "./expression.ts";
+import { ExpressionValue, propertyAccess } from "./expression.ts";
 
 /** An input declared by a `workflow_call` trigger. */
 export interface WorkflowCallInput {
@@ -108,7 +108,7 @@ export function exposeInputExpressions(
       );
     }
     (target as Record<string, unknown>)[name] = new ExpressionValue(
-      `inputs.${name}`,
+      propertyAccess("inputs", name),
     );
   }
 }

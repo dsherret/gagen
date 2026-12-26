@@ -164,3 +164,16 @@ Deno.test("workflow input helpers reject an input that shadows a member", () => 
     'Input "constructor" conflicts with a member of WorkflowCallInputs',
   );
 });
+
+Deno.test("inputs with non-identifier names use bracket index notation", () => {
+  const inputs = action.defineInputs({
+    "my input": { description: "contains space" },
+    "node.version": { description: "contains dot" },
+    "it's": { description: "contains quote" },
+    "dprint-version": { description: "valid hyphenated identifier" },
+  });
+  assertEquals(inputs["my input"].expression, "inputs['my input']");
+  assertEquals(inputs["node.version"].expression, "inputs['node.version']");
+  assertEquals(inputs["it's"].expression, "inputs['it''s']");
+  assertEquals(inputs["dprint-version"].expression, "inputs.dprint-version");
+});
