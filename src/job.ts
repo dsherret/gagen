@@ -1160,28 +1160,33 @@ function tryComplementMerge(
   a: Condition,
   b: Condition,
 ): Condition | "tautology" | undefined {
-  const aTerms = new Set(a[internal.getAndTerms]());
-  const bTerms = new Set(b[internal.getAndTerms]());
+  const aChildren = a[internal.flattenAnd]();
+  const bChildren = b[internal.flattenAnd]();
 
-  const aOnly: string[] = [];
-  const common: string[] = [];
-  for (const t of aTerms) {
-    if (bTerms.has(t)) common.push(t);
-    else aOnly.push(t);
+  const aMap = new Map<string, Condition>();
+  for (const c of aChildren) aMap.set(c.toExpression(), c);
+  const bMap = new Map<string, Condition>();
+  for (const c of bChildren) bMap.set(c.toExpression(), c);
+
+  const aOnly: Condition[] = [];
+  let commonCount = 0;
+  for (const [expr, cond] of aMap) {
+    if (bMap.has(expr)) commonCount++;
+    else aOnly.push(cond);
   }
-  const bOnly: string[] = [];
-  for (const t of bTerms) {
-    if (!aTerms.has(t)) bOnly.push(t);
+  const bOnly: Condition[] = [];
+  for (const [expr, cond] of bMap) {
+    if (!aMap.has(expr)) bOnly.push(cond);
   }
 
   if (aOnly.length !== 1 || bOnly.length !== 1) return undefined;
   if (!areComplements(aOnly[0], bOnly[0])) return undefined;
 
-  if (common.length === 0) return "tautology";
+  if (commonCount === 0) return "tautology";
 
   // reconstruct from a's AND-children, excluding the complementary term
-  const aChildren = a[internal.flattenAnd]();
-  const filtered = aChildren.filter((c) => c.toExpression() !== aOnly[0]);
+  const aOnlyExpr = aOnly[0].toExpression();
+  const filtered = aChildren.filter((c) => c.toExpression() !== aOnlyExpr);
   if (filtered.length === 0) return "tautology";
 
   let result = filtered[0];
@@ -1197,24 +1202,14 @@ function tryComplementMerge(
   return result;
 }
 
-/** Checks whether two expression strings are boolean complements (!X vs X, or X == Y vs X != Y). */
-function areComplements(a: string, b: string): boolean {
-  if (
-    a === `!${b}` || a === `!(${b})` ||
-    b === `!${a}` || b === `!(${a})`
-  ) {
-    return true;
-  }
-  // check for `X == Y` vs `X != Y`
-  const eqA = a.indexOf(" == ");
-  const neA = a.indexOf(" != ");
-  if (eqA !== -1) {
-    return b === a.slice(0, eqA) + " != " + a.slice(eqA + 4);
-  }
-  if (neA !== -1) {
-    return b === a.slice(0, neA) + " == " + a.slice(neA + 4);
-  }
-  return false;
+/** Checks whether two conditions are boolean complements. */
+function areComplements(a: Condition, b: Condition): boolean {
+  const aExpr = a.toExpression();
+  const bExpr = b.toExpression();
+  return a.not().toExpression() === bExpr ||
+    b.not().toExpression() === aExpr ||
+    aExpr === `!(${bExpr})` ||
+    bExpr === `!(${aExpr})`;
 }
 
 function applyAbsorption(terms: Condition[]): Condition[] {
