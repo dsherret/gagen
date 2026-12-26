@@ -194,8 +194,13 @@ export class Step<O extends string = never> implements ExpressionSource {
   /**
    * Serializes this step to its YAML object form. `effectiveIf` overrides
    * `config.if` with the condition resolved by the job's dependency graph.
+   * When `visibleSteps` is provided, `wait` targets dropped as always-false
+   * are excluded.
    */
-  [internal.toYaml](effectiveIf?: Condition): Record<string, unknown> {
+  [internal.toYaml](
+    effectiveIf?: Condition,
+    visibleSteps?: ReadonlySet<Step<string>>,
+  ): Record<string, unknown> {
     const result: Record<string, unknown> = {};
 
     if (this.config.name != null) {
@@ -254,7 +259,10 @@ export class Step<O extends string = never> implements ExpressionSource {
       const refs = Array.isArray(this.config.wait)
         ? this.config.wait
         : [this.config.wait];
-      const ids = [...new Set(refs.map(waitCancelTargetId))];
+      const active = visibleSteps != null
+        ? refs.filter((r) => visibleSteps.has(unwrapStep(r)))
+        : refs;
+      const ids = [...new Set(active.map(waitCancelTargetId))];
       result.wait = ids.length === 1 ? ids[0] : ids;
     }
 

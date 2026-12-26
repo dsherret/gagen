@@ -1,6 +1,7 @@
 import * as internal from "./internal.ts";
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import {
+  action,
   artifact,
   conditions,
   expr,
@@ -1137,6 +1138,170 @@ Deno.test("step.waitFor rejects a target that is a group of steps", () => {
     () => step.waitFor(group),
     Error,
     "step.waitFor() requires each referenced step to have an explicit id",
+  );
+});
+
+Deno.test("wait and cancel omit always-false targets and reject targets outside the job", () => {
+  setup();
+  const dropped = step.if(conditions.isFalse())({
+    id: "dropped",
+    run: "serve",
+    background: true,
+  });
+  const active = step({ id: "active", run: "serve-active", background: true });
+  const testStep = step({ name: "Test", run: "npm test" });
+
+  // single always-false target: wait and cancel are omitted cleanly
+  assertEquals(
+    stepsYaml([
+      dropped,
+      testStep,
+      step.waitFor(dropped),
+      step.cancel(dropped),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test
+        run: npm test
+`,
+  );
+
+  // mixed targets: only surviving target remains in wait
+  assertEquals(
+    stepsYaml([
+      dropped,
+      active,
+      testStep,
+      step.waitFor(dropped, active),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: active
+        run: serve-active
+        background: true
+      - name: Test
+        run: npm test
+      - wait: active
+`,
+  );
+
+  // direct wait/cancel config referencing a step not in the job throws
+  const outside = step({ id: "outside", run: "serve", background: true });
+  assertThrows(
+    () => stepsYaml([testStep, step({ wait: outside })]),
+    Error,
+    'Job "j" wait step references step "outside", which is not one of the job\'s steps.',
+  );
+  assertThrows(
+    () => stepsYaml([testStep, step({ wait: [outside, active] }), active]),
+    Error,
+    'Job "j" wait step references step "outside", which is not one of the job\'s steps.',
+  );
+  assertThrows(
+    () => stepsYaml([testStep, step({ cancel: outside })]),
+    Error,
+    'Job "j" cancel step references step "outside", which is not one of the job\'s steps.',
+  );
+
+  // always-false wait step referencing an outside target does not throw
+  assertEquals(
+    stepsYaml([
+      testStep,
+      step({ wait: outside, if: conditions.isFalse() }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test
+        run: npm test
+`,
+  );
+
+  // dropped wait/cancel does not pull in condition sources, standalone deps,
+  // or strip conditions from shared conditional deps
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const standalonePrep = step({ name: "StandalonePrep", run: "prep1" });
+  const sharedPrep = step({ name: "SharedPrep", run: "prep2" });
+  assertEquals(
+    stepsYaml([
+      step.if(isBranch("main"))(sharedPrep),
+      step.waitFor(dropped)
+        .if(check.outputs.ok.equals("true"))
+        .dependsOn(standalonePrep, sharedPrep),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SharedPrep
+        if: github.ref == 'refs/heads/main'
+        run: prep2
+`,
+  );
+
+  // dropped wait step referencing an external job output does not infer needs
+  const producer = step({ id: "p", run: "echo ok", outputs: ["ok"] });
+  const external = job("external", {
+    runsOn: "ubuntu-latest",
+    steps: [producer],
+    outputs: { ok: producer.outputs.ok },
+  });
+  assertEquals(
+    workflow({
+      name: "test",
+      on: {},
+      jobs: [
+        job("j", {
+          runsOn: "ubuntu-latest",
+          steps: [
+            testStep,
+            step.waitFor(dropped).if(external.outputs.ok.equals("true")),
+          ],
+        }),
+      ],
+    }).toYamlString(),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test
+        run: npm test
+`,
+  );
+
+  // composite action uses action wording for missing targets
+  assertThrows(
+    () =>
+      action({
+        name: "my-action",
+        description: "test",
+        steps: [
+          step({ name: "Test", run: "npm test", shell: "bash" }),
+          step({ wait: outside }),
+        ],
+      }).toYamlString(),
+    Error,
+    'Action "my-action" wait step references step "outside", which is not one of the action\'s steps.',
   );
 });
 
