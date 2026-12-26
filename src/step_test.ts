@@ -1506,6 +1506,186 @@ Deno.test("StepRef modifiers return new refs and accumulate", () => {
   assertEquals(withBoth.id, base.id);
 });
 
+Deno.test("prefix builders wrapping a single StepRef preserve the underlying step", () => {
+  setup();
+  const dep = step({ name: "Dep", run: "dep" });
+
+  // works inside step.parallel()
+  const a = step.dependsOn(dep)({ name: "A", run: "a" });
+  const b = step({ name: "B", run: "b" });
+  assertEquals(
+    stepsYaml([step.parallel(step.if(isBranch("main"))(a), b)]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        if: github.ref == 'refs/heads/main'
+        run: dep
+      - parallel:
+          - name: A
+            if: github.ref == 'refs/heads/main'
+            run: a
+          - name: B
+            run: b
+`,
+  );
+
+  // works with step.waitFor() and step.cancel()
+  const server = step.dependsOn(dep)({
+    id: "server",
+    run: "serve",
+    background: true,
+  });
+  const condServer = step.if(isBranch("main"))(server);
+  assertEquals(
+    stepsYaml([step.waitFor(condServer), step.cancel(condServer)]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        if: github.ref == 'refs/heads/main'
+        run: dep
+      - id: server
+        if: github.ref == 'refs/heads/main'
+        run: serve
+        background: true
+      - wait: server
+      - cancel: server
+`,
+  );
+
+  // preserves .id, .config, .step, and typed .outputs
+  const gen = step.dependsOn(dep)({
+    id: "gen",
+    run: "echo x=1 >> $GITHUB_OUTPUT",
+    outputs: ["x"],
+  });
+  const condGen: StepRef<"x"> = step.if(isBranch("main"))(gen);
+  assertEquals(condGen.step, gen.step);
+  assertEquals(condGen.id, "gen");
+  assertEquals(condGen.config, gen.config);
+  assertEquals(condGen.outputs.x.expression, "steps.gen.outputs.x");
+  // @ts-expect-error undeclared output is not on StepRef<"x">
+  void condGen.outputs.other;
+
+  // merges outer and inner conditions in order without mutating the inner ref
+  const inner = step.if(isTag())({ name: "Inner", run: "i" });
+  const outer = step.if(isBranch("main"))(inner);
+  assertEquals(
+    inner.condition?.toString(),
+    "${{ startsWith(github.ref, 'refs/tags/') }}",
+  );
+  assertEquals(
+    stepsYaml([outer]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inner
+        if: 'github.ref == ''refs/heads/main'' && startsWith(github.ref, ''refs/tags/'')'
+        run: i
+`,
+  );
+
+  // preserves ref.condition when outer builder adds only deps, and merges comesAfter
+  const afterTarget = step({ name: "First", run: "first" });
+  const condWithDep = step.dependsOn(dep)(
+    step.if(isBranch("main"))({
+      name: "Work",
+      run: "work",
+    }),
+  );
+  const condWithAfter = step.comesAfter(afterTarget)(condWithDep);
+  assertEquals(
+    stepsYaml([condWithAfter, afterTarget]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        if: github.ref == 'refs/heads/main'
+        run: dep
+      - name: First
+        run: first
+      - name: Work
+        if: github.ref == 'refs/heads/main'
+        run: work
+`,
+  );
+
+  // wrapping a StepRef around a composite preserves composite semantics
+  const groupRef = step.dependsOn(dep)(
+    { name: "G1", run: "g1" },
+    { name: "G2", run: "g2" },
+  );
+  const condGroup = step.if(isBranch("main"))(groupRef);
+  assertEquals(
+    stepsYaml([condGroup]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        if: github.ref == 'refs/heads/main'
+        run: dep
+      - name: G1
+        if: github.ref == 'refs/heads/main'
+        run: g1
+      - name: G2
+        if: github.ref == 'refs/heads/main'
+        run: g2
+`,
+  );
+  assertThrows(
+    () => stepsYaml([step.parallel(condGroup, b)]),
+    Error,
+    "A parallel group member cannot itself be a group of steps",
+  );
+
+  const parRef = step.dependsOn(dep).parallel(
+    { name: "P1", run: "p1" },
+    { name: "P2", run: "p2" },
+  );
+  const condPar = step.if(isBranch("main"))(parRef);
+  assertEquals(
+    stepsYaml([condPar]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        if: github.ref == 'refs/heads/main'
+        run: dep
+      - parallel:
+          - name: P1
+            if: github.ref == 'refs/heads/main'
+            run: p1
+          - name: P2
+            if: github.ref == 'refs/heads/main'
+            run: p2
+`,
+  );
+  assertThrows(
+    () => stepsYaml([step.parallel(condPar, b)]),
+    Error,
+    "Parallel groups cannot be nested.",
+  );
+});
+
 Deno.test("Step.kind and children describe composites", () => {
   setup();
   const leaf = step({ name: "Leaf", run: "l" });

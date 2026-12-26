@@ -274,8 +274,11 @@ export class Step<O extends string = never> implements ExpressionSource {
 
 export interface StepBuilder {
   <const O extends string = never>(
-    ...args: (StepConfig<O> | Step<string> | StepRef<string>)[]
+    arg: StepConfig<O> | Step<O> | StepRef<O>,
   ): StepRef<O>;
+  (
+    ...args: (StepConfig<string> | Step<string> | StepRef<string>)[]
+  ): StepRef;
   if(condition: ConditionLike): StepBuilder;
   dependsOn(...deps: StepLike[]): StepBuilder;
   comesAfter(...deps: StepLike[]): StepBuilder;
@@ -321,6 +324,19 @@ function andConditions(
 
 function createStepBuilder(init: StepBuilderInit): StepBuilder {
   const builder = function (...args: unknown[]): StepRef<string> {
+    if (args.length === 1 && args[0] instanceof StepRef) {
+      const ref = args[0] as StepRef<string>;
+      return new StepRef(ref.step, {
+        condition: ref.condition != null
+          ? andConditions(init.condition, ref.condition)
+          : init.condition,
+        dependencies: [...ref.dependencies, ...(init.dependencies ?? [])],
+        afterDependencies: [
+          ...ref.afterDependencies,
+          ...(init.afterDependencies ?? []),
+        ],
+      });
+    }
     const s = buildStepFromArgs(...args);
     // don't merge config.if here — it's already picked up by
     // computeEffectiveConditions (for the step itself) and
