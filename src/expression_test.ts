@@ -1264,6 +1264,23 @@ Deno.test("a lone quote is not treated as a literal", () => {
   assertEquals(v.equals("x").toExpression(), "' == 'x'");
 });
 
+Deno.test("unbalanced trailing quotes are not treated as string literals", () => {
+  assertEquals(
+    new ExpressionValue("'''").equals("'").toExpression(),
+    "''' == ''''",
+  );
+  assertEquals(
+    new ExpressionValue("'a''").equals("a'").toExpression(),
+    "'a'' == 'a'''",
+  );
+  // valid escaped quotes still simplify
+  assertEquals(new ExpressionValue("''''").equals("'").toExpression(), "true");
+  assertEquals(
+    new ExpressionValue("'a'''").equals("a'").toExpression(),
+    "true",
+  );
+});
+
 // --- not: precedence and double negation ---
 
 Deno.test("not parenthesizes raw conditions containing logical operators", () => {
