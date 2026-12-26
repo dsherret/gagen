@@ -1278,7 +1278,9 @@ class InlineValue extends ExpressionValue {
 // --- defineExprObj: lift plain values into expression/condition types ---
 
 /** Maps a property type to Condition (for booleans/conditions) or ExpressionValue (for values). */
-export type ExprOf<T> = [T] extends [boolean | Condition] ? Condition
+export type ExprOf<T> = T extends boolean | Condition ? Condition
+  : boolean extends T ? Condition | ExpressionValue
+  : Condition extends T ? Condition | ExpressionValue
   : ExpressionValue;
 
 /** Maps all properties of an object to their expression/condition form. */

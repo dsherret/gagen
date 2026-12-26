@@ -8,6 +8,7 @@ import {
   expr,
   type ExpressionSource,
   ExpressionValue,
+  type ExprOf,
   formatLiteral,
   fromJSON,
   FunctionCallCondition,
@@ -1989,4 +1990,51 @@ Deno.test("expr.defineObj keeps keys and is usable in conditions", () => {
   const m = expr.defineObj({ os: "linux", count: 2, skip: false });
   assertEquals(Object.keys(m), ["os", "count", "skip"]);
   assertEquals(m.skip.or(m.os.equals("linux")).toExpression(), "true");
+});
+
+Deno.test("ExprOf distributes over union types matching runtime values", () => {
+  type AssertTrue<T extends true> = T;
+  type IsExact<A, B> = (<T>() => T extends A ? 1 : 2) extends
+    (<T>() => T extends B ? 1 : 2) ? true : false;
+
+  const _boolCheck: AssertTrue<IsExact<ExprOf<boolean>, Condition>> = true;
+  const _strCheck: AssertTrue<IsExact<ExprOf<string>, ExpressionValue>> = true;
+  const _unionCheck: AssertTrue<
+    IsExact<ExprOf<string | boolean>, Condition | ExpressionValue>
+  > = true;
+  const _mixedExprCheck: AssertTrue<
+    IsExact<ExprOf<Condition | ExpressionValue>, Condition | ExpressionValue>
+  > = true;
+  const _exprOrFalseCheck: AssertTrue<
+    IsExact<ExprOf<ExpressionValue | false>, Condition | ExpressionValue>
+  > = true;
+  const _unknownCheck: AssertTrue<
+    IsExact<ExprOf<unknown>, Condition | ExpressionValue>
+  > = true;
+  const _neverCheck: AssertTrue<IsExact<ExprOf<never>, never>> = true;
+  const _anyCheck: AssertTrue<
+    // deno-lint-ignore no-explicit-any
+    IsExact<ExprOf<any>, Condition | ExpressionValue>
+  > = true;
+
+  const val = true as string | boolean;
+  const m = expr.defineObj({ val });
+  const _defineObjCheck: AssertTrue<
+    IsExact<typeof m.val, Condition | ExpressionValue>
+  > = true;
+  assertEquals(
+    [
+      _boolCheck,
+      _strCheck,
+      _unionCheck,
+      _mixedExprCheck,
+      _exprOrFalseCheck,
+      _unknownCheck,
+      _neverCheck,
+      _anyCheck,
+      _defineObjCheck,
+    ],
+    [true, true, true, true, true, true, true, true, true],
+  );
+  assertEquals(m.val instanceof Condition, true);
 });
