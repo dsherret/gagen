@@ -460,7 +460,7 @@ class NotCondition extends Condition {
 
   override not(): Condition {
     // `!!x` is the same as `x`
-    return this.#inner;
+    return this.#inner[internal.withSources](this.sources);
   }
 
   override [internal.withSources](

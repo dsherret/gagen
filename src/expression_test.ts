@@ -1296,6 +1296,18 @@ Deno.test("double not preserves sources", () => {
   assertEquals(c.not().not().sources.has(s), true);
 });
 
+Deno.test("NotCondition.not() preserves sources attached via withSources", () => {
+  const s1 = { id: "s1" };
+  const s2 = { id: "s2" };
+  const a = new ExpressionValue("steps.a.outputs.x", s1).startsWith("v").not();
+  const b = new ExpressionValue("steps.a.outputs.x", s2).startsWith("v").not();
+  const merged = a.and(b);
+  const unnegated = merged.not();
+  assertEquals(unnegated.toExpression(), "startsWith(steps.a.outputs.x, 'v')");
+  assertEquals(unnegated.sources.has(s1), true);
+  assertEquals(unnegated.sources.has(s2), true);
+});
+
 Deno.test("ExpressionValue.not() parenthesizes its expression", () => {
   assertEquals(expr("matrix.skip").not().toExpression(), "!(matrix.skip)");
 });
