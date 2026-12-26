@@ -420,6 +420,145 @@ jobs:
   );
 });
 
+Deno.test("shared dependency preserves status check functions across simplification", () => {
+  setup();
+  const shared = step({ name: "Shared", run: "s" });
+  const shared2 = step({ name: "Shared2", run: "s2" });
+  const shared3 = step({ name: "Shared3", run: "s3" });
+
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(shared).if(conditions.status.failure())({
+        name: "OnFail",
+        run: "f",
+      }),
+      step.dependsOn(shared).if(conditions.status.failure().not())({
+        name: "OnNotFail",
+        run: "nf",
+      }),
+      step.dependsOn(shared2).if(
+        conditions.status.failure().and(isBranch("main")),
+      )({ name: "FailMain", run: "fm" }),
+      step.dependsOn(shared2).if(
+        conditions.status.failure().not().and(isBranch("main")),
+      )({ name: "NotFailMain", run: "nfm" }),
+      step.dependsOn(shared3).if(isBranch("main"))({
+        name: "Main",
+        run: "m",
+      }),
+      step.dependsOn(shared3).if(
+        conditions.status.always().and(isBranch("main")),
+      )({ name: "AlwaysMain", run: "am" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: always()
+        run: s
+      - name: OnFail
+        if: failure()
+        run: f
+      - name: OnNotFail
+        if: '!failure()'
+        run: nf
+      - name: Shared2
+        if: always() && github.ref == 'refs/heads/main'
+        run: s2
+      - name: FailMain
+        if: failure() && github.ref == 'refs/heads/main'
+        run: fm
+      - name: NotFailMain
+        if: '!failure() && github.ref == ''refs/heads/main'''
+        run: nfm
+      - name: Shared3
+        if: github.ref == 'refs/heads/main' || (always() && github.ref == 'refs/heads/main')
+        run: s3
+      - name: Main
+        if: github.ref == 'refs/heads/main'
+        run: m
+      - name: AlwaysMain
+        if: always() && github.ref == 'refs/heads/main'
+        run: am
+`,
+  );
+});
+
+Deno.test("complement elimination preserves always() when a third term has a status check", () => {
+  setup();
+  const shared = step({ name: "Shared", run: "s" });
+
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(shared).if(isBranch("main"))({ name: "A", run: "a" }),
+      step.dependsOn(shared).if(isBranch("main").not())({
+        name: "B",
+        run: "b",
+      }),
+      step.dependsOn(shared).if(conditions.status.failure())({
+        name: "C",
+        run: "c",
+      }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: always()
+        run: s
+      - name: A
+        if: github.ref == 'refs/heads/main'
+        run: a
+      - name: B
+        if: github.ref != 'refs/heads/main'
+        run: b
+      - name: C
+        if: failure()
+        run: c
+`,
+  );
+});
+
+Deno.test("step-output condition with status check propagates always() to dependencies", () => {
+  setup();
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo run=true >> $GITHUB_OUTPUT",
+    outputs: ["run"],
+  });
+  const prep = step({ name: "Prep", run: "prep" });
+  const cleanup = step.dependsOn(prep).if(
+    conditions.status.always().and(check.outputs.run.equals("true")),
+  )({ name: "Cleanup", run: "cleanup" });
+
+  assertEquals(
+    stepsYaml([check, cleanup]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo run=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: always()
+        run: prep
+      - name: Cleanup
+        if: always() && steps.check.outputs.run == 'true'
+        run: cleanup
+`,
+  );
+});
+
 Deno.test("an always-false step drops the dependencies it alone pulled in", () => {
   setup();
   const onlyDep = step({ name: "OnlyDep", run: "d" });

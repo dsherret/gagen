@@ -1539,6 +1539,89 @@ Deno.test("conditions.status.always() is not treated as always-true", () => {
   );
 });
 
+Deno.test("status check functions are preserved when ORed with always-true", () => {
+  const s = { id: "s1" };
+  assertEquals(
+    conditions.status.always().or(conditions.isTrue()).toExpression(),
+    "always()",
+  );
+  assertEquals(
+    conditions.isTrue().or(conditions.status.always()).toExpression(),
+    "always()",
+  );
+  assertEquals(
+    conditions.status.failure().or(conditions.isTrue()).toExpression(),
+    "always()",
+  );
+  assertEquals(
+    conditions.status.success().or(conditions.isTrue()).toExpression(),
+    "always()",
+  );
+  assertEquals(
+    conditions.status.cancelled().or(conditions.isTrue()).toExpression(),
+    "always()",
+  );
+  const sourced = conditions.status.always().and(cmp("a", "1", [s])).or(true);
+  assertEquals(sourced.toExpression(), "always()");
+  assertEquals(sourced.sources.has(s), true);
+  // case-insensitive raw status calls are recognized
+  assertEquals(
+    raw("ALWAYS()").or(conditions.isTrue()).toExpression(),
+    "always()",
+  );
+  assertEquals(
+    raw("Failure()").or(conditions.isTrue()).toExpression(),
+    "always()",
+  );
+  // status names inside string literals or property/identifier names do not match
+  assertEquals(
+    expr("x").equals("always()").or(conditions.isTrue()).toExpression(),
+    "true",
+  );
+  assertEquals(
+    expr("x").equals("it's always()").or(conditions.isTrue()).toExpression(),
+    "true",
+  );
+  assertEquals(
+    raw("steps.always()").or(conditions.isTrue()).toExpression(),
+    "true",
+  );
+  assertEquals(
+    raw("foo_always()").or(conditions.isTrue()).toExpression(),
+    "true",
+  );
+});
+
+Deno.test("absorption does not drop the only status check function", () => {
+  const a = cmp("a", "1");
+  assertEquals(
+    conditions.status.always().and(a).or(a).toExpression(),
+    "(always() && a == '1') || a == '1'",
+  );
+  assertEquals(
+    conditions.status.failure().and(a).or(a).toExpression(),
+    "(failure() && a == '1') || a == '1'",
+  );
+  assertEquals(
+    conditions.status.success().and(a).or(a).toExpression(),
+    "(success() && a == '1') || a == '1'",
+  );
+  assertEquals(
+    conditions.status.cancelled().and(a).or(a).toExpression(),
+    "(cancelled() && a == '1') || a == '1'",
+  );
+  assertEquals(
+    conditions.status.always().or(a).and(a).toExpression(),
+    "(always() || a == '1') && a == '1'",
+  );
+  // when another surviving term has a status check, absorption still applies
+  assertEquals(
+    conditions.status.always().and(a).or(conditions.status.always())
+      .toExpression(),
+    "always()",
+  );
+});
+
 Deno.test("conditions.isTag without a tag matches any tag", () => {
   assertEquals(
     conditions.isTag().toExpression(),
