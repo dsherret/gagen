@@ -709,28 +709,36 @@ export class Job implements ExpressionSource {
       for (const dep of entry.deps) {
         const to = repOf(dep);
         if (to === from) {
-          if (s !== dep) {
+          if (s === dep) {
             throw new Error(
-              `Steps in a parallel group cannot depend on each other: ${
-                stepLabel(dep)
-              } → ${stepLabel(s)}`,
+              `Cycle detected in step ordering: ${stepLabel(s)} → ${
+                stepLabel(s)
+              }`,
             );
           }
-          continue;
+          throw new Error(
+            `Steps in a parallel group cannot depend on each other: ${
+              stepLabel(dep)
+            } → ${stepLabel(s)}`,
+          );
         }
         cEntry.deps.add(to);
       }
       for (const dep of entry.afterDeps) {
         const to = repOf(dep);
         if (to === from) {
-          if (s !== dep) {
+          if (s === dep) {
             throw new Error(
-              `Steps in a parallel group cannot be ordered after each other: ${
-                stepLabel(dep)
-              } → ${stepLabel(s)}`,
+              `Cycle detected in step ordering: ${stepLabel(s)} → ${
+                stepLabel(s)
+              }`,
             );
           }
-          continue;
+          throw new Error(
+            `Steps in a parallel group cannot be ordered after each other: ${
+              stepLabel(dep)
+            } → ${stepLabel(s)}`,
+          );
         }
         cEntry.afterDeps.add(to);
       }
