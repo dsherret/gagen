@@ -27,8 +27,7 @@ export async function runCli(runCommand: CommandRunner = runCommandSync) {
   }
   assertKnownFlags(args);
 
-  const workflowsDir = findDir("workflows");
-  const actionsDir = findDir("actions");
+  const { workflowsDir, actionsDir } = findGithubDirs();
 
   if (!workflowsDir && !actionsDir) {
     console.error("No .github/workflows or .github/actions directory found.");
@@ -249,13 +248,27 @@ function findFiles(dir: string, extensions: readonly string[]): string[] {
   return results;
 }
 
-function findDir(folderName: string): string | undefined {
+function findGithubDirs(): {
+  workflowsDir: string | undefined;
+  actionsDir: string | undefined;
+} {
   let dir = resolve(".");
   while (true) {
-    const candidate = join(dir, ".github", folderName);
-    if (fs.existsSync(candidate)) return candidate;
+    const workflowsCandidate = join(dir, ".github", "workflows");
+    const actionsCandidate = join(dir, ".github", "actions");
+    const workflowsDir = fs.existsSync(workflowsCandidate)
+      ? workflowsCandidate
+      : undefined;
+    const actionsDir = fs.existsSync(actionsCandidate)
+      ? actionsCandidate
+      : undefined;
+    if (workflowsDir || actionsDir) {
+      return { workflowsDir, actionsDir };
+    }
     const parent = dirname(dir);
-    if (parent === dir) return undefined;
+    if (parent === dir || fs.existsSync(join(dir, ".git"))) {
+      return { workflowsDir: undefined, actionsDir: undefined };
+    }
     dir = parent;
   }
 }
