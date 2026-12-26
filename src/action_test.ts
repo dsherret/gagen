@@ -206,6 +206,36 @@ Deno.test("action resolves step dependencies and propagates conditions", () => {
   ]);
 });
 
+Deno.test("action rejects self-referential step dependencies", () => {
+  setup();
+  const self = step({
+    id: "self",
+    name: "Self",
+    shell: "bash",
+    run: "echo x=1 >> $GITHUB_OUTPUT",
+    outputs: ["x"],
+  });
+
+  for (
+    const bad of [
+      self.dependsOn(self),
+      self.comesAfter(self),
+      self.if(self.outputs.x.equals("1")),
+    ]
+  ) {
+    assertThrows(
+      () =>
+        action({
+          name: "a",
+          description: "d",
+          steps: [bad],
+        }).toYamlString(),
+      Error,
+      "Cycle detected in step ordering: Self → Self",
+    );
+  }
+});
+
 Deno.test("action requires a shell on run steps", () => {
   setup();
   assertThrows(
