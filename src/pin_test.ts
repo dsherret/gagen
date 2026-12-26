@@ -1685,6 +1685,90 @@ Deno.test("cli --pull-versions reports conflicts between the two folders", async
   }
 });
 
+Deno.test("cli does not walk past the closest .github or .git boundary into a parent repo", async () => {
+  // inner repo with only .github/workflows must not pick up outer .github/actions
+  const outerWithActions = createTempDir({
+    ".github/actions/setup/action.mjs": generateScript,
+    "inner/.git/HEAD": "ref: refs/heads/main\n",
+    "inner/.github/workflows/ci.mjs": generateScript,
+  });
+  try {
+    const { exitCode } = await runCliIn(join(outerWithActions, "inner"), []);
+    assertEquals(exitCode, undefined);
+    assertEquals(
+      fs.existsSync(
+        join(outerWithActions, "inner/.github/workflows/ci.generated.yml"),
+      ),
+      true,
+    );
+    assertEquals(
+      fs.existsSync(
+        join(outerWithActions, ".github/actions/setup/ci.generated.yml"),
+      ),
+      false,
+    );
+  } finally {
+    Deno.removeSync(outerWithActions, { recursive: true });
+  }
+
+  // inner repo with only .github/actions must not pick up outer .github/workflows
+  const outerWithWorkflows = createTempDir({
+    ".github/workflows/ci.mjs": generateScript,
+    "inner/.git/HEAD": "ref: refs/heads/main\n",
+    "inner/.github/actions/setup/action.mjs": generateScript,
+  });
+  try {
+    const { exitCode } = await runCliIn(
+      join(outerWithWorkflows, "inner"),
+      [],
+    );
+    assertEquals(exitCode, undefined);
+    assertEquals(
+      fs.existsSync(
+        join(
+          outerWithWorkflows,
+          "inner/.github/actions/setup/ci.generated.yml",
+        ),
+      ),
+      true,
+    );
+    assertEquals(
+      fs.existsSync(
+        join(outerWithWorkflows, ".github/workflows/ci.generated.yml"),
+      ),
+      false,
+    );
+  } finally {
+    Deno.removeSync(outerWithWorkflows, { recursive: true });
+  }
+
+  // inner git repo with neither folder must stop at .git instead of running outer scripts
+  const emptyInnerRepo = createTempDir({
+    ".github/workflows/ci.mjs": generateScript,
+    "inner/.git/HEAD": "ref: refs/heads/main\n",
+    "inner/sub/file.txt": "hi\n",
+  });
+  try {
+    const { output, exitCode } = await runCliIn(
+      join(emptyInnerRepo, "inner/sub"),
+      [],
+    );
+    assertEquals(exitCode, 1);
+    assertStringIncludes(
+      output,
+      "No .github/workflows or .github/actions directory found.",
+    );
+    assertEquals(
+      fs.existsSync(
+        join(emptyInnerRepo, ".github/workflows/ci.generated.yml"),
+      ),
+      false,
+    );
+  } finally {
+    Deno.removeSync(emptyInnerRepo, { recursive: true });
+  }
+});
+
 // --- helpers ---
 
 function roundTrip(original: string): string {
