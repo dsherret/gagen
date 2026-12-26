@@ -999,6 +999,116 @@ Deno.test("writeOrLint hash mode does not reuse narrowed tags", async () => {
   }
 });
 
+Deno.test("writeOrLint --lint fails when existing file has unpinned uses in hash mode", async () => {
+  const wf = lockfileWorkflow("actions/checkout@v6");
+  const { dir, filePath } = tempFilePath();
+  try {
+    // written without pinning
+    wf.writeOrLint({ filePath, pinDeps: false });
+    const unpinned = await captureRun(
+      ["--lint"],
+      () => wf.writeOrLint({ filePath }),
+    );
+    assertEquals(unpinned.exitCode, 1);
+    assertStringIncludes(unpinned.output, "is out of date");
+
+    // written in lockfile mode with no full tag (`@v6 # v6`), then linted in hash mode
+    wf.writeOrLint({ filePath, pinDeps: { narrow: () => undefined } });
+    const fromLockfile = await captureRun(
+      ["--lint"],
+      () => wf.writeOrLint({ filePath }),
+    );
+    assertEquals(fromLockfile.exitCode, 1);
+    assertStringIncludes(fromLockfile.output, "is out of date");
+
+    // non-pinnable refs and explicit commit hashes still pass --lint
+    const noPinNeeded = workflow({
+      name: "ci",
+      on: {},
+      jobs: [{
+        id: "build",
+        runsOn: "ubuntu-latest",
+        steps: [
+          step({ uses: "./local-action" }),
+          step({ uses: "docker://alpine:3.20" }),
+          step({ uses: `actions/checkout@${HASH}` }),
+        ],
+      }],
+    });
+    noPinNeeded.writeOrLint({ filePath, pinDeps: false });
+    const ok = await captureRun(
+      ["--lint"],
+      () => noPinNeeded.writeOrLint({ filePath }),
+    );
+    assertEquals(ok.exitCode, undefined);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("writeOrLint --lint fails when existing file has unpinned uses in lockfile mode", async () => {
+  const { dir, filePath } = tempFilePath();
+  try {
+    // unnarrowed partial action version (missing pin comment)
+    const partial = lockfileWorkflow("actions/checkout@v6");
+    partial.writeOrLint({ filePath, pinDeps: false });
+    const unnarrowed = await captureRun(
+      ["--lint"],
+      () => partial.writeOrLint({ filePath, pinDeps: "lockfile" }),
+    );
+    assertEquals(unnarrowed.exitCode, 1);
+    assertStringIncludes(unnarrowed.output, "is out of date");
+
+    // partial version recorded as `@v6 # v6` (no full tag) passes --lint
+    partial.writeOrLint({ filePath, pinDeps: { narrow: () => undefined } });
+    const recorded = await captureRun(
+      ["--lint"],
+      () => partial.writeOrLint({ filePath, pinDeps: "lockfile" }),
+    );
+    assertEquals(recorded.exitCode, undefined);
+
+    // unpinned reusable workflow fails --lint in lockfile mode
+    const reusable = workflow({
+      name: "ci",
+      on: {},
+      jobs: [{
+        id: "call",
+        uses: "owner/repo/.github/workflows/release.yml@v1",
+      }],
+    });
+    reusable.writeOrLint({ filePath, pinDeps: false });
+    const unpinnedWorkflow = await captureRun(
+      ["--lint"],
+      () => reusable.writeOrLint({ filePath, pinDeps: "lockfile" }),
+    );
+    assertEquals(unpinnedWorkflow.exitCode, 1);
+    assertStringIncludes(unpinnedWorkflow.output, "is out of date");
+
+    // full version tags and branch refs on actions do not need narrowing
+    const nonNarrowable = workflow({
+      name: "ci",
+      on: {},
+      jobs: [{
+        id: "build",
+        runsOn: "ubuntu-latest",
+        steps: [
+          step({ uses: "actions/checkout@v6.0.1" }),
+          step({ uses: "actions/checkout@main" }),
+          step({ uses: "./local-action" }),
+        ],
+      }],
+    });
+    nonNarrowable.writeOrLint({ filePath, pinDeps: false });
+    const ok = await captureRun(
+      ["--lint"],
+      () => nonNarrowable.writeOrLint({ filePath, pinDeps: "lockfile" }),
+    );
+    assertEquals(ok.exitCode, undefined);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
 Deno.test("writeOrLint lockfile mode keeps a reusable workflow's hash", async () => {
   const wf = workflow({
     name: "ci",
