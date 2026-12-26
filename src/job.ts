@@ -191,6 +191,7 @@ function propagatableCondition(
   condition: ConditionLike | undefined,
 ): ConditionLike | undefined {
   if (condition == null) return undefined;
+  if (isAlwaysFalse(condition)) return conditions.isFalse();
   let hasStepSource = false;
   if (condition instanceof Condition) {
     for (const source of condition.sources) {
@@ -238,11 +239,10 @@ function propagatableRunCondition(item: StepLike): ConditionLike | undefined {
   const normalized = normalizeStepLike(item);
 
   if (normalized instanceof StepRef) {
-    const inner = propagatableRunCondition(normalized.step);
-    if (normalized.condition == null) return inner;
-    const own = propagatableCondition(normalized.condition);
-    if (own == null) return undefined;
-    return combineAndConditions(own, inner);
+    return combineAndConditions(
+      propagatableCondition(normalized.condition),
+      propagatableRunCondition(normalized.step),
+    );
   }
 
   if (normalized.children.length === 0) {
@@ -495,7 +495,10 @@ function addConditionSourceDeps(
   while (changed) {
     changed = false;
     for (const [step, entry] of [...graph]) {
+      const effective = effectiveConditionOf(step, entry);
+      if (effective != null && isAlwaysFalse(effective)) continue;
       for (const cond of [step.config.if, ...entry.contexts]) {
+        if (cond != null && isAlwaysFalse(cond)) continue;
         const sources = cond instanceof Condition
           ? cond.sources
           : cond instanceof ExpressionValue
@@ -1018,16 +1021,23 @@ function computeEffectiveConditions(
 ): Map<Step<string>, Condition | undefined> {
   const effective = new Map<Step<string>, Condition | undefined>();
   for (const s of steps) {
-    const entry = graph.get(s)!;
-    const ctx = combineContexts(entry);
-    const configIf = s.config.if != null ? toCondition(s.config.if) : undefined;
-    if (ctx != null && configIf != null) {
-      effective.set(s, deduplicateAndTerms(ctx.and(configIf)));
-    } else {
-      effective.set(s, ctx ?? configIf);
-    }
+    effective.set(s, effectiveConditionOf(s, graph.get(s)!));
   }
   return effective;
+}
+
+function effectiveConditionOf(
+  step: Step<string>,
+  entry: GraphEntry,
+): Condition | undefined {
+  const ctx = combineContexts(entry);
+  const configIf = step.config.if != null
+    ? toCondition(step.config.if)
+    : undefined;
+  if (ctx != null && configIf != null) {
+    return deduplicateAndTerms(ctx.and(configIf));
+  }
+  return ctx ?? configIf;
 }
 
 // --- condition simplification ---

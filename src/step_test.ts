@@ -774,6 +774,111 @@ jobs:
   );
 });
 
+Deno.test("an always-false step does not pull in condition-source steps or leak dependsOn deps", () => {
+  setup();
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const onlyDep = step({ name: "OnlyDep", run: "d" });
+
+  // always-false StepRef context with a step-output config.if
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.isFalse())({
+        name: "Deploy",
+        run: "deploy",
+        if: check.outputs.ok.equals("true"),
+      }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps: []
+`,
+  );
+
+  // always-false ANDed with a step-output condition still drops dependsOn deps
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(onlyDep).if(
+        conditions.isFalse().and(check.outputs.ok.equals("true")),
+      )({ name: "Deploy", run: "deploy" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps: []
+`,
+  );
+
+  // always-false config.if with a step-output StepRef context
+  assertEquals(
+    stepsYaml([
+      step.if(check.outputs.ok.equals("true"))({
+        name: "Deploy",
+        run: "deploy",
+        if: "false",
+      }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps: []
+`,
+  );
+
+  // composite/parallel with always-false members and a step-output StepRef condition drops deps
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(onlyDep).parallel(
+        step.if(check.outputs.ok.equals("true"))({
+          name: "A",
+          run: "a",
+          if: conditions.isFalse(),
+        }),
+        step({ name: "B", run: "b", if: conditions.isFalse() }),
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps: []
+`,
+  );
+
+  // visible step with an extra always-false branch carrying a step-output source
+  const shared = step({ name: "Shared", run: "s" });
+  assertEquals(
+    stepsYaml([
+      step.if(isBranch("main"))(shared),
+      step.if(conditions.isFalse().and(check.outputs.ok.equals("true")))(
+        shared,
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: github.ref == 'refs/heads/main'
+        run: s
+`,
+  );
+});
+
 Deno.test("the same step in two jobs resolves conditions independently", () => {
   setup();
   const shared = step({ name: "Shared", run: "s" });
