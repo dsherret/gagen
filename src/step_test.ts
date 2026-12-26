@@ -3,6 +3,7 @@ import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   artifact,
   conditions,
+  expr,
   type ExpressionValue,
   job,
   Step,
@@ -415,6 +416,137 @@ jobs:
         run: a
       - name: B
         if: github.ref != 'refs/heads/main'
+        run: b
+`,
+  );
+});
+
+Deno.test("non-complementary compound conditions are not collapsed to unconditional", () => {
+  setup();
+  const os = expr("matrix.os");
+  const arch = expr("matrix.arch");
+  const skip = expr("matrix.skip");
+  const msg = expr("matrix.msg");
+
+  // negated ORs differing in one nested comparison are both false when skip == 'true'
+  const shared1 = step({ name: "Shared1", run: "s1" });
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(shared1).if(
+        os.equals("linux").or(skip.equals("true")).not(),
+      )({
+        name: "A",
+        run: "a",
+      }),
+      step.dependsOn(shared1).if(
+        os.notEquals("linux").or(skip.equals("true")).not(),
+      )({ name: "B", run: "b" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared1
+        if: '!(matrix.os == ''linux'' || matrix.skip == ''true'') || !(matrix.os != ''linux'' || matrix.skip == ''true'')'
+        run: s1
+      - name: A
+        if: '!(matrix.os == ''linux'' || matrix.skip == ''true'')'
+        run: a
+      - name: B
+        if: '!(matrix.os != ''linux'' || matrix.skip == ''true'')'
+        run: b
+`,
+  );
+
+  // ORs of ANDs differing in one nested comparison are both false when arch != 'x64' && skip != 'true'
+  const shared2 = step({ name: "Shared2", run: "s2" });
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(shared2).if(
+        os.equals("linux").and(arch.equals("x64")).or(skip.equals("true")),
+      )({ name: "A", run: "a" }),
+      step.dependsOn(shared2).if(
+        os.notEquals("linux").and(arch.equals("x64")).or(skip.equals("true")),
+      )({ name: "B", run: "b" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared2
+        if: (matrix.os == 'linux' && matrix.arch == 'x64') || matrix.skip == 'true' || (matrix.os != 'linux' && matrix.arch == 'x64')
+        run: s2
+      - name: A
+        if: (matrix.os == 'linux' && matrix.arch == 'x64') || matrix.skip == 'true'
+        run: a
+      - name: B
+        if: (matrix.os != 'linux' && matrix.arch == 'x64') || matrix.skip == 'true'
+        run: b
+`,
+  );
+
+  // string literals containing " == " vs " != " are not complements
+  const shared3 = step({ name: "Shared3", run: "s3" });
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(shared3).if(msg.contains("a == b"))({
+        name: "A",
+        run: "a",
+      }),
+      step.dependsOn(shared3).if(msg.contains("a != b"))({
+        name: "B",
+        run: "b",
+      }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared3
+        if: 'contains(matrix.msg, ''a == b'') || contains(matrix.msg, ''a != b'')'
+        run: s3
+      - name: A
+        if: 'contains(matrix.msg, ''a == b'')'
+        run: a
+      - name: B
+        if: 'contains(matrix.msg, ''a != b'')'
+        run: b
+`,
+  );
+
+  // raw "!a && b" vs "a && b" are not complements (! binds tighter than &&)
+  const shared4 = step({ name: "Shared4", run: "s4" });
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(shared4).if("!matrix.a && matrix.b")({
+        name: "A",
+        run: "a",
+      }),
+      step.dependsOn(shared4).if("matrix.a && matrix.b")({
+        name: "B",
+        run: "b",
+      }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared4
+        if: (!matrix.a && matrix.b) || (matrix.a && matrix.b)
+        run: s4
+      - name: A
+        if: '!matrix.a && matrix.b'
+        run: a
+      - name: B
+        if: matrix.a && matrix.b
         run: b
 `,
   );
