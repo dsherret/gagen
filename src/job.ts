@@ -496,8 +496,13 @@ function addConditionSourceDeps(
     changed = false;
     for (const [step, entry] of [...graph]) {
       for (const cond of [step.config.if, ...entry.contexts]) {
-        if (!(cond instanceof Condition)) continue;
-        for (const source of cond.sources) {
+        const sources = cond instanceof Condition
+          ? cond.sources
+          : cond instanceof ExpressionValue
+          ? cond[internal.allSources]
+          : undefined;
+        if (sources == null) continue;
+        for (const source of sources) {
           if (!(source instanceof Step)) continue;
           const srcStep = source as Step<string>;
           if (!graph.has(srcStep)) {
