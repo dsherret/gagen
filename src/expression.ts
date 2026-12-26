@@ -184,7 +184,11 @@ export abstract class Condition {
     if (this.isAlwaysFalse()) return right;
     if (right.isAlwaysFalse()) return this;
     if (this.isAlwaysTrue() || right.isAlwaysTrue()) {
-      return new RawCondition("true", sourcesFrom(this, right));
+      const sources = sourcesFrom(this, right);
+      if (containsStatusCheck(this) || containsStatusCheck(right)) {
+        return new FunctionCallCondition("always", [], sources);
+      }
+      return new RawCondition("true", sources);
     }
     return deduplicatedLogical("||", this, right);
   }
@@ -823,6 +827,23 @@ function containsBinaryOperator(expression: string): boolean {
 }
 
 /**
+ * Checks whether a condition calls any GitHub Actions status check function
+ * (`always()`, `success()`, `failure()`, `cancelled()`). In GitHub Actions,
+ * omitting all status check functions causes the runner to implicitly wrap
+ * the condition in `success() && (...)`, so simplifications must keep at
+ * least one status check call whenever one was present.
+ */
+export function containsStatusCheck(condition: Condition): boolean {
+  const withoutStrings = condition.toExpression().replace(
+    /'(?:''|[^'])*'/g,
+    "''",
+  );
+  return /(?:^|[^A-Za-z0-9_.-])(?:always|success|failure|cancelled)\s*\(/i.test(
+    withoutStrings,
+  );
+}
+
+/**
  * Builds a logical condition (&&/||), deduplicating terms that appear on both
  * sides. For example, `(A && B).and(B && C)` produces `A && B && C` instead
  * of `A && B && B && C`.
@@ -847,13 +868,21 @@ function deduplicatedLogical(
   // absorption: for &&, drop any OR compound whose child appears as a sibling
   // term (e.g. (A || B) && B → B). Symmetrically for ||.
   const termExprs = new Set(allTerms.map((t) => t.toExpression()));
-  const absorbed = allTerms.filter((term) => {
+  const isAbsorbed = allTerms.map((term) => {
     const children = op === "&&"
       ? term[internal.flattenOr]()
       : term[internal.flattenAnd]();
-    if (children.length <= 1) return true;
-    return !children.some((c) => termExprs.has(c.toExpression()));
+    if (children.length <= 1) return false;
+    return children.some((c) => termExprs.has(c.toExpression()));
   });
+  const survivingHasStatusCheck = allTerms.some(
+    (term, i) => !isAbsorbed[i] && containsStatusCheck(term),
+  );
+  const absorbed = allTerms.filter(
+    (term, i) =>
+      !isAbsorbed[i] ||
+      (!survivingHasStatusCheck && containsStatusCheck(term)),
+  );
   const terms = absorbed.length > 0 ? absorbed : allTerms;
   const sources = sourcesFrom(left, right);
   // when absorption leaves a single term it is returned with only its own

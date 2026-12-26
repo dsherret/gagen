@@ -1,6 +1,8 @@
 import * as internal from "./internal.ts";
 import {
   Condition,
+  conditions,
+  containsStatusCheck,
   type ExpressionSource,
   ExpressionValue,
   isAlwaysFalse,
@@ -188,15 +190,29 @@ function propagatableCondition(
   condition: ConditionLike | undefined,
 ): ConditionLike | undefined {
   if (condition == null) return undefined;
+  let hasStepSource = false;
   if (condition instanceof Condition) {
     for (const source of condition.sources) {
-      if (source instanceof Step) return undefined;
+      if (source instanceof Step) {
+        hasStepSource = true;
+        break;
+      }
+    }
+  } else if (condition instanceof ExpressionValue) {
+    for (const source of condition[internal.allSources]) {
+      if (source instanceof Step) {
+        hasStepSource = true;
+        break;
+      }
     }
   }
-  if (condition instanceof ExpressionValue) {
-    for (const source of condition[internal.allSources]) {
-      if (source instanceof Step) return undefined;
-    }
+  if (hasStepSource) {
+    // dropping a step-output condition leaves the dependency ungated; if the
+    // original condition had a status check, emit always() so GitHub does not
+    // inject an implicit success() check
+    return containsStatusCheck(toCondition(condition))
+      ? conditions.status.always()
+      : undefined;
   }
   return condition;
 }
@@ -1110,7 +1126,11 @@ function complementEliminate(terms: Condition[]): Condition[] {
       for (let j = i + 1; j < terms.length; j++) {
         const merged = tryComplementMerge(terms[i], terms[j]);
         if (merged === "tautology") {
-          // A || !A = always true → no condition needed
+          // A || !A = always true → no condition needed, unless a status check
+          // function was present (which disables GitHub's implicit success())
+          if (terms.some(containsStatusCheck)) {
+            return [conditions.status.always()];
+          }
           return [];
         }
         if (merged !== undefined) {
@@ -1167,6 +1187,12 @@ function tryComplementMerge(
   for (let i = 1; i < filtered.length; i++) {
     result = result.and(filtered[i]);
   }
+  if (
+    (containsStatusCheck(a) || containsStatusCheck(b)) &&
+    !containsStatusCheck(result)
+  ) {
+    return conditions.status.always().and(result);
+  }
   return result;
 }
 
@@ -1210,8 +1236,15 @@ function applyAbsorption(terms: Condition[]): Condition[] {
     }
   }
 
+  const survivingHasStatusCheck = termSets.some(
+    ({ condition }, i) => !absorbed.has(i) && containsStatusCheck(condition),
+  );
   return termSets
-    .filter((_, i) => !absorbed.has(i))
+    .filter(
+      ({ condition }, i) =>
+        !absorbed.has(i) ||
+        (!survivingHasStatusCheck && containsStatusCheck(condition)),
+    )
     .map(({ condition }) => condition);
 }
 
@@ -1254,6 +1287,12 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
     const children = term[internal.flattenAnd]();
     const filtered = children.filter((c) => !common.has(c.toExpression()));
     if (filtered.length === 0) {
+      if (
+        terms.some(containsStatusCheck) &&
+        !commonConditions.some(containsStatusCheck)
+      ) {
+        return undefined;
+      }
       // branch is entirely common — whole expression = just common terms
       let result = commonConditions[0];
       for (let i = 1; i < commonConditions.length; i++) {
