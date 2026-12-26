@@ -619,6 +619,68 @@ jobs:
   );
 });
 
+Deno.test("ExpressionValue in if pulls in and orders its source step", () => {
+  setup();
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo run=true >> $GITHUB_OUTPUT",
+    outputs: ["run"],
+  });
+  const deploy = step({
+    name: "Deploy",
+    if: fromJSON(check.outputs.run),
+    run: "echo deploy",
+  });
+
+  // pulled in automatically when unlisted
+  assertEquals(
+    stepsYaml([deploy]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo run=true >> $GITHUB_OUTPUT
+      - name: Deploy
+        if: fromJSON(steps.check.outputs.run)
+        run: echo deploy
+`,
+  );
+
+  // ordered before consumer even when listed after it, including StepRef context
+  const refDeploy = step.if(check.outputs.run)({
+    name: "RefDeploy",
+    run: "echo ref",
+  });
+  assertEquals(
+    stepsYaml([refDeploy, check]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo run=true >> $GITHUB_OUTPUT
+      - name: RefDeploy
+        if: steps.check.outputs.run
+        run: echo ref
+`,
+  );
+
+  // rejected inside a parallel block
+  assertThrows(
+    () => stepsYaml([step.parallel(check, deploy)]),
+    Error,
+    "Steps in a parallel group cannot depend on each other: Check → Deploy",
+  );
+});
+
 Deno.test("complement elimination preserves always() when a third term has a status check", () => {
   setup();
   const shared = step({ name: "Shared", run: "s" });
