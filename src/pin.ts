@@ -431,6 +431,28 @@ export function pinParsedYaml(
 }
 
 /**
+ * Gets whether any `uses:` line in `yamlStr` requires pinning under `kind`
+ * without having a matching entry in `pins`.
+ */
+export function hasUnpinnedUses(
+  yamlStr: string,
+  pins: readonly PinEntry[],
+  kind: PinKind,
+): boolean {
+  const pinnedOriginals = new Set(pins.map((p) => p.original));
+  for (const line of yamlStr.split("\n")) {
+    const usesLine = parseUsesLine(line);
+    if (usesLine == null) continue;
+    const { value: usesValue } = splitQuotedScalar(usesLine.scalar);
+    const parsed = parseActionUses(usesValue);
+    if (parsed == null) continue;
+    if (!needsPinning(parsed, kind)) continue;
+    if (!pinnedOriginals.has(usesValue)) return true;
+  }
+  return false;
+}
+
+/**
  * Replaces pinned hashes in a parsed YAML object with their original
  * tag/branch refs using the provided pin mapping.
  *
@@ -722,6 +744,13 @@ function isReusableWorkflow(parsed: ParsedUses): boolean {
 function isReusableWorkflowUses(uses: string): boolean {
   const parsed = parseActionUses(uses);
   return parsed != null && isReusableWorkflow(parsed);
+}
+
+function needsPinning(parsed: ParsedUses, kind: PinKind): boolean {
+  if (kind === "hash") return !isCommitHash(parsed.ref);
+  return isReusableWorkflow(parsed)
+    ? !isCommitHash(parsed.ref)
+    : isNarrowableVersionRef(parsed.ref);
 }
 
 const tagCommitsByRepo = new Map<string, Map<string, string>>();

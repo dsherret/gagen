@@ -4,6 +4,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { parse } from "@std/yaml/parse";
 import {
+  hasUnpinnedUses,
   narrowYamlContent,
   parseLockfilePins,
   parsePinComments,
@@ -59,19 +60,25 @@ export function writeOrLintYaml(
     const existing = readForLint(options.filePath);
     let parsedExisting: unknown;
     let parsedExpected: unknown;
+    let outOfDate = false;
 
     if (pinning != null) {
       // compare in the pinned direction: a ref always maps to one hash,
       // while a hash may have been written by more than one ref
       const pins = parsePins(existing, pinning);
-      parsedExisting = parse(existing);
-      parsedExpected = pinParsedYaml(parse(expected), pins);
+      if (hasUnpinnedUses(expected, pins, pinning.kind)) {
+        outOfDate = true;
+      } else {
+        parsedExisting = parse(existing);
+        parsedExpected = pinParsedYaml(parse(expected), pins);
+      }
     } else {
       parsedExisting = parse(existing);
       parsedExpected = parse(expected);
     }
 
     if (
+      outOfDate ||
       JSON.stringify(parsedExisting) !== JSON.stringify(parsedExpected)
     ) {
       console.error(
