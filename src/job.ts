@@ -28,6 +28,7 @@ import {
   type StepLike,
   StepRef,
   toCondition,
+  unwrapStep,
   unwrapSteps,
 } from "./step.ts";
 
@@ -335,6 +336,7 @@ function flattenStepLike(
   membership: Membership,
   contextCondition?: ConditionLike,
   parallelGroup?: Step<string>,
+  forcedDropped?: ReadonlySet<Step<string>>,
 ): Step<string>[] {
   const item = normalizeStepLike(rawItem);
   if (item instanceof StepRef) {
@@ -359,6 +361,7 @@ function flattenStepLike(
             membership,
             newContext,
             childGroup,
+            forcedDropped,
           ),
         );
       }
@@ -386,6 +389,8 @@ function flattenStepLike(
           deferredAfterDeps,
           membership,
           compositeDepsCtx,
+          undefined,
+          forcedDropped,
         );
         for (const s of contributed) {
           const entry = graph.get(s)!;
@@ -401,15 +406,18 @@ function flattenStepLike(
     }
 
     // StepRef wrapping leaf step
+    const effectiveCtx = forcedDropped?.has(step)
+      ? conditions.isFalse()
+      : newContext;
     const entry = ensureEntry(graph, step);
     if (isLeaf) leafSteps.push(step);
     if (parallelGroup) recordMember(membership, parallelGroup, step);
-    applyContextCondition(entry, newContext);
+    applyContextCondition(entry, effectiveCtx);
     // include step's config.if in the dep context. both the context and the
     // config.if are filtered so output-referencing conditions don't propagate
     // to dependencies (which would create a circular condition dependency).
     const depContext = combineAndConditions(
-      propagatableCondition(newContext),
+      propagatableCondition(effectiveCtx),
       propagatableConfigIf(step),
     );
     for (const dep of item.dependencies) {
@@ -420,6 +428,7 @@ function flattenStepLike(
         deferredAfterDeps,
         membership,
         depContext,
+        forcedDropped,
       );
     }
     for (const dep of item.afterDependencies) {
@@ -446,6 +455,7 @@ function flattenStepLike(
           membership,
           contextCondition,
           childGroup,
+          forcedDropped,
         ),
       );
     }
@@ -453,10 +463,13 @@ function flattenStepLike(
   }
 
   // leaf step
+  const effectiveCtx = forcedDropped?.has(item)
+    ? conditions.isFalse()
+    : contextCondition;
   const entry = ensureEntry(graph, item);
   if (isLeaf) leafSteps.push(item);
   if (parallelGroup) recordMember(membership, parallelGroup, item);
-  applyContextCondition(entry, contextCondition);
+  applyContextCondition(entry, effectiveCtx);
   return [item];
 }
 
@@ -468,6 +481,7 @@ function flattenDep(
   deferredAfterDeps: DeferredAfterDep[],
   membership: Membership,
   contextCondition?: ConditionLike,
+  forcedDropped?: ReadonlySet<Step<string>>,
 ): void {
   const steps = flattenStepLike(
     dep,
@@ -477,6 +491,8 @@ function flattenDep(
     deferredAfterDeps,
     membership,
     contextCondition,
+    undefined,
+    forcedDropped,
   );
   for (const s of steps) {
     targetSet.add(s);
@@ -586,26 +602,53 @@ export class Job implements ExpressionSource {
       };
     }
 
-    const graph = new Map<Step<string>, GraphEntry>();
-    const leafSteps: Step<string>[] = [];
-    const deferredAfterDeps: DeferredAfterDep[] = [];
-    const membership: Membership = {
-      memberToGroup: new Map(),
-      groupMembers: new Map(),
-    };
+    const forcedDropped = new Set<Step<string>>();
+    let graph: Map<Step<string>, GraphEntry>;
+    let leafSteps: Step<string>[];
+    let deferredAfterDeps: DeferredAfterDep[];
+    let membership: Membership;
 
-    for (const item of this.#leafItems) {
-      flattenStepLike(
-        item,
-        graph,
-        true,
-        leafSteps,
-        deferredAfterDeps,
-        membership,
-      );
+    while (true) {
+      graph = new Map<Step<string>, GraphEntry>();
+      leafSteps = [];
+      deferredAfterDeps = [];
+      membership = {
+        memberToGroup: new Map(),
+        groupMembers: new Map(),
+      };
+
+      for (const item of this.#leafItems) {
+        flattenStepLike(
+          item,
+          graph,
+          true,
+          leafSteps,
+          deferredAfterDeps,
+          membership,
+          undefined,
+          undefined,
+          forcedDropped.size > 0 ? forcedDropped : undefined,
+        );
+      }
+
+      addConditionSourceDeps(graph);
+
+      // if any wait/cancel step only targets always-false steps, re-flatten
+      // with it forced to false so its own dependsOn and condition-source
+      // steps are pruned without poisoning shared conditional deps
+      let foundNewlyDropped = false;
+      for (const s of graph.keys()) {
+        if (
+          !forcedDropped.has(s) &&
+          !isDroppedStep(s, graph) &&
+          hasOnlyDroppedWaitCancelTargets(s, graph)
+        ) {
+          forcedDropped.add(s);
+          foundNewlyDropped = true;
+        }
+      }
+      if (!foundNewlyDropped) break;
     }
-
-    addConditionSourceDeps(graph);
 
     // resolve deferred after-deps: only add ordering edges for steps
     // already present in the graph (comesAfter does not pull in steps)
@@ -631,10 +674,7 @@ export class Job implements ExpressionSource {
     const { graph, leafSteps } = this.#buildGraph();
     const priority = computePriorities(graph, leafSteps);
     const ordered = topoSort(new Set(graph.keys()), priority, graph);
-    return ordered.filter((s) => {
-      const cond = effectiveConditionOf(s, graph.get(s)!);
-      return cond == null || !isAlwaysFalse(cond);
-    });
+    return ordered.filter((s) => !isDroppedStep(s, graph));
   }
 
   /**
@@ -899,10 +939,11 @@ export class Job implements ExpressionSource {
   /**
    * Serializes the job's resolved steps and the outputs declared against them.
    *
-   * Steps are resolved before outputs so outputs can be validated against the
-   * steps that actually survive condition filtering. `owner` and `ownerNoun`
-   * name what the steps belong to in that validation's error message, so a
-   * composite action built on this method reports itself rather than a job.
+   * Steps are resolved before outputs so outputs and wait/cancel targets can be
+   * validated against the steps that actually survive condition filtering.
+   * `owner` and `ownerNoun` name what the steps belong to in those validation
+   * error messages, so a composite action built on this method reports itself
+   * rather than a job.
    */
   [internal.toStepsYaml](
     owner: string,
@@ -918,13 +959,35 @@ export class Job implements ExpressionSource {
       const cond = effectiveConditions.get(s);
       return cond == null || !isAlwaysFalse(cond);
     };
+    const visibleSteps = new Set<Step<string>>();
+    for (const unit of units) {
+      for (const s of unit.steps) {
+        if (isVisible(s)) visibleSteps.add(s);
+      }
+    }
+    const isEmitted = (s: Step<string>): boolean => {
+      if (!visibleSteps.has(s)) return false;
+      const targets = waitCancelTargets(s);
+      if (targets == null) return true;
+      const kind = s.config.cancel != null ? "cancel" : "wait";
+      for (const target of targets) {
+        if (!graph.has(target)) {
+          throw new Error(
+            `${owner} ${kind} step references step "${
+              stepLabel(target)
+            }", which is not one of the ${ownerNoun}'s steps.`,
+          );
+        }
+      }
+      return targets.some((target) => visibleSteps.has(target));
+    };
     const serialize = (s: Step<string>) =>
-      s[internal.toYaml](effectiveConditions.get(s));
+      s[internal.toYaml](effectiveConditions.get(s), visibleSteps);
 
     const emittedSteps = new Set<Step<string>>();
     const steps: unknown[] = [];
     for (const unit of units) {
-      const visible = unit.steps.filter(isVisible);
+      const visible = unit.steps.filter(isEmitted);
       if (visible.length === 0) continue;
       for (const s of visible) emittedSteps.add(s);
       // a parallel block only makes sense with more than one step; collapse a
@@ -1042,6 +1105,36 @@ function effectiveConditionOf(
     return deduplicateAndTerms(ctx.and(configIf));
   }
   return ctx ?? configIf;
+}
+
+function isDroppedStep(
+  step: Step<string>,
+  graph: Map<Step<string>, GraphEntry>,
+): boolean {
+  const entry = graph.get(step);
+  if (entry == null) return false;
+  const cond = effectiveConditionOf(step, entry);
+  return cond != null && isAlwaysFalse(cond);
+}
+
+function hasOnlyDroppedWaitCancelTargets(
+  step: Step<string>,
+  graph: Map<Step<string>, GraphEntry>,
+): boolean {
+  const targets = waitCancelTargets(step);
+  if (targets == null) return false;
+  return targets.every((t) => graph.has(t) && isDroppedStep(t, graph));
+}
+
+function waitCancelTargets(step: Step<string>): Step<string>[] | undefined {
+  if (step.config.cancel != null) return [unwrapStep(step.config.cancel)];
+  if (step.config.wait != null) {
+    const refs = Array.isArray(step.config.wait)
+      ? step.config.wait
+      : [step.config.wait];
+    return refs.map(unwrapStep);
+  }
+  return undefined;
 }
 
 // --- condition simplification ---
@@ -1576,8 +1669,7 @@ function collectJobSourcesFromGraph(
   stepOwners?: Map<Step<string>, Job[]>,
 ): void {
   for (const [step, entry] of graph) {
-    const effective = effectiveConditionOf(step, entry);
-    if (effective != null && isAlwaysFalse(effective)) continue;
+    if (isDroppedStep(step, graph)) continue;
     collectJobSources(step.config.if, out);
     for (const ctx of entry.contexts) {
       if (isAlwaysFalse(ctx)) continue;
