@@ -1220,6 +1220,33 @@ Deno.test("writeOrLint rejects an unknown flag when run directly", async () => {
   }
 });
 
+Deno.test("writeOrLint rejects CLI-only flags instead of overwriting when run directly", async () => {
+  const wf = workflow({
+    name: "ci",
+    on: {},
+    jobs: [{
+      id: "build",
+      runsOn: "ubuntu-latest",
+      steps: [step({ name: "Test", run: "echo hi" })],
+    }],
+  });
+  for (const flag of ["--help", "-h", "--pull-versions"]) {
+    const { dir, filePath } = tempFilePath();
+    try {
+      const { output, exitCode } = await captureRun(
+        [flag],
+        () => wf.writeOrLint({ filePath, pinDeps: false }),
+      );
+      assertEquals(exitCode, 1);
+      assertStringIncludes(output, `Unknown flag: ${flag}`);
+      assertStringIncludes(output, "Known flags: --lint, --update-pins");
+      assertEquals(fs.existsSync(filePath), false);
+    } finally {
+      Deno.removeSync(dir, { recursive: true });
+    }
+  }
+});
+
 // --- cli ---
 
 Deno.test("cli --help prints the usage and exits successfully", async () => {

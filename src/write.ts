@@ -53,7 +53,7 @@ export function writeOrLintYaml(
   expected: string,
   options: WriteOrLintOptions,
 ): void {
-  assertKnownFlags();
+  assertKnownFlags(process.argv.slice(2), SCRIPT_FLAGS);
   const pinning = getPinning(options.pinDeps, options.filePath);
 
   if (isLintingNow()) {
@@ -145,32 +145,38 @@ function isUpdatingPinsNow(): boolean {
   return process.argv.includes("--update-pins");
 }
 
-/** The command line flags that gagen reads. */
-export const KNOWN_FLAGS: readonly string[] = [
+/** The command line flags that `writeOrLint` handles when a script runs directly. */
+const SCRIPT_FLAGS: readonly string[] = [
   "--lint",
   "--update-pins",
+];
+
+/** The command line flags that the gagen CLI reads. */
+export const KNOWN_FLAGS: readonly string[] = [
+  ...SCRIPT_FLAGS,
   "--pull-versions",
   "--help",
   "-h",
 ];
 
 /**
- * Exits with an error when the command line has a flag gagen does not know
- * about.
+ * Exits with an error when the command line has a flag not in `knownFlags`.
  *
  * Since gagen decides whether to write or lint from the process' flags, a
- * typo like `--lnit` would otherwise be indistinguishable from no flag at all
- * and would silently overwrite the generated files it was meant to check.
+ * typo like `--lnit` or a CLI-only flag passed directly to a script would
+ * otherwise be indistinguishable from no flag at all and would silently
+ * overwrite the generated files.
  */
 export function assertKnownFlags(
   args: readonly string[] = process.argv.slice(2),
+  knownFlags: readonly string[] = KNOWN_FLAGS,
 ): void {
   const unknown = args.filter((arg) =>
-    arg.startsWith("-") && !KNOWN_FLAGS.includes(arg)
+    arg.startsWith("-") && !knownFlags.includes(arg)
   );
   if (unknown.length === 0) return;
   console.error(`Unknown flag: ${unknown.join(", ")}`);
-  console.error(`Known flags: ${KNOWN_FLAGS.join(", ")}`);
+  console.error(`Known flags: ${knownFlags.join(", ")}`);
   process.exit(1);
 }
 
