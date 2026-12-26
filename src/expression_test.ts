@@ -172,9 +172,32 @@ Deno.test("ExpressionValue equals another expression", () => {
 Deno.test("ExpressionValue compared to a ternary parenthesizes it", () => {
   const os = new ExpressionValue("matrix.os");
   const runner = os.equals("linux").then("ubuntu").else("macos");
+  const c = new ExpressionValue("inputs.runner").equals(runner);
   assertEquals(
-    new ExpressionValue("inputs.runner").equals(runner).toExpression(),
+    c.toExpression(),
     "inputs.runner == (matrix.os == 'linux' && 'ubuntu' || 'macos')",
+  );
+  assertEquals(
+    c.not().toExpression(),
+    "inputs.runner != (matrix.os == 'linux' && 'ubuntu' || 'macos')",
+  );
+  assertEquals(c.not().not().toExpression(), c.toExpression());
+  const s = { id: "s1" };
+  assertEquals(
+    c[internal.withSources](new Set([s])).toExpression(),
+    c.toExpression(),
+  );
+});
+
+Deno.test("ComparisonCondition with logical operators in string literal preserves formatting across not and withSources", () => {
+  const c = new ExpressionValue("steps.x.outputs.cmd").equals("a && b");
+  assertEquals(c.toExpression(), "steps.x.outputs.cmd == 'a && b'");
+  assertEquals(c.not().toExpression(), "steps.x.outputs.cmd != 'a && b'");
+  assertEquals(c.not().not().toExpression(), c.toExpression());
+  const s = { id: "s1" };
+  assertEquals(
+    c[internal.withSources](new Set([s])).toExpression(),
+    c.toExpression(),
   );
 });
 
