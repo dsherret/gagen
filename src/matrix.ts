@@ -4,7 +4,9 @@ import { Condition, ExpressionValue } from "./expression.ts";
 /** The keys of a matrix definition, including keys introduced by `include`. */
 export type ExtractMatrixKeys<T> =
   | Exclude<keyof T & string, "include" | "exclude">
-  | (T extends { include: readonly (infer I)[] } ? keyof I & string : never);
+  | (T extends { include: readonly (infer I)[] }
+    ? I extends object ? keyof I & string : never
+    : never);
 
 /** Recursively serializes Condition/ExpressionValue objects to ${{ }} strings. */
 function serializeValue(value: unknown): unknown {

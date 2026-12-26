@@ -1139,6 +1139,28 @@ Deno.test("a matrix key that would shadow a Matrix member throws", () => {
   );
 });
 
+Deno.test("job.defineMatrix types include keys as a union across heterogeneous entries", () => {
+  const matrix = job.defineMatrix({
+    os: ["ubuntu-latest", "macos-latest"],
+    include: [
+      { os: "ubuntu-latest", use_sysroot: true },
+      { os: "macos-latest", brew_pkg: "llvm" },
+      { os: "windows-latest" },
+    ],
+  });
+
+  assertEquals(matrix.os.expression, "matrix.os");
+  assertEquals(matrix.use_sysroot.expression, "matrix.use_sysroot");
+  assertEquals(matrix.brew_pkg.expression, "matrix.brew_pkg");
+  // @ts-expect-error undeclared key is not on the typed matrix
+  void matrix.nonexistent;
+
+  const emptyInclude = job.defineMatrix({ os: ["ubuntu-latest"], include: [] });
+  assertEquals(emptyInclude.os.expression, "matrix.os");
+  // @ts-expect-error empty include does not widen keys to string
+  void emptyInclude.nonexistent;
+});
+
 Deno.test("matrixDefOf exposes the unserialized definition and its sources", () => {
   setup();
   const produce = step({
