@@ -799,7 +799,9 @@ function isQuotedStringLiteral(expression: string): boolean {
   // otherwise the string ends early and more expression follows it
   for (let i = 1; i < expression.length - 1; i++) {
     if (expression[i] !== "'") continue;
-    if (expression[i + 1] !== "'") return false;
+    if (i + 1 >= expression.length - 1 || expression[i + 1] !== "'") {
+      return false;
+    }
     i++;
   }
   return true;
