@@ -192,7 +192,7 @@ function propagatableCondition(
   condition: ConditionLike | undefined,
 ): ConditionLike | undefined {
   if (condition == null) return undefined;
-  if (isAlwaysFalse(condition)) return conditions.isFalse();
+  if (isDeadCondition(condition)) return conditions.isFalse();
   let hasStepSource = false;
   if (condition instanceof Condition) {
     for (const source of condition.sources) {
@@ -338,6 +338,7 @@ function flattenStepLike(
   leafSteps: Step<string>[],
   deferredAfterDeps: DeferredAfterDep[],
   membership: Membership,
+  droppedSteps: Set<Step<string>>,
   contextCondition?: ConditionLike,
   parallelGroup?: Step<string>,
   forcedDropped?: ReadonlySet<Step<string>>,
@@ -363,6 +364,7 @@ function flattenStepLike(
             leafSteps,
             deferredAfterDeps,
             membership,
+            droppedSteps,
             newContext,
             childGroup,
             forcedDropped,
@@ -373,12 +375,23 @@ function flattenStepLike(
       // conditions). If any member is unconditional, or the OR is a tautology,
       // just use the context. The context is filtered so an output-referencing
       // condition doesn't propagate to dependencies (circular dependency).
-      const depBaseCtx = propagatableCondition(newContext);
-      let compositeDepsCtx: ConditionLike | undefined = depBaseCtx;
-      if (item.dependencies.length > 0) {
-        const membersCondition = propagatableRunCondition(step, forcedDropped);
-        if (membersCondition != null) {
-          compositeDepsCtx = combineAndConditions(depBaseCtx, membersCondition);
+      let compositeDepsCtx: ConditionLike | undefined;
+      if (contributed.length === 0) {
+        compositeDepsCtx = conditions.isFalse();
+      } else {
+        const depBaseCtx = propagatableCondition(newContext);
+        compositeDepsCtx = depBaseCtx;
+        if (item.dependencies.length > 0) {
+          const membersCondition = propagatableRunCondition(
+            step,
+            forcedDropped,
+          );
+          if (membersCondition != null) {
+            compositeDepsCtx = combineAndConditions(
+              depBaseCtx,
+              membersCondition,
+            );
+          }
         }
       }
 
@@ -392,6 +405,7 @@ function flattenStepLike(
           [],
           deferredAfterDeps,
           membership,
+          droppedSteps,
           compositeDepsCtx,
           undefined,
           forcedDropped,
@@ -413,6 +427,24 @@ function flattenStepLike(
     const effectiveCtx = forcedDropped?.has(step)
       ? conditions.isFalse()
       : newContext;
+    if (isDeadCondition(effectiveCtx) || isDeadCondition(step.config.if)) {
+      droppedSteps.add(step);
+      for (const dep of item.dependencies) {
+        flattenStepLike(
+          dep,
+          graph,
+          false,
+          [],
+          deferredAfterDeps,
+          membership,
+          droppedSteps,
+          conditions.isFalse(),
+          undefined,
+          forcedDropped,
+        );
+      }
+      return [];
+    }
     const entry = ensureEntry(graph, step);
     if (isLeaf) leafSteps.push(step);
     if (parallelGroup) recordMember(membership, parallelGroup, step);
@@ -431,6 +463,7 @@ function flattenStepLike(
         graph,
         deferredAfterDeps,
         membership,
+        droppedSteps,
         depContext,
         forcedDropped,
       );
@@ -457,6 +490,7 @@ function flattenStepLike(
           leafSteps,
           deferredAfterDeps,
           membership,
+          droppedSteps,
           contextCondition,
           childGroup,
           forcedDropped,
@@ -470,6 +504,10 @@ function flattenStepLike(
   const effectiveCtx = forcedDropped?.has(item)
     ? conditions.isFalse()
     : contextCondition;
+  if (isDeadCondition(effectiveCtx) || isDeadCondition(item.config.if)) {
+    droppedSteps.add(item);
+    return [];
+  }
   const entry = ensureEntry(graph, item);
   if (isLeaf) leafSteps.push(item);
   if (parallelGroup) recordMember(membership, parallelGroup, item);
@@ -484,6 +522,7 @@ function flattenDep(
   graph: Map<Step<string>, GraphEntry>,
   deferredAfterDeps: DeferredAfterDep[],
   membership: Membership,
+  droppedSteps: Set<Step<string>>,
   contextCondition?: ConditionLike,
   forcedDropped?: ReadonlySet<Step<string>>,
 ): void {
@@ -494,6 +533,7 @@ function flattenDep(
     [],
     deferredAfterDeps,
     membership,
+    droppedSteps,
     contextCondition,
     undefined,
     forcedDropped,
@@ -557,6 +597,7 @@ export class Job implements ExpressionSource {
   #cachedGraph?: Map<Step<string>, GraphEntry>;
   #cachedLeafSteps?: Step<string>[];
   #cachedMembership?: Membership;
+  #cachedDroppedSteps?: Set<Step<string>>;
 
   constructor(
     id: string,
@@ -597,12 +638,19 @@ export class Job implements ExpressionSource {
     graph: Map<Step<string>, GraphEntry>;
     leafSteps: Step<string>[];
     membership: Membership;
+    droppedSteps: Set<Step<string>>;
   } {
-    if (this.#cachedGraph && this.#cachedLeafSteps && this.#cachedMembership) {
+    if (
+      this.#cachedGraph &&
+      this.#cachedLeafSteps &&
+      this.#cachedMembership &&
+      this.#cachedDroppedSteps
+    ) {
       return {
         graph: this.#cachedGraph,
         leafSteps: this.#cachedLeafSteps,
         membership: this.#cachedMembership,
+        droppedSteps: this.#cachedDroppedSteps,
       };
     }
 
@@ -611,6 +659,7 @@ export class Job implements ExpressionSource {
     let leafSteps: Step<string>[];
     let deferredAfterDeps: DeferredAfterDep[];
     let membership: Membership;
+    let droppedSteps: Set<Step<string>>;
 
     while (true) {
       graph = new Map<Step<string>, GraphEntry>();
@@ -620,6 +669,7 @@ export class Job implements ExpressionSource {
         memberToGroup: new Map(),
         groupMembers: new Map(),
       };
+      droppedSteps = new Set<Step<string>>();
 
       for (const item of this.#leafItems) {
         flattenStepLike(
@@ -629,6 +679,7 @@ export class Job implements ExpressionSource {
           leafSteps,
           deferredAfterDeps,
           membership,
+          droppedSteps,
           undefined,
           undefined,
           forcedDropped.size > 0 ? forcedDropped : undefined,
@@ -645,7 +696,7 @@ export class Job implements ExpressionSource {
         if (
           !forcedDropped.has(s) &&
           !isDroppedStep(s, graph) &&
-          hasOnlyDroppedWaitCancelTargets(s, graph)
+          hasOnlyDroppedWaitCancelTargets(s, graph, droppedSteps)
         ) {
           forcedDropped.add(s);
           foundNewlyDropped = true;
@@ -657,16 +708,20 @@ export class Job implements ExpressionSource {
     // resolve deferred after-deps: only add ordering edges for steps
     // already present in the graph (comesAfter does not pull in steps)
     for (const { step, target } of deferredAfterDeps) {
+      if (isDroppedStep(step, graph)) continue;
       const entry = graph.get(step)!;
       for (const t of unwrapSteps(target)) {
-        if (graph.has(t)) entry.afterDeps.add(t);
+        if (graph.has(t) && !isDroppedStep(t, graph)) {
+          entry.afterDeps.add(t);
+        }
       }
     }
 
     this.#cachedGraph = graph;
     this.#cachedLeafSteps = leafSteps;
     this.#cachedMembership = membership;
-    return { graph, leafSteps, membership };
+    this.#cachedDroppedSteps = droppedSteps;
+    return { graph, leafSteps, membership, droppedSteps };
   }
 
   /**
@@ -971,7 +1026,7 @@ export class Job implements ExpressionSource {
     owner: string,
     ownerNoun: string,
   ): { steps: unknown[]; outputs: Record<string, string> | undefined } {
-    const { graph } = this.#buildGraph();
+    const { graph, droppedSteps } = this.#buildGraph();
     const units = this.#resolveUnits();
     const effectiveConditions = computeEffectiveConditions(
       units.flatMap((u) => u.steps),
@@ -993,7 +1048,7 @@ export class Job implements ExpressionSource {
       if (targets == null) return true;
       const kind = s.config.cancel != null ? "cancel" : "wait";
       for (const target of targets) {
-        if (!graph.has(target)) {
+        if (!graph.has(target) && !droppedSteps.has(target)) {
           throw new Error(
             `${owner} ${kind} step references step "${
               stepLabel(target)
@@ -1129,6 +1184,10 @@ function effectiveConditionOf(
   return ctx ?? configIf;
 }
 
+function isDeadCondition(condition?: ConditionLike): boolean {
+  return condition != null && isAlwaysFalse(toCondition(condition));
+}
+
 function isDroppedStep(
   step: Step<string>,
   graph: Map<Step<string>, GraphEntry>,
@@ -1142,10 +1201,13 @@ function isDroppedStep(
 function hasOnlyDroppedWaitCancelTargets(
   step: Step<string>,
   graph: Map<Step<string>, GraphEntry>,
+  droppedSteps: ReadonlySet<Step<string>>,
 ): boolean {
   const targets = waitCancelTargets(step);
   if (targets == null) return false;
-  return targets.every((t) => graph.has(t) && isDroppedStep(t, graph));
+  return targets.every((t) =>
+    graph.has(t) ? isDroppedStep(t, graph) : droppedSteps.has(t)
+  );
 }
 
 function waitCancelTargets(step: Step<string>): Step<string>[] | undefined {
@@ -1179,8 +1241,11 @@ function simplifyOrConditions(
   if (conditions.length === 0) return undefined;
   if (conditions.length === 1) return conditions[0];
 
-  // 1. dedup by expression string
+  // 1. dedup by expression string and drop always-false branches when any
+  // non-false branch exists
   let terms = deduplicateConditions([...conditions]);
+  const liveTerms = terms.filter((t) => !isAlwaysFalse(t));
+  if (liveTerms.length > 0) terms = liveTerms;
   if (terms.length <= 1) return terms[0];
 
   // 2. dedup AND-terms within each condition

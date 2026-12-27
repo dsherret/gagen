@@ -880,6 +880,229 @@ jobs:
   );
 });
 
+Deno.test("always-false branches do not hijack parallel groups, cause cycles, or reorder live steps", () => {
+  setup();
+  const a = step({ name: "A", run: "a" });
+  const b = step({ name: "B", run: "b" });
+  const c = step({ name: "C", run: "c" });
+
+  // dead parallel block does not turn later sequential steps into a parallel block
+  assertEquals(
+    stepsYaml([step.if(conditions.isFalse()).parallel(a, b), a, b]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        run: a
+      - name: B
+        run: b
+`,
+  );
+
+  // dead parallel block does not steal members from a live parallel block
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.isFalse()).parallel(a, b),
+      step.parallel(a, c),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - parallel:
+          - name: A
+            run: a
+          - name: C
+            run: c
+`,
+  );
+
+  // dead parallel block does not trigger intra-group dependency error for live sequential deps
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.isFalse()).parallel(a, b),
+      a,
+      step.dependsOn(a)(b),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        run: a
+      - name: B
+        run: b
+`,
+  );
+
+  // dead dependsOn / comesAfter edges do not create false cycles with live steps
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.isFalse()).dependsOn(b)(a),
+      step.dependsOn(a)(b),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        run: a
+      - name: B
+        run: b
+`,
+  );
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.isFalse()).comesAfter(b)(a),
+      step.dependsOn(a)(b),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        run: a
+      - name: B
+        run: b
+`,
+  );
+
+  // dead encounter does not distort priority/order of live steps
+  assertEquals(
+    stepsYaml([step.if(conditions.isFalse())(b), a, b]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        run: a
+      - name: B
+        run: b
+`,
+  );
+
+  // dead encounter does not distort tie-breaking order when priorities tie
+  assertEquals(
+    stepsYaml([step.if(conditions.isFalse())(b), step.dependsOn(a, b)(c)]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        run: a
+      - name: B
+        run: b
+      - name: C
+        run: c
+`,
+  );
+
+  // dead member inside a live parallel group does not hijack a later sequential use
+  assertEquals(
+    stepsYaml([step.parallel(step.if(conditions.isFalse())(a), b), a]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: B
+        run: b
+      - name: A
+        run: a
+`,
+  );
+
+  // dead encounter does not suppress auto-pulling a live condition-source step
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const deploy = step({
+    name: "Deploy",
+    if: check.outputs.ok.equals("true"),
+    run: "deploy",
+  });
+  assertEquals(
+    stepsYaml([step.if(conditions.isFalse())(check), deploy]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Deploy
+        if: steps.check.outputs.ok == 'true'
+        run: deploy
+`,
+  );
+
+  // dead encounter does not break common-factor extraction on shared live uses
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("2");
+  const z = expr("matrix.z").equals("3");
+  const shared = step({ name: "Shared", run: "s" });
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.isFalse())(shared),
+      step.if(x.and(y))(shared),
+      step.if(x.and(z))(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: matrix.x == '1' && (matrix.y == '2' || matrix.z == '3')
+        run: s
+`,
+  );
+
+  // intrinsic always-false config.if inside a live parallel group is also dropped cleanly
+  const neverRun = step({
+    name: "Never",
+    if: conditions.isFalse(),
+    run: "never",
+  });
+  assertEquals(
+    stepsYaml([
+      step.parallel(neverRun, b),
+      step.dependsOn(a)(neverRun),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: B
+        run: b
+`,
+  );
+});
+
 Deno.test("the same step in two jobs resolves conditions independently", () => {
   setup();
   const shared = step({ name: "Shared", run: "s" });
