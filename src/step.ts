@@ -503,7 +503,7 @@ function buildParallelFromArgs(...args: unknown[]): Step {
  * that usage. Modifier methods return a new StepRef rather than mutating, so a
  * step can appear in several places with different conditions and dependencies.
  */
-export class StepRef<O extends string = never> {
+export class StepRef<O extends string = never> implements ExpressionSource {
   /** The step this reference wraps. */
   readonly step: Step<O>;
   /** The condition applied to this usage, ANDed with the step's own `if`. */
@@ -512,6 +512,7 @@ export class StepRef<O extends string = never> {
   readonly dependencies: readonly StepLike[];
   /** Steps ordered before this usage, but only those already in the job. */
   readonly afterDependencies: readonly StepLike[];
+  #outputs?: { [K in O]: ExpressionValue };
 
   constructor(
     step: Step<O>,
@@ -537,9 +538,40 @@ export class StepRef<O extends string = never> {
     return this.step.config;
   }
 
-  /** The wrapped step's typed output expressions. */
+  /**
+   * The wrapped step's typed output expressions. When this reference carries
+   * modifiers (`if`, `dependsOn`, `comesAfter`), the returned expressions
+   * record this `StepRef` as their source so auto-pulling preserves them.
+   */
   get outputs(): { [K in O]: ExpressionValue } {
-    return this.step.outputs;
+    if (
+      this.condition == null &&
+      this.dependencies.length === 0 &&
+      this.afterDependencies.length === 0
+    ) {
+      return this.step.outputs;
+    }
+    if (!this.#outputs) {
+      const outputs = {} as { [K in O]: ExpressionValue };
+      if (this.step.config.outputs) {
+        for (const name of this.step.config.outputs) {
+          Object.defineProperty(outputs, name, {
+            value: new ExpressionValue(
+              propertyAccess(
+                `${propertyAccess("steps", this.step.id)}.outputs`,
+                name,
+              ),
+              this,
+            ),
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+      }
+      this.#outputs = outputs;
+    }
+    return this.#outputs;
   }
 
   /** Adds dependencies, pulling them into the job if absent. */
