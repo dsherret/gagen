@@ -7153,3 +7153,91 @@ Deno.test("mutually-resurrected edges in a source SCC resolve without phantom cy
     );
   }
 });
+
+Deno.test("SCC simulation upgrades raw branches to structured equivalents regardless of order", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+
+  // 1. un-entered step in Phase 2 absorbs back-edges even when raw branch arrives first
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: x.or(u1.outputs.u1.equals("1")).or(u2.outputs.u2.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+
+    const rawFirst = stepsYaml([
+      step.if("matrix.x == '1' && matrix.y == '1'").if(
+        v.outputs.v.equals("1"),
+      )(u1),
+      step.if(x.and(y).and(v.outputs.v.equals("1")))(u2),
+    ]);
+    const structuredFirst = stepsYaml([
+      step.if(x.and(y).and(v.outputs.v.equals("1")))(u2),
+      step.if("matrix.x == '1' && matrix.y == '1'").if(
+        v.outputs.v.equals("1"),
+      )(u1),
+    ]);
+    for (const out of [rawFirst, structuredFirst]) {
+      assertStringIncludes(
+        out,
+        `- name: V\n        id: v\n        if: matrix.x == '1' && matrix.y == '1'`,
+      );
+      assertEquals(
+        out.indexOf("- name: V\n") < out.indexOf("- name: U1\n") &&
+          out.indexOf("- name: V\n") < out.indexOf("- name: U2\n"),
+        true,
+      );
+    }
+  }
+
+  // 2. in-graph dependsOn forwarding in Phase 1 upgrades raw branch to structured equivalent
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+    const v = step({ id: "v", name: "V", run: "v" });
+    const c1 = step.if("matrix.x == '1' && matrix.y == '1'").if(
+      u1.outputs.u1.equals("1"),
+    )({ name: "C1", run: "c1" });
+    const c2 = step.if(x.and(y).and(u2.outputs.u2.equals("1")))({
+      name: "C2",
+      run: "c2",
+    });
+
+    const rawFirst = stepsYaml([
+      step.if(z)(u1.dependsOn(v)),
+      step.if(z)(u2.dependsOn(v)),
+      step.if(
+        x.and(y).and(u1.outputs.u1.equals("1")).and(u2.outputs.u2.equals("1")),
+      )(v),
+      c1,
+      c2,
+    ]);
+    const structuredFirst = stepsYaml([
+      step.if(z)(u2.dependsOn(v)),
+      step.if(z)(u1.dependsOn(v)),
+      step.if(
+        x.and(y).and(u1.outputs.u1.equals("1")).and(u2.outputs.u2.equals("1")),
+      )(v),
+      c2,
+      c1,
+    ]);
+    for (const out of [rawFirst, structuredFirst]) {
+      assertStringIncludes(
+        out,
+        `- name: V\n        id: v\n        if: matrix.z == '1' || (matrix.x == '1' && matrix.y == '1')`,
+      );
+      assertEquals(
+        out.indexOf("- name: V\n") < out.indexOf("- name: U1\n") &&
+          out.indexOf("- name: V\n") < out.indexOf("- name: U2\n"),
+        true,
+      );
+    }
+  }
+});

@@ -1711,7 +1711,7 @@ function createDependsOnSim(
   const simEntries = new Map<Step<string>, GraphEntry>();
   const allPropagated = new Map<Step<string>, Condition[]>();
   const dirty = new Set<Step<string>>();
-  const seenBranches = new Map<Step<string>, Map<string, Set<Step<string>>>>();
+  const seenBranches = new Map<Step<string>, Map<string, Condition>>();
 
   for (const step of scope) {
     const entry = graph.get(step);
@@ -1753,26 +1753,16 @@ function createDependsOnSim(
     let targetExtra = allPropagated.get(target);
     for (const branch of splitPropagatedOrBranches(cond)) {
       const expr = branch.toExpression();
-      let seenStepSources = seen.get(expr);
-      let isNew = false;
-      if (!seenStepSources) {
-        seenStepSources = new Set<Step<string>>();
-        seen.set(expr, seenStepSources);
-        isNew = true;
-      }
-      for (const s of branch.sources) {
-        if (s instanceof Step && !seenStepSources.has(s as Step<string>)) {
-          seenStepSources.add(s as Step<string>);
-          isNew = true;
-        }
-      }
-      if (!isNew) continue;
-      applyContextCondition(entry, branch);
+      const prev = seen.get(expr);
+      const next = prev ? mergeDuplicateSources(prev, branch) : branch;
+      if (next === prev) continue;
+      seen.set(expr, next);
+      applyContextCondition(entry, next);
       if (!targetExtra) {
         targetExtra = [];
         allPropagated.set(target, targetExtra);
       }
-      targetExtra.push(branch);
+      targetExtra.push(next);
       added = true;
     }
     if (added && target !== excludedStep) dirty.add(target);
