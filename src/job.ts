@@ -126,6 +126,8 @@ interface DirectContext {
   cond?: ConditionLike;
   /** Top-level listed root step(s) that contributed this context. */
   roots: ReadonlySet<Step<string>>;
+  /** True when blocked from widening `contexts` by an unconditional step, kept only for same-root `onlyRoots` forwarding. */
+  unwidened?: boolean;
 }
 
 interface DepEdgeRootEntry {
@@ -237,6 +239,20 @@ function applyContextCondition(
   if (context == null) {
     entry.contexts = [];
     entry.hasUnconditionalContext = true;
+    if (entry.directContexts) {
+      const kept: DirectContext[] = [];
+      for (const dc of entry.directContexts) {
+        pushDirectContextForEntry(kept, dc.cond, dc.roots, true);
+      }
+      entry.directContexts = kept;
+    }
+    if (entry.propagatedDirect) {
+      const kept: DirectContext[] = [];
+      for (const dc of entry.propagatedDirect) {
+        pushDirectContextForEntry(kept, dc.cond, dc.roots, true, true);
+      }
+      entry.propagatedDirect = kept;
+    }
     return;
   }
   entry.contexts.push(context);
@@ -295,6 +311,7 @@ function pushDirectContext(
   list: DirectContext[],
   context: ConditionLike | undefined,
   roots: ReadonlySet<Step<string>>,
+  unwidened = false,
 ): void {
   if (roots.size === 0) return;
   let normalized: Condition | undefined;
@@ -306,7 +323,10 @@ function pushDirectContext(
   const expr = normalized?.toExpression();
   for (const existing of list) {
     if (!sameStepSet(existing.roots, roots)) continue;
-    if (existing.cond == null && normalized == null) return;
+    if (existing.cond == null && normalized == null) {
+      if (!unwidened) existing.unwidened = undefined;
+      return;
+    }
     if (
       existing.cond != null &&
       normalized != null &&
@@ -316,10 +336,42 @@ function pushDirectContext(
         toCondition(existing.cond),
         normalized,
       );
+      if (!unwidened) existing.unwidened = undefined;
       return;
     }
   }
-  list.push({ cond: normalized, roots: new Set(roots) });
+  list.push(
+    unwidened
+      ? { cond: normalized, roots: new Set(roots), unwidened: true }
+      : { cond: normalized, roots: new Set(roots) },
+  );
+}
+
+function pushDirectContextForEntry(
+  list: DirectContext[],
+  context: ConditionLike | undefined,
+  roots: ReadonlySet<Step<string>>,
+  dropStatusChecks: boolean,
+  unwidened = false,
+): void {
+  if (roots.size === 0) return;
+  if (context == null) {
+    pushDirectContext(list, undefined, roots, unwidened);
+    return;
+  }
+  const cond = toCondition(context);
+  if (isAlwaysFalse(cond)) return;
+  // an unconditional listing blocks status-check propagation, so drop
+  // status-check branches when recording direct or propagated-direct contexts
+  if (dropStatusChecks && containsStatusCheck(cond)) {
+    for (const branch of splitPropagatedOrBranches(cond)) {
+      if (!containsStatusCheck(branch) && !isAlwaysFalse(branch)) {
+        pushDirectContext(list, branch, roots, unwidened);
+      }
+    }
+    return;
+  }
+  pushDirectContext(list, cond, roots, unwidened);
 }
 
 function applyDirectContext(
@@ -328,9 +380,13 @@ function applyDirectContext(
   roots: ReadonlySet<Step<string>>,
 ): void {
   if (roots.size === 0) return;
-  if (context != null && isAlwaysFalse(toCondition(context))) return;
   entry.directContexts ??= [];
-  pushDirectContext(entry.directContexts, context, roots);
+  pushDirectContextForEntry(
+    entry.directContexts,
+    context,
+    roots,
+    Boolean(entry.hasUnconditionalContext),
+  );
 }
 
 function recordInitialDepDelivery(
@@ -1861,13 +1917,20 @@ function runConditionSourceDeps(
     target: Step<string>,
     context: ConditionLike | undefined,
     roots: ReadonlySet<Step<string>>,
+    unwidened = false,
   ) => {
     if (roots.size === 0) return;
-    if (context != null && isAlwaysFalse(toCondition(context))) return;
     const targetEntry = graph.get(target);
     if (!targetEntry) return;
     targetEntry.propagatedDirect ??= [];
-    pushDirectContext(targetEntry.propagatedDirect, context, roots);
+    const isUncond = Boolean(targetEntry.hasUnconditionalContext);
+    pushDirectContextForEntry(
+      targetEntry.propagatedDirect,
+      context,
+      roots,
+      isUncond,
+      unwidened || isUncond,
+    );
   };
 
   const decrementUpstream = (target: Step<string>) => {
@@ -2294,76 +2357,120 @@ function runConditionSourceDeps(
           const propDcs = entry.propagatedDirect;
           if (propDcs && propDcs.length > 0) {
             const cfgIf = propagatableConfigIf(step);
-            const forwardProp = (
-              srcCond: ConditionLike | undefined,
-              srcRoots: ReadonlySet<Step<string>>,
+            const isUncondOwner = Boolean(entry.hasUnconditionalContext);
+            // keep entries blocked from widening `contexts` by an unconditional
+            // upstream separate so they never inject phantom `directContexts`
+            // onto downstream deps and stay tagged `unwidened` across hops
+            const forwardPropGroup = (
+              group: readonly DirectContext[],
+              unwidenedOnly: boolean,
             ) => {
-              const baseCtx = srcCond == null
-                ? cfgIf
-                : combineAndConditions(propagatableCondition(srcCond), cfgIf);
-              if (isDeadCondition(baseCtx)) return;
-              const applyWithConds = (
-                dep: Step<string>,
-                depEntry: GraphEntry,
-                conds: ConditionLike[] | null | undefined,
-                roots: ReadonlySet<Step<string>>,
+              if (group.length === 0) return;
+              const forwardProp = (
+                srcCond: ConditionLike | undefined,
+                srcRoots: ReadonlySet<Step<string>>,
               ) => {
-                if (conds == null) {
-                  applyDirectContext(depEntry, baseCtx, roots);
-                  recordPropagatedDirect(dep, baseCtx, roots);
-                } else {
-                  for (const ec of conds) {
-                    const childCtx = combineAndConditions(baseCtx, ec);
-                    if (!isDeadCondition(childCtx)) {
-                      applyDirectContext(depEntry, childCtx, roots);
-                      recordPropagatedDirect(dep, childCtx, roots);
+                const baseCtx = srcCond == null
+                  ? cfgIf
+                  : combineAndConditions(propagatableCondition(srcCond), cfgIf);
+                if (isDeadCondition(baseCtx)) return;
+                const applyWithConds = (
+                  dep: Step<string>,
+                  depEntry: GraphEntry,
+                  conds: ConditionLike[] | null | undefined,
+                  roots: ReadonlySet<Step<string>>,
+                ) => {
+                  if (conds == null) {
+                    if (!unwidenedOnly) {
+                      applyDirectContext(depEntry, baseCtx, roots);
                     }
+                    recordPropagatedDirect(dep, baseCtx, roots, unwidenedOnly);
+                  } else {
+                    for (const ec of conds) {
+                      const childCtx = combineAndConditions(baseCtx, ec);
+                      if (!isDeadCondition(childCtx)) {
+                        if (!unwidenedOnly) {
+                          applyDirectContext(depEntry, childCtx, roots);
+                        }
+                        recordPropagatedDirect(
+                          dep,
+                          childCtx,
+                          roots,
+                          unwidenedOnly,
+                        );
+                      }
+                    }
+                  }
+                };
+                for (const dep of initialDeps) {
+                  if (processed.has(dep)) continue;
+                  const depEntry = graph.get(dep);
+                  if (!depEntry) continue;
+                  const rootEntries = entry.depEdgeEntries?.get(dep);
+                  if (rootEntries && rootEntries.length > 0) {
+                    for (const re of rootEntries) {
+                      if (unwidenedOnly) {
+                        if (re.roots.size === 0) continue;
+                        let allInSrc = true;
+                        for (const r of re.roots) {
+                          if (!srcRoots.has(r)) {
+                            allInSrc = false;
+                            break;
+                          }
+                        }
+                        if (!allInSrc) continue;
+                      }
+                      const combinedRoots = new Set<Step<string>>(srcRoots);
+                      for (const r of re.roots) combinedRoots.add(r);
+                      applyWithConds(dep, depEntry, re.conds, combinedRoots);
+                    }
+                  } else if (!unwidenedOnly) {
+                    applyWithConds(
+                      dep,
+                      depEntry,
+                      entry.depEdgeConditions.get(dep),
+                      srcRoots,
+                    );
                   }
                 }
               };
-              for (const dep of initialDeps) {
-                if (processed.has(dep)) continue;
-                const depEntry = graph.get(dep);
-                if (!depEntry) continue;
-                const rootEntries = entry.depEdgeEntries?.get(dep);
-                if (rootEntries && rootEntries.length > 0) {
-                  for (const re of rootEntries) {
-                    const combinedRoots = new Set<Step<string>>(srcRoots);
-                    for (const r of re.roots) combinedRoots.add(r);
-                    applyWithConds(dep, depEntry, re.conds, combinedRoots);
+              const allPropRoots = unwidenedOnly
+                ? new Set<Step<string>>()
+                : new Set<Step<string>>(allRoots);
+              const mergedPropConds: Condition[] = [];
+              let hasUncondProp = false;
+              for (const dc of group) {
+                for (const r of dc.roots) allPropRoots.add(r);
+                if (dc.cond == null) hasUncondProp = true;
+                else mergedPropConds.push(toCondition(dc.cond));
+              }
+              if (hasUncondProp) {
+                forwardProp(undefined, allPropRoots);
+              } else if (mergedPropConds.length > 0) {
+                const merged = simplifyOrConditions(mergedPropConds);
+                if (merged != null) {
+                  for (const b of splitPropagatedOrBranches(merged)) {
+                    forwardProp(b, allPropRoots);
                   }
-                } else {
-                  applyWithConds(
-                    dep,
-                    depEntry,
-                    entry.depEdgeConditions.get(dep),
-                    srcRoots,
-                  );
+                }
+              }
+              if (allPropRoots.size > 1) {
+                for (const dc of group) {
+                  forwardProp(dc.cond, dc.roots);
                 }
               }
             };
-            const allPropRoots = new Set<Step<string>>(allRoots);
-            const mergedPropConds: Condition[] = [];
-            let hasUncondProp = false;
-            for (const dc of propDcs) {
-              for (const r of dc.roots) allPropRoots.add(r);
-              if (dc.cond == null) hasUncondProp = true;
-              else mergedPropConds.push(toCondition(dc.cond));
-            }
-            if (hasUncondProp) {
-              forwardProp(undefined, allPropRoots);
-            } else if (mergedPropConds.length > 0) {
-              const merged = simplifyOrConditions(mergedPropConds);
-              if (merged != null) {
-                for (const b of splitPropagatedOrBranches(merged)) {
-                  forwardProp(b, allPropRoots);
-                }
-              }
-            }
-            if (allPropRoots.size > 1) {
+            if (isUncondOwner) {
+              forwardPropGroup(propDcs, true);
+            } else {
+              const widened: DirectContext[] = [];
+              const unwidened: DirectContext[] = [];
               for (const dc of propDcs) {
-                forwardProp(dc.cond, dc.roots);
+                if (dc.unwidened) unwidened.push(dc);
+                else widened.push(dc);
               }
+              forwardPropGroup(widened, false);
+              forwardPropGroup(unwidened, true);
             }
           }
         }
@@ -6058,10 +6165,24 @@ function createDependsOnSim(
     const addSeedContext = (
       step: Step<string>,
       cond: ConditionLike | undefined,
-    ) => {
+    ): boolean => {
+      const base = graph.get(step);
+      const isGlobalUncond = Boolean(base?.hasUnconditionalContext);
+      let branchesToApply: Condition[] | undefined;
+      if (cond != null) {
+        const c = toCondition(cond);
+        if (isDeadCondition(c)) return false;
+        if (isGlobalUncond && containsStatusCheck(c)) {
+          branchesToApply = splitPropagatedOrBranches(c).filter(
+            (b) => !containsStatusCheck(b) && !isDeadCondition(b),
+          );
+          if (branchesToApply.length === 0) return false;
+        } else {
+          branchesToApply = [c];
+        }
+      }
       let simEntry = simEntries.get(step);
       if (!simEntry) {
-        const base = graph.get(step);
         const { deps, depEdgeConditions } = base
           ? filterDepEdges(base, directSeed.sharedRoots, onlyRoots)
           : {
@@ -6076,15 +6197,16 @@ function createDependsOnSim(
         };
         simEntries.set(step, simEntry);
       }
-      if (simEntry.hasUnconditionalContext) return;
+      if (simEntry.hasUnconditionalContext) return true;
       if (cond == null) {
         simEntry.hasUnconditionalContext = true;
         simEntry.contexts = [];
-        return;
+        return true;
       }
-      const c = toCondition(cond);
-      if (isDeadCondition(c)) return;
-      applyContextCondition(simEntry, c);
+      for (const b of branchesToApply!) {
+        applyContextCondition(simEntry, b);
+      }
+      return true;
     };
 
     if (directSeed.keepFromExtraContexts) {
@@ -6110,8 +6232,7 @@ function createDependsOnSim(
       let seeded = false;
       for (const dc of entry.directContexts) {
         if (!matchesOnlyRoots(dc.roots)) continue;
-        addSeedContext(step, dc.cond);
-        seeded = true;
+        if (addSeedContext(step, dc.cond)) seeded = true;
       }
       if (seeded) enqueueDelivery(step);
     }
@@ -6126,8 +6247,7 @@ function createDependsOnSim(
         let delivered = false;
         for (const dc of deliveries) {
           if (!matchesOnlyRoots(dc.roots)) continue;
-          addSeedContext(dep, dc.cond);
-          delivered = true;
+          if (addSeedContext(dep, dc.cond)) delivered = true;
         }
         if (delivered) enqueueDelivery(dep);
       }
@@ -6137,8 +6257,10 @@ function createDependsOnSim(
     // onlyRoots-attributed dependsOn edges
     for (const step of scope) {
       if (step === directSeed.keepFrom || excludedSteps?.has(step)) continue;
-      const propDcs = graph.get(step)?.propagatedDirect;
+      const stepEntry = graph.get(step);
+      const propDcs = stepEntry?.propagatedDirect;
       if (!propDcs) continue;
+      const isGlobalUncond = Boolean(stepEntry?.hasUnconditionalContext);
       for (const dc of propDcs) {
         if (!matchesOnlyRoots(dc.roots)) continue;
         if (dc.cond == null) {
@@ -6148,13 +6270,19 @@ function createDependsOnSim(
         } else {
           const c = toCondition(dc.cond);
           if (isDeadCondition(c)) continue;
+          const validBranches = splitPropagatedOrBranches(c).filter(
+            (b) =>
+              (!isGlobalUncond || !containsStatusCheck(b)) &&
+              !isDeadCondition(b),
+          );
+          if (validBranches.length === 0) continue;
           addSeedContext(step, c);
           let prop = allPropagated.get(step);
           if (!prop) {
             prop = [];
             allPropagated.set(step, prop);
           }
-          for (const branch of splitPropagatedOrBranches(c)) {
+          for (const branch of validBranches) {
             prop.push(branch);
           }
           if (prop.length > 0) dirty.add(step);
@@ -6425,7 +6553,11 @@ function createDependsOnSim(
     }
     let added = false;
     let targetExtra = allPropagated.get(target);
+    const blockGlobalUncondStatus = Boolean(
+      directSeed?.onlyRoots && graph.get(target)?.hasUnconditionalContext,
+    );
     for (const branch of splitPropagatedOrBranches(cond)) {
+      if (blockGlobalUncondStatus && containsStatusCheck(branch)) continue;
       const expr = branch.toExpression();
       const prev = seen.get(expr);
       const next = prev ? mergeDuplicateSources(prev, branch) : branch;
@@ -6762,10 +6894,11 @@ function cloneGraph(
         }))
         : undefined,
       propagatedDirect: entry.propagatedDirect
-        ? entry.propagatedDirect.map((dc) => ({
-          cond: dc.cond,
-          roots: new Set(dc.roots),
-        }))
+        ? entry.propagatedDirect.map((dc) =>
+          dc.unwidened
+            ? { cond: dc.cond, roots: new Set(dc.roots), unwidened: true }
+            : { cond: dc.cond, roots: new Set(dc.roots) }
+        )
         : undefined,
       phase1StepDepContexts: entry.phase1StepDepContexts
         ? entry.phase1StepDepContexts.map((p) => ({ ...p }))
