@@ -4152,27 +4152,160 @@ function coversCondition(
   need: Condition,
 ): boolean {
   if (forwarded.length === 0) return false;
-  const rawMerged = simplifyOrConditions([...forwarded]);
-  if (rawMerged == null || isDeadCondition(rawMerged)) return false;
-  const merged = simplifyOrConditions(
-    splitPropagatedOrBranches(rawMerged).map(deduplicateAndTerms),
+  const unexpandedInput = forwarded.flatMap((c) => c[internal.flattenOr]()).map(
+    deduplicateAndTerms,
   );
-  if (merged == null || isDeadCondition(merged)) return false;
+  const rawMerged = simplifyOrConditions(unexpandedInput);
+  if (rawMerged == null || isDeadCondition(rawMerged)) return false;
+
+  const expandedInput = forwarded.flatMap((c) => expandOrBranches(c)).map(
+    deduplicateAndTerms,
+  );
+  const expandedRaw = simplifyOrConditions(expandedInput);
+  if (expandedRaw == null || isDeadCondition(expandedRaw)) return false;
+  const expandedBranches = expandOrBranches(expandedRaw).map(
+    deduplicateAndTerms,
+  );
+  const merged = simplifyOrConditions(expandedBranches) ?? expandedRaw;
+  if (isDeadCondition(merged)) return false;
   if (isAlwaysFalse(need)) return true;
-  const mergedHasStatus = containsStatusCheck(merged);
+
+  const mergedHasStatus = containsStatusCheck(rawMerged) ||
+    containsStatusCheck(merged);
   const needHasStatus = containsStatusCheck(need);
   if (needHasStatus && !mergedHasStatus) return false;
-  if (merged.toExpression() === "always()") return true;
-  if (isAlwaysTrue(merged)) return !needHasStatus;
+  if (
+    rawMerged.toExpression() === "always()" ||
+    merged.toExpression() === "always()"
+  ) {
+    return true;
+  }
+  if (isAlwaysTrue(rawMerged) || isAlwaysTrue(merged)) return !needHasStatus;
   if (isAlwaysTrue(need)) return false;
-  const mergedExpr = merged.toExpression();
-  for (const nb of splitPropagatedOrBranches(need)) {
-    const check = simplifyOrConditions([merged, nb]);
-    if (check == null || check.toExpression() !== mergedExpr) {
-      return false;
+
+  // retain both unexpanded (factored) and expanded branches so expanding
+  // `forwarded` can only strengthen coverage and never regress when a narrower
+  // `need` overflows `expandOrBranches`'s branch cap
+  const coverEntries: { terms: Set<string>; hasStatus: boolean }[] = [];
+  const seenCoverExprs = new Set<string>();
+  const addCover = (cond: Condition) => {
+    if (isAlwaysFalse(cond)) return;
+    const expr = cond.toExpression();
+    if (seenCoverExprs.has(expr)) return;
+    seenCoverExprs.add(expr);
+    coverEntries.push({
+      terms: new Set(cond[internal.getAndTerms]()),
+      hasStatus: containsStatusCheck(cond),
+    });
+  };
+  for (const c of unexpandedInput) addCover(c);
+  for (const c of rawMerged[internal.flattenOr]()) {
+    addCover(deduplicateAndTerms(c));
+  }
+  for (const c of expandedBranches) addCover(c);
+  for (const c of merged[internal.flattenOr]()) {
+    addCover(deduplicateAndTerms(c));
+  }
+
+  const termsCovered = (
+    nbTerms: Set<string>,
+    requireStatus: boolean,
+  ): boolean =>
+    coverEntries.some((cover) =>
+      (!requireStatus || cover.hasStatus) && isSubsetOf(cover.terms, nbTerms)
+    );
+
+  const isBranchCovered = (rawNb: Condition): boolean => {
+    const nb = deduplicateAndTerms(rawNb);
+    if (isAlwaysFalse(nb)) return true;
+    const nbTerms = new Set(nb[internal.getAndTerms]());
+    const nbHasStatus = containsStatusCheck(nb);
+    if (termsCovered(nbTerms, nbHasStatus)) return true;
+
+    // OR-cover fallback when `nb` itself stayed unexpanded due to branch cap
+    const nbChildren = nb[internal.flattenAnd]();
+    for (const disjunct of nbChildren) {
+      const disjunctBranches = disjunct[internal.flattenOr]();
+      if (disjunctBranches.length <= 1) continue;
+      const disjunctExpr = disjunct.toExpression();
+      const outerHasStatus = nbChildren.some((c) =>
+        c !== disjunct && containsStatusCheck(c)
+      );
+      let allSubCovered = true;
+      for (const sub of disjunctBranches) {
+        const subTerms = new Set<string>();
+        for (const t of nbTerms) {
+          if (t !== disjunctExpr) subTerms.add(t);
+        }
+        for (const t of sub[internal.getAndTerms]()) subTerms.add(t);
+        const subHasStatus = outerHasStatus || containsStatusCheck(sub);
+        if (!termsCovered(subTerms, subHasStatus)) {
+          allSubCovered = false;
+          break;
+        }
+      }
+      if (allSubCovered) return true;
     }
+    return false;
+  };
+
+  for (const nb of expandOrBranches(need)) {
+    if (!isBranchCovered(nb)) return false;
   }
   return true;
+}
+
+/**
+ * Splits a condition into disjunctive branches for pure-boolean coverage
+ * checks, recursively distributing small OR-children inside AND conjunctions.
+ * If expanding an individual branch would exceed `maxBranches`, only that
+ * branch is left unexpanded so earlier expanded branches are preserved.
+ */
+function expandOrBranches(cond: Condition, maxBranches = 32): Condition[] {
+  const topBranches = cond[internal.flattenOr]();
+  const result: Condition[] = [];
+  for (const branch of topBranches) {
+    const andTerms = branch[internal.flattenAnd]();
+    const budget = maxBranches - result.length;
+    if (andTerms.length <= 1 || budget <= 1) {
+      result.push(branch);
+      continue;
+    }
+    let acc: Condition[] = [];
+    let overflow = false;
+    for (const term of andTerms) {
+      const subOr = expandOrBranches(term, budget);
+      if (acc.length === 0) {
+        if (subOr.length > budget) {
+          overflow = true;
+          break;
+        }
+        acc = [...subOr];
+      } else {
+        if (acc.length * subOr.length > budget) {
+          overflow = true;
+          break;
+        }
+        const next: Condition[] = [];
+        for (const prefix of acc) {
+          for (const s of subOr) {
+            const combined = combineAndConditions(prefix, s);
+            if (combined != null && !isDeadCondition(combined)) {
+              next.push(toCondition(combined));
+            }
+          }
+        }
+        acc = next;
+        if (acc.length === 0) break;
+      }
+    }
+    if (overflow) {
+      result.push(branch);
+    } else {
+      for (const expanded of acc) result.push(expanded);
+    }
+  }
+  return result.length > 0 ? result : [conditions.isFalse()];
 }
 
 /**
