@@ -373,27 +373,31 @@ export class FunctionCallCondition extends Condition {
 /** `left && right` or `left || right` */
 class LogicalCondition extends Condition {
   // not private — accessible within this module for ternary parenthesization
+  // and wrapper-source traversal
   readonly op: "&&" | "||";
-  readonly #left: Condition;
-  readonly #right: Condition;
+  readonly left: Condition;
+  readonly right: Condition;
+  readonly wrapperSources: ReadonlySet<ExpressionSource>;
 
   constructor(
     op: "&&" | "||",
     left: Condition,
     right: Condition,
     sources: ReadonlySet<ExpressionSource>,
+    wrapperSources: ReadonlySet<ExpressionSource> = EMPTY_SOURCES,
   ) {
     super(sources);
     this.op = op;
-    this.#left = left;
-    this.#right = right;
+    this.left = left;
+    this.right = right;
+    this.wrapperSources = wrapperSources;
   }
 
   override [internal.getAndTerms](): string[] {
     if (this.op === "&&") {
       return [
-        ...this.#left[internal.getAndTerms](),
-        ...this.#right[internal.getAndTerms](),
+        ...this.left[internal.getAndTerms](),
+        ...this.right[internal.getAndTerms](),
       ];
     }
     return [this.toExpression()];
@@ -402,8 +406,8 @@ class LogicalCondition extends Condition {
   override [internal.flattenAnd](): Condition[] {
     if (this.op === "&&") {
       return [
-        ...this.#left[internal.flattenAnd](),
-        ...this.#right[internal.flattenAnd](),
+        ...this.left[internal.flattenAnd](),
+        ...this.right[internal.flattenAnd](),
       ];
     }
     return [this];
@@ -412,8 +416,8 @@ class LogicalCondition extends Condition {
   override [internal.flattenOr](): Condition[] {
     if (this.op === "||") {
       return [
-        ...this.#left[internal.flattenOr](),
-        ...this.#right[internal.flattenOr](),
+        ...this.left[internal.flattenOr](),
+        ...this.right[internal.flattenOr](),
       ];
     }
     return [this];
@@ -422,19 +426,29 @@ class LogicalCondition extends Condition {
   override [internal.withSources](
     sources: ReadonlySet<ExpressionSource>,
   ): LogicalCondition {
+    if (sources.size === 0) return this;
+    const mergedWrapper = mergeSources(this.wrapperSources, sources);
     const merged = mergeSources(this.sources, sources);
-    if (merged === this.sources) return this;
-    return new LogicalCondition(this.op, this.#left, this.#right, merged);
+    if (mergedWrapper === this.wrapperSources && merged === this.sources) {
+      return this;
+    }
+    return new LogicalCondition(
+      this.op,
+      this.left,
+      this.right,
+      merged,
+      mergedWrapper,
+    );
   }
 
   toExpression(): string {
     // parenthesize children that use a different operator to avoid ambiguity
-    const left = this.#needsParens(this.#left)
-      ? `(${this.#left.toExpression()})`
-      : this.#left.toExpression();
-    const right = this.#needsParens(this.#right)
-      ? `(${this.#right.toExpression()})`
-      : this.#right.toExpression();
+    const left = this.#needsParens(this.left)
+      ? `(${this.left.toExpression()})`
+      : this.left.toExpression();
+    const right = this.#needsParens(this.right)
+      ? `(${this.right.toExpression()})`
+      : this.right.toExpression();
     return `${left} ${this.op} ${right}`;
   }
 
@@ -452,23 +466,36 @@ class LogicalCondition extends Condition {
 /** `!inner` */
 class NotCondition extends Condition {
   readonly inner: Condition;
+  readonly wrapperSources: ReadonlySet<ExpressionSource>;
 
-  constructor(inner: Condition, sources: ReadonlySet<ExpressionSource>) {
+  constructor(
+    inner: Condition,
+    sources: ReadonlySet<ExpressionSource>,
+    wrapperSources: ReadonlySet<ExpressionSource> = EMPTY_SOURCES,
+  ) {
     super(sources);
     this.inner = inner;
+    this.wrapperSources = wrapperSources;
   }
 
   override not(): Condition {
-    // `!!x` is the same as `x`
-    return this.inner[internal.withSources](this.sources);
+    // `!!x` is the same as `x`; forward only wrapper-level sources attached to
+    // the negation itself so child sources do not become wrapper sources
+    return this.wrapperSources.size > 0
+      ? this.inner[internal.withSources](this.wrapperSources)
+      : this.inner;
   }
 
   override [internal.withSources](
     sources: ReadonlySet<ExpressionSource>,
   ): NotCondition {
+    if (sources.size === 0) return this;
+    const mergedWrapper = mergeSources(this.wrapperSources, sources);
     const merged = mergeSources(this.sources, sources);
-    if (merged === this.sources) return this;
-    return new NotCondition(this.inner, merged);
+    if (mergedWrapper === this.wrapperSources && merged === this.sources) {
+      return this;
+    }
+    return new NotCondition(this.inner, merged, mergedWrapper);
   }
 
   toExpression(): string {
@@ -906,22 +933,43 @@ function deduplicatedLogical(
     }
   }
 
-  // absorption: for &&, drop any OR compound whose child appears as a sibling
-  // term (e.g. (A || B) && B → B). Symmetrically for ||. Skip absorbing a term
-  // when wrapper-only sources on that term or its enclosing operand cannot be
-  // attributed between surviving and dropped children.
-  const leftHasWrapperOnly = hasWrapperOnlySources(left, leftTerms);
-  const rightHasWrapperOnly = hasWrapperOnlySources(right, rightTerms);
+  // absorption: for &&, drop any OR compound whose child appears as a
+  // non-absorbed sibling term (e.g. (A || B) && B → B). Symmetrically for ||.
+  // Skip absorbing a term when wrapper-only sources on that term or its
+  // enclosing operand cannot be attributed between surviving and dropped
+  // children.
+  const oppOp: "&&" | "||" = op === "&&" ? "||" : "&&";
+  const leftWrapper = wrapperSourcesOf(left, op);
+  const rightWrapper = wrapperSourcesOf(right, op);
+  const leftHasWrapperOnly = leftWrapper.size > 0;
+  const rightHasWrapperOnly = rightWrapper.size > 0;
   const childLists = allTerms.map((term) =>
     op === "&&" ? term[internal.flattenOr]() : term[internal.flattenAnd]()
   );
   const isAbsorbed = childLists.map((children, i) =>
     children.length > 1 &&
     children.some((c) => termIndexByExpr.has(c.toExpression())) &&
-    !hasWrapperOnlySources(allTerms[i], children) &&
+    !hasWrapperOnlySources(allTerms[i], oppOp) &&
     !(leftHasWrapperOnly && fromLeft[i]) &&
     !(rightHasWrapperOnly && fromRight[i])
   );
+  // iterate to a fixed point so a term is only absorbed when at least one
+  // matching sibling survives rather than also being absorbed in the same pass
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < allTerms.length; i++) {
+      if (!isAbsorbed[i]) continue;
+      const hasSurvivingMatch = childLists[i].some((c) => {
+        const idx = termIndexByExpr.get(c.toExpression());
+        return idx !== undefined && !isAbsorbed[idx];
+      });
+      if (!hasSurvivingMatch) {
+        isAbsorbed[i] = false;
+        changed = true;
+      }
+    }
+  }
   const survivingHasStatusCheck = allTerms.some(
     (term, i) => !isAbsorbed[i] && containsStatusCheck(term),
   );
@@ -948,12 +996,17 @@ function deduplicatedLogical(
   const absorbedAny = terms.length < allTerms.length;
 
   // when nothing was absorbed and every right term already appeared on the
-  // left, keep the left shape while preserving any merged per-term sources
+  // left, keep the left shape while preserving any merged per-term or wrapper
+  // sources
   if (
     uniqueCount === 0 && !absorbedAny && allTerms.length === leftTerms.length
   ) {
     const termsUnchanged = allTerms.every((t, i) => t === leftTerms[i]);
-    if (termsUnchanged) return left[internal.withSources](right.sources);
+    if (termsUnchanged) {
+      return rightWrapper.size > 0
+        ? left[internal.withSources](rightWrapper)
+        : left;
+    }
   }
 
   let result = terms.reduce((acc, term) =>
@@ -963,50 +1016,74 @@ function deduplicatedLogical(
     leftTerms.some((t) => !kept[termIndexByExpr.get(t.toExpression())!]);
   const rightHasAbsorbed = hasAnyKept &&
     rightTerms.some((t) => !kept[termIndexByExpr.get(t.toExpression())!]);
-  if (!leftHasAbsorbed) result = result[internal.withSources](left.sources);
-  if (!rightHasAbsorbed) result = result[internal.withSources](right.sources);
+  if (!leftHasAbsorbed && leftWrapper.size > 0) {
+    result = result[internal.withSources](leftWrapper);
+  }
+  if (!rightHasAbsorbed && rightWrapper.size > 0) {
+    result = result[internal.withSources](rightWrapper);
+  }
   return result;
 }
 
 /**
  * Merges sources from `donor` onto `target` when both render identically,
- * descending into matching logical and negated children so sources stay
- * attached to leaf nodes instead of only outer wrappers.
+ * preferring structured AST nodes over opaque `RawCondition`s and descending
+ * into matching logical and negated children so sources stay attached to leaf
+ * nodes instead of only outer wrappers.
  */
 export function mergeDuplicateSources(
   target: Condition,
   donor: Condition,
 ): Condition {
-  if (donor.sources.size === 0) return target;
-  if (target instanceof LogicalCondition) {
+  if (target === donor) return target;
+  if (target instanceof RawCondition && !(donor instanceof RawCondition)) {
+    return mergeDuplicateSources(donor, target);
+  }
+  if (
+    target instanceof LogicalCondition &&
+    donor instanceof LogicalCondition &&
+    target.op === donor.op
+  ) {
     const op = target.op;
+    const targetChildren = op === "&&"
+      ? target[internal.flattenAnd]()
+      : target[internal.flattenOr]();
     const donorChildren = op === "&&"
       ? donor[internal.flattenAnd]()
       : donor[internal.flattenOr]();
+    if (donorChildren.length > targetChildren.length) {
+      return mergeDuplicateSources(donor, target);
+    }
     const donorByExpr = new Map<string, Condition>();
     for (const dc of donorChildren) {
       const expr = dc.toExpression();
       const prev = donorByExpr.get(expr);
       donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
     }
-    const targetChildren = op === "&&"
-      ? target[internal.flattenAnd]()
-      : target[internal.flattenOr]();
+    const matchedDonorExprs = new Set<string>();
     let anyChanged = false;
     const mergedChildren = targetChildren.map((tc) => {
-      const dc = donorByExpr.get(tc.toExpression());
+      const expr = tc.toExpression();
+      const dc = donorByExpr.get(expr);
       if (!dc) return tc;
+      matchedDonorExprs.add(expr);
       const updated = mergeDuplicateSources(tc, dc);
       if (updated !== tc) anyChanged = true;
       return updated;
     });
-    if (anyChanged) {
-      return rebuildLogical(
-        op,
-        mergedChildren,
-        mergeSources(target.sources, donor.sources),
-      );
+    const targetWrapper = wrapperSourcesOf(target, op);
+    let extraWrapper = mergeSources(targetWrapper, wrapperSourcesOf(donor, op));
+    for (const [expr, dc] of donorByExpr) {
+      if (!matchedDonorExprs.has(expr) && dc.sources.size > 0) {
+        extraWrapper = mergeSources(extraWrapper, dc.sources);
+      }
     }
+    if (anyChanged) {
+      return rebuildLogical(op, mergedChildren, extraWrapper);
+    }
+    return extraWrapper !== targetWrapper
+      ? target[internal.withSources](extraWrapper)
+      : target;
   }
   if (
     target instanceof NotCondition &&
@@ -1014,15 +1091,18 @@ export function mergeDuplicateSources(
     target.inner.toExpression() === donor.inner.toExpression()
   ) {
     const updatedInner = mergeDuplicateSources(target.inner, donor.inner);
-    const merged = mergeSources(
-      mergeSources(target.sources, donor.sources),
-      updatedInner.sources,
-    );
-    if (updatedInner === target.inner && merged === target.sources) {
+    const wrapper = mergeSources(target.wrapperSources, donor.wrapperSources);
+    const merged = mergeSources(updatedInner.sources, wrapper);
+    if (
+      updatedInner === target.inner &&
+      wrapper === target.wrapperSources &&
+      merged === target.sources
+    ) {
       return target;
     }
-    return new NotCondition(updatedInner, merged);
+    return new NotCondition(updatedInner, merged, wrapper);
   }
+  if (donor.sources.size === 0) return target;
   return target[internal.withSources](donor.sources);
 }
 
@@ -1034,7 +1114,6 @@ export function mergeMatchingAndChildSources(
   target: Condition,
   donor: Condition,
 ): Condition {
-  if (donor.sources.size === 0) return target;
   const donorByExpr = new Map<string, Condition>();
   for (const dc of donor[internal.flattenAnd]()) {
     const expr = dc.toExpression();
@@ -1051,21 +1130,50 @@ export function mergeMatchingAndChildSources(
     return updated;
   });
   if (!anyChanged) return target;
-  return rebuildLogical("&&", mergedChildren, target.sources);
+  return rebuildLogical("&&", mergedChildren, wrapperSourcesOf(target, "&&"));
 }
 
 /**
- * Checks whether `parent` carries any source not tracked on any of its direct
- * `children`, meaning the source cannot be attributed to a single child term.
+ * Collects explicit unattributed wrapper sources attached at the `op`-level of
+ * `condition` (across flattened same-`op` logical nodes).
+ */
+export function wrapperSourcesOf(
+  condition: Condition,
+  op: "&&" | "||",
+): ReadonlySet<ExpressionSource> {
+  if (!(condition instanceof LogicalCondition) || condition.op !== op) {
+    return EMPTY_SOURCES;
+  }
+  return collectLogicalWrapperSources(condition, op);
+}
+
+/**
+ * Checks whether `condition` carries any unattributed wrapper sources at its
+ * `op`-level.
  */
 export function hasWrapperOnlySources(
-  parent: Condition,
-  children: readonly Condition[],
+  condition: Condition,
+  op: "&&" | "||",
 ): boolean {
-  for (const source of parent.sources) {
-    if (!children.some((c) => c.sources.has(source))) return true;
-  }
-  return false;
+  return wrapperSourcesOf(condition, op).size > 0;
+}
+
+function collectLogicalWrapperSources(
+  condition: LogicalCondition,
+  op: "&&" | "||",
+): ReadonlySet<ExpressionSource> {
+  const leftW = condition.left instanceof LogicalCondition &&
+      condition.left.op === op
+    ? collectLogicalWrapperSources(condition.left, op)
+    : EMPTY_SOURCES;
+  const rightW = condition.right instanceof LogicalCondition &&
+      condition.right.op === op
+    ? collectLogicalWrapperSources(condition.right, op)
+    : EMPTY_SOURCES;
+  return mergeSources(
+    mergeSources(condition.wrapperSources, leftW),
+    rightW,
+  );
 }
 
 function rebuildLogical(
