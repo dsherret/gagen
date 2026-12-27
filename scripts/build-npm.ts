@@ -7,7 +7,7 @@ await emptyDir("./npm");
 await build({
   entryPoints: [
     "./src/mod.ts",
-    { kind: "bin", name: "gagen", path: "./src/cli.ts" },
+    { kind: "bin", name: "gagen", path: "./src/bin.ts" },
   ],
   outDir: "./npm",
   typeCheck: false,

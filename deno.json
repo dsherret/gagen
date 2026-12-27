@@ -25,6 +25,7 @@
   "publish": {
     "exclude": [
       "**/*_test.ts",
+      "./src/bin.ts",
       "./scripts",
       "./.github"
     ]
