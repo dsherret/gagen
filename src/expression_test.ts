@@ -2129,3 +2129,36 @@ Deno.test("ExprOf distributes over union types matching runtime values", () => {
   );
   assertEquals(m.val instanceof Condition, true);
 });
+
+Deno.test("literal accepts union values spanning boolean and string | number", () => {
+  type AssertTrue<T extends true> = T;
+  type IsExact<A, B> = (<T>() => T extends A ? 1 : 2) extends
+    (<T>() => T extends B ? 1 : 2) ? true : false;
+
+  const boolResult = literal(true);
+  const strResult = literal("linux");
+  const numResult = literal(42);
+  const unionInput = "linux" as string | number | boolean;
+  const unionResult = literal(unionInput);
+  const strOrBool = true as string | boolean;
+  const strOrBoolResult = literal(strOrBool);
+
+  const _boolCheck: AssertTrue<IsExact<typeof boolResult, Condition>> = true;
+  const _strCheck: AssertTrue<IsExact<typeof strResult, ExpressionValue>> =
+    true;
+  const _numCheck: AssertTrue<IsExact<typeof numResult, ExpressionValue>> =
+    true;
+  const _unionCheck: AssertTrue<
+    IsExact<typeof unionResult, ExpressionValue | Condition>
+  > = true;
+  const _strOrBoolCheck: AssertTrue<
+    IsExact<typeof strOrBoolResult, ExpressionValue | Condition>
+  > = true;
+
+  assertEquals(
+    [_boolCheck, _strCheck, _numCheck, _unionCheck, _strOrBoolCheck],
+    [true, true, true, true, true],
+  );
+  assertEquals(unionResult instanceof ExpressionValue, true);
+  assertEquals(strOrBoolResult instanceof Condition, true);
+});
