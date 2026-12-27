@@ -1421,6 +1421,9 @@ export function literal(value: boolean): Condition;
 export function literal(value: string | number): ExpressionValue;
 export function literal(
   value: string | number | boolean,
+): ExpressionValue | Condition;
+export function literal(
+  value: string | number | boolean,
 ): ExpressionValue | Condition {
   if (typeof value === "boolean") {
     return new RawCondition(String(value), EMPTY_SOURCES);
