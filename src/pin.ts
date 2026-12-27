@@ -397,7 +397,7 @@ export function pullVersionsInSource(
 ): { content: string; changes: VersionChange[] } {
   const changes: VersionChange[] = [];
   const content = source.replace(
-    /(["'])([^"'@\s/]+\/[^"'@\s/]+(?:\/[^"'@\s]+)?)@([^"'\s]+)\1/g,
+    /(["'])([^"'@\s/]+\/[^"'@\s/]+(?:\/[^"'\s]+)?)@([^"'@\s]+)\1/g,
     (match, quote: string, action: string, ref: string) => {
       const target = versions.get(action);
       if (!target || target === ref) return match;

@@ -745,6 +745,27 @@ Deno.test("pullVersionsInSource rewrites a subpath action literal", () => {
   }]);
 });
 
+Deno.test("pullVersionsInSource rewrites subpaths containing @", () => {
+  const yaml = `jobs:
+  build:
+    steps:
+      - uses: owner/repo/packages/@scope/action@${HASH} # v2
+`;
+  const { versions } = collectActionVersions([yaml]);
+  const source = `step({ uses: "owner/repo/packages/@scope/action@v1" });
+step({ uses: 'owner/repo/packages/@scope/action@v1' });`;
+  const { content, changes } = pullVersionsInSource(source, versions);
+  assertEquals(
+    content,
+    `step({ uses: "owner/repo/packages/@scope/action@v2" });
+step({ uses: 'owner/repo/packages/@scope/action@v2' });`,
+  );
+  assertEquals(changes, [
+    { action: "owner/repo/packages/@scope/action", from: "v1", to: "v2" },
+    { action: "owner/repo/packages/@scope/action", from: "v1", to: "v2" },
+  ]);
+});
+
 Deno.test("pullVersionsInSource leaves module specifiers alone", () => {
   const source = `import { step } from "jsr:@david/gagen@0.1.0";
 const url = "https://github.com/actions/checkout@v6";`;
