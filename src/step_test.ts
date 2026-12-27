@@ -8262,19 +8262,42 @@ jobs:
       if: y.and(a2.outputs.a.equals("1")),
       run: "g",
     });
-    assertThrows(
-      () =>
-        stepsYaml([
+    for (
+      const list of [
+        // un-entered b2 pulled solely through resurrected refB2
+        [
+          step.dependsOn(g2)(d2),
+          g2,
+          step.if(x.and(z))(a2),
+          step.if(x.and(z).and(failure).and(refB2.outputs.b.equals("1")))(a2),
+          step.if(y.and(failure))(a2),
+        ],
+        // in-graph b2 via non-status-check dependsOn does not absorb refB2's
+        // failure()-guarded d2.d branch
+        [
+          step.dependsOn(g2)(d2),
+          g2,
+          step.if(x.and(z)).dependsOn(b2)(a2),
+          step.if(x.and(z).and(failure).and(refB2.outputs.b.equals("1")))(a2),
+          step.if(y.and(failure))(a2),
+        ],
+        // bare b2 alongside resurrected refB2 when g2 is on the D2 -> G2 -> A2 cycle
+        [
           step.dependsOn(g2)(d2),
           g2,
           step.if(x.and(z))(a2),
           step.if(q.and(b2.outputs.b.equals("1")))(a2),
           step.if(x.and(z).and(failure).and(refB2.outputs.b.equals("1")))(a2),
           step.if(y.and(failure))(a2),
-        ]),
-      Error,
-      "Cycle detected in step ordering",
-    );
+        ],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
   }
 
   // 14. tainted StepRef.dependsOn activation does not misclassify an actionable
@@ -9545,5 +9568,2030 @@ Deno.test("resurrected StepRef.dependencies onto already-processed steps replay 
         out.indexOf("- name: SE5\n") < out.indexOf("- name: SG5\n"),
       true,
     );
+  }
+});
+
+Deno.test("in-graph source SCC members keep Phase-2 live condition sources and preserved StepRef.if guards", () => {
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+
+  // 1. 3 plain in-graph steps forming genuine cycle A -> M -> D -> A under
+  //    y && !x when M.config.if = x || D.d is absorbed under M's narrow [x]
+  {
+    const a = step({ id: "ig1a", name: "IG1A", run: "a", outputs: ["a"] });
+    const d = step({ id: "ig1d", name: "IG1D", run: "d", outputs: ["d"] });
+    const m = step({
+      id: "ig1m",
+      name: "IG1M",
+      if: x.or(d.outputs.d.equals("1")),
+      run: "m",
+      outputs: ["m"],
+    });
+    const iA = step.if(y.and(m.outputs.m.equals("1")))(a);
+    const iM = step.if(x)(m);
+    const iD = step.if(y.and(a.outputs.a.equals("1")))(d);
+    for (
+      const list of [
+        [iA, iM, iD],
+        [iA, iD, iM],
+        [iM, iA, iD],
+        [iM, iD, iA],
+        [iD, iA, iM],
+        [iD, iM, iA],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // acyclic counterpart: D -> A is absorbed under z while M -> D un-absorbs
+    // under y, resolving cleanly to D -> M -> A
+    const outAcyclic = stepsYaml([
+      iA,
+      iM,
+      step.if(z)(d),
+      step.if(z.and(a.outputs.a.equals("1")))(d),
+    ]);
+    assertEquals(outAcyclic.includes("steps.ig1a.outputs.a"), false);
+    assertStringIncludes(outAcyclic, "steps.ig1d.outputs.d == '1'");
+    assertEquals(
+      outAcyclic.indexOf("- name: IG1D\n") <
+          outAcyclic.indexOf("- name: IG1M\n") &&
+        outAcyclic.indexOf("- name: IG1M\n") <
+          outAcyclic.indexOf("- name: IG1A\n"),
+      true,
+    );
+  }
+
+  // 2. multi-hop dependsOn cycle into an in-graph step whose config.if
+  //    un-absorbs in Phase 2: HA -> HB -> HM -> HN -> HD -> HA
+  {
+    const ha = step({ id: "ig2a", name: "IG2A", run: "a", outputs: ["a"] });
+    const hd = step({ id: "ig2d", name: "IG2D", run: "d", outputs: ["d"] });
+    const he = step({ id: "ig2e", name: "IG2E", run: "e", outputs: ["e"] });
+    const hn = step({
+      id: "ig2n",
+      name: "IG2N",
+      if: x.or(hd.outputs.d.equals("1")).and(x.or(he.outputs.e.equals("1"))),
+      run: "n",
+      outputs: ["n"],
+    });
+    const hm = step({ id: "ig2m", name: "IG2M", run: "m", outputs: ["m"] });
+    const hb = step({
+      id: "ig2b",
+      name: "IG2B",
+      if: hm.outputs.m.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const items = [
+      step.if(y.and(hb.outputs.b.equals("1")))(ha),
+      step.if(y.and(ha.outputs.a.equals("1")))(hd),
+      step.if(x).dependsOn(hn)(hm),
+      step.if(x.and(hn.outputs.n.equals("1")))(he),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. StepRef.if cycle B <-> D with narrow in-graph usage on D (and on both
+  //    B and D) throws in every argument and step ordering, while wide in-graph
+  //    or dependsOn counterparts resolve cleanly
+  {
+    const a = step({ id: "ig3a", name: "IG3A", run: "a", outputs: ["a"] });
+    const b = step({
+      id: "ig3b",
+      name: "IG3B",
+      if: x.or(a.outputs.a.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "ig3d", name: "IG3D", run: "d", outputs: ["d"] });
+    const bRef = step.if(x.and(d.outputs.d.equals("1")))(b);
+    const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+
+    for (
+      const cond of [
+        x.and(bRef.outputs.b.equals("1")).and(dRef.outputs.d.equals("1")),
+        x.and(dRef.outputs.d.equals("1")).and(bRef.outputs.b.equals("1")),
+      ]
+    ) {
+      // narrow in-graph D only
+      for (
+        const list of [
+          [step.if(x.and(z))(d), step.if(cond)(a)],
+          [step.if(cond)(a), step.if(x.and(z))(d)],
+        ]
+      ) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // narrow in-graph B and D
+      const bothNarrow = [
+        step.if(x.and(z))(d),
+        step.if(x.and(z))(b),
+        step.if(cond)(a),
+      ];
+      for (const list of [bothNarrow, [...bothNarrow].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // acyclic control 1: wide in-graph step.if(x)(d) absorbs dRef's x && b.b
+      const wideOut = stepsYaml([step.if(x)(d), step.if(cond)(a)]);
+      assertStringIncludes(
+        wideOut,
+        `- name: IG3D\n        id: ig3d\n        if: matrix.x == '1'`,
+      );
+      assertEquals(
+        wideOut.indexOf("- name: IG3D\n") < wideOut.indexOf("- name: IG3B\n") &&
+          wideOut.indexOf("- name: IG3B\n") < wideOut.indexOf("- name: IG3A\n"),
+        true,
+      );
+    }
+
+    // acyclic control 2: narrow in-graph B with dDepRef = step.if(x).dependsOn(b)(d)
+    const dDepRef = step.if(x).dependsOn(b)(d);
+    for (
+      const cond of [
+        x.and(bRef.outputs.b.equals("1")).and(dDepRef.outputs.d.equals("1")),
+        x.and(dDepRef.outputs.d.equals("1")).and(bRef.outputs.b.equals("1")),
+      ]
+    ) {
+      const depOut = stepsYaml([step.if(x.and(z))(b), step.if(cond)(a)]);
+      assertStringIncludes(
+        depOut,
+        `- name: IG3B\n        id: ig3b\n        if: matrix.x == '1'`,
+      );
+      assertEquals(
+        depOut.indexOf("- name: IG3B\n") < depOut.indexOf("- name: IG3D\n") &&
+          depOut.indexOf("- name: IG3D\n") < depOut.indexOf("- name: IG3A\n"),
+        true,
+      );
+    }
+
+    // unguarded StepRef.if cycle with narrow in-graph D still throws
+    const bRefUng = step.if(d.outputs.d.equals("1"))(b);
+    const dRefUng = step.if(b.outputs.b.equals("1"))(d);
+    for (
+      const cond of [
+        bRefUng.outputs.b.equals("1").and(dRefUng.outputs.d.equals("1")),
+        dRefUng.outputs.d.equals("1").and(bRefUng.outputs.b.equals("1")),
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml([step.if(z)(d), step.if(cond)(a)]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 4. 3-step cycle with unabsorbable config.if back-edge (Z2A -> Z2B -> Z2C -> Z2A)
+  //    throws consistently whether Z2B is un-entered or narrow in-graph [x]
+  {
+    const a = step({ id: "ig4a", name: "IG4A", run: "a", outputs: ["a"] });
+    const c = step({
+      id: "ig4c",
+      name: "IG4C",
+      if: a.outputs.a.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const b = step({
+      id: "ig4b",
+      name: "IG4B",
+      if: x.or(c.outputs.c.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const iA = step.if(y.and(b.outputs.b.equals("1")))(a);
+    const iB = step.if(x)(b);
+    const iC = step.if(y)(c);
+    for (
+      const list of [
+        [iC, iA, iB],
+        [iC, iB, iA],
+        [iA, iC, iB],
+        [iA, iB, iC],
+        [iB, iC, iA],
+        [iB, iA, iC],
+        [iC, iA],
+        [iA, iC],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 5. acyclic Phase-2 widening through the sender absorbs preserved StepRef.if
+  //    contexts cleanly (4-step dependsOn+config.if, 3-step bare+ref, cRef,
+  //    sibling dependsOn forwarding, and dormant in-graph back-edge)
+  {
+    const w = expr("matrix.w").equals("1");
+    const a = step({ id: "ig5a", name: "IG5A", run: "a", outputs: ["a"] });
+    const b = step({
+      id: "ig5b",
+      name: "IG5B",
+      if: a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "ig5d", name: "IG5D", run: "d", outputs: ["d"] });
+    const e = step({
+      id: "ig5e",
+      name: "IG5E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+      outputs: ["e"],
+    });
+    const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+
+    // 4-step: A.dependsOn(E) -> E.if(d.d) widens D to x (in-graph and un-entered D)
+    for (
+      const list of [
+        [
+          step.if(x.and(z))(d),
+          step.if(x.and(dRef.outputs.d.equals("1"))).dependsOn(e)(a),
+        ],
+        [
+          step.if(x.and(dRef.outputs.d.equals("1"))).dependsOn(e)(a),
+          step.if(x.and(z))(d),
+        ],
+        [step.if(x.and(dRef.outputs.d.equals("1"))).dependsOn(e)(a)],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5B\n"), false);
+      assertStringIncludes(
+        out,
+        `- name: IG5D\n        id: ig5d\n        if: matrix.x == '1'`,
+      );
+      assertEquals(
+        out.indexOf("- name: IG5D\n") < out.indexOf("- name: IG5E\n") &&
+          out.indexOf("- name: IG5E\n") < out.indexOf("- name: IG5A\n"),
+        true,
+      );
+    }
+
+    // 4-step with in-graph B resolves to D -> E -> A -> B
+    const outWithB = stepsYaml([
+      step.if(x.and(z))(d),
+      step.if(z)(b),
+      step.if(x.and(dRef.outputs.d.equals("1"))).dependsOn(e)(a),
+    ]);
+    assertEquals(outWithB.includes("steps.ig5b.outputs.b"), false);
+    assertEquals(
+      outWithB.indexOf("- name: IG5D\n") < outWithB.indexOf("- name: IG5E\n") &&
+        outWithB.indexOf("- name: IG5E\n") <
+          outWithB.indexOf("- name: IG5A\n") &&
+        outWithB.indexOf("- name: IG5A\n") < outWithB.indexOf("- name: IG5B\n"),
+      true,
+    );
+
+    // 3-step: bare d.d alongside dRef.d on A widens D to x
+    for (
+      const list of [
+        [
+          step.if(x.and(z))(d),
+          step.if(
+            x.and(d.outputs.d.equals("1")).and(dRef.outputs.d.equals("1")),
+          )(a),
+        ],
+        [
+          step.if(
+            x.and(d.outputs.d.equals("1")).and(dRef.outputs.d.equals("1")),
+          )(a),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5B\n"), false);
+      assertEquals(
+        out.indexOf("- name: IG5D\n") < out.indexOf("- name: IG5A\n"),
+        true,
+      );
+    }
+
+    // cRef = step.if(x).dependsOn(d)(c) widens D to x
+    const c = step({ id: "ig5c", name: "IG5C", run: "c", outputs: ["c"] });
+    const cRef = step.if(x).dependsOn(d)(c);
+    for (
+      const list of [
+        [
+          step.if(x.and(z))(d),
+          step.if(
+            x.and(cRef.outputs.c.equals("1")).and(dRef.outputs.d.equals("1")),
+          )(a),
+        ],
+        [
+          step.if(
+            x.and(cRef.outputs.c.equals("1")).and(dRef.outputs.d.equals("1")),
+          )(a),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5B\n"), false);
+      assertEquals(
+        out.indexOf("- name: IG5D\n") < out.indexOf("- name: IG5C\n") &&
+          out.indexOf("- name: IG5C\n") < out.indexOf("- name: IG5A\n"),
+        true,
+      );
+    }
+
+    // sibling dependsOn forwarding in Phase 2 absorbs guarded sibling edge
+    const fs = step({ id: "ig5fs", name: "IG5FS", run: "s", outputs: ["s"] });
+    const fc = step({
+      id: "ig5fc",
+      name: "IG5FC",
+      if: fs.outputs.s.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const fb = step({
+      id: "ig5fb",
+      name: "IG5FB",
+      if: fc.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const fd = step({ id: "ig5fd", name: "IG5FD", run: "d", outputs: ["d"] });
+    const fe = step({ id: "ig5fe", name: "IG5FE", run: "e" });
+    const outSibling = stepsYaml([
+      step.if(z).dependsOn(
+        step.if(fb.outputs.b.equals("1"))(fd),
+        step.dependsOn(fd)(fe),
+      )(fs),
+      step.if(y)(fc),
+    ]);
+    assertEquals(outSibling.includes("- name: IG5FB\n"), false);
+    assertEquals(
+      outSibling.indexOf("- name: IG5FD\n") <
+          outSibling.indexOf("- name: IG5FE\n") &&
+        outSibling.indexOf("- name: IG5FE\n") <
+          outSibling.indexOf("- name: IG5FS\n") &&
+        outSibling.indexOf("- name: IG5FS\n") <
+          outSibling.indexOf("- name: IG5FC\n"),
+      true,
+    );
+
+    // dormant in-graph B ([w], if: w || a.a) stays un-widened when dRef is absorbed
+    const bw = step({
+      id: "ig5bw",
+      name: "IG5BW",
+      if: w.or(a.outputs.a.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRefW = step.if(x.and(bw.outputs.b.equals("1")))(d);
+    const outDormantB = stepsYaml([
+      step.if(w)(bw),
+      step.if(x.and(z))(d),
+      step.if(x.and(dRefW.outputs.d.equals("1"))).dependsOn(e)(a),
+    ]);
+    assertStringIncludes(
+      outDormantB,
+      `- name: IG5BW\n        id: ig5bw\n        if: matrix.w == '1'`,
+    );
+    assertEquals(outDormantB.includes("steps.ig5bw.outputs.b"), false);
+    assertEquals(
+      outDormantB.indexOf("- name: IG5D\n") <
+          outDormantB.indexOf("- name: IG5E\n") &&
+        outDormantB.indexOf("- name: IG5E\n") <
+          outDormantB.indexOf("- name: IG5A\n"),
+      true,
+    );
+
+    // 5-step diamond: upstream A fans out to guarded C -> D and unguarded
+    // E -> D while B points back to ancestor A (in-graph D, un-entered D, and
+    // in-graph D + B)
+    const x8a = step({
+      id: "ig5x8a",
+      name: "IG5X8A",
+      run: "a",
+      outputs: ["a"],
+    });
+    const x8b = step({
+      id: "ig5x8b",
+      name: "IG5X8B",
+      if: x8a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const x8d = step({
+      id: "ig5x8d",
+      name: "IG5X8D",
+      run: "d",
+      outputs: ["d"],
+    });
+    const x8dRef = step.if(x.and(x8b.outputs.b.equals("1")))(x8d);
+    const x8c = step({
+      id: "ig5x8c",
+      name: "IG5X8C",
+      if: x8dRef.outputs.d.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const x8e = step({
+      id: "ig5x8e",
+      name: "IG5X8E",
+      if: x8d.outputs.d.equals("1"),
+      run: "e",
+      outputs: ["e"],
+    });
+    for (
+      const list of [
+        [step.if(x.and(z))(x8d), step.if(x).dependsOn(x8c, x8e)(x8a)],
+        [step.if(x).dependsOn(x8c, x8e)(x8a)],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5X8B\n"), false);
+      assertStringIncludes(
+        out,
+        `- name: IG5X8D\n        id: ig5x8d\n        if: matrix.x == '1'`,
+      );
+      assertEquals(
+        out.indexOf("- name: IG5X8D\n") < out.indexOf("- name: IG5X8C\n") &&
+          out.indexOf("- name: IG5X8D\n") < out.indexOf("- name: IG5X8E\n") &&
+          out.indexOf("- name: IG5X8C\n") < out.indexOf("- name: IG5X8A\n") &&
+          out.indexOf("- name: IG5X8E\n") < out.indexOf("- name: IG5X8A\n"),
+        true,
+      );
+    }
+    const outX8WithB = stepsYaml([
+      step.if(x.and(z))(x8d),
+      step.if(z)(x8b),
+      step.if(x).dependsOn(x8c, x8e)(x8a),
+    ]);
+    assertEquals(outX8WithB.includes("steps.ig5x8b.outputs.b"), false);
+    assertEquals(
+      outX8WithB.indexOf("- name: IG5X8D\n") <
+          outX8WithB.indexOf("- name: IG5X8A\n") &&
+        outX8WithB.indexOf("- name: IG5X8A\n") <
+          outX8WithB.indexOf("- name: IG5X8B\n"),
+      true,
+    );
+
+    // single-root dependsOn diamond with an absorbable condition on root A
+    // (external leaf W, in-scope W.if = e.e, and 4-step x && d.d) resolves cleanly
+    const x8wLeaf = step({
+      id: "ig5x8wl",
+      name: "IG5X8WL",
+      run: "w",
+      outputs: ["w"],
+    });
+    const x8wInScope = step({
+      id: "ig5x8wi",
+      name: "IG5X8WI",
+      if: x8e.outputs.e.equals("1"),
+      run: "w",
+      outputs: ["w"],
+    });
+    for (
+      const list of [
+        [
+          step.if(x.and(x8wLeaf.outputs.w.equals("1"))).dependsOn(x8c, x8e)(
+            x8a,
+          ),
+        ],
+        [
+          step.if(x.and(x8wInScope.outputs.w.equals("1"))).dependsOn(x8c, x8e)(
+            x8a,
+          ),
+        ],
+        [step.if(x.and(x8d.outputs.d.equals("1"))).dependsOn(x8c)(x8a)],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5X8B\n"), false);
+      assertEquals(
+        out.indexOf("- name: IG5X8D\n") < out.indexOf("- name: IG5X8C\n") &&
+          out.indexOf("- name: IG5X8C\n") < out.indexOf("- name: IG5X8A\n"),
+        true,
+      );
+    }
+    const outX8SingleRootB = stepsYaml([
+      step.if(z)(x8b),
+      step.if(x.and(x8d.outputs.d.equals("1"))).dependsOn(x8c)(x8a),
+    ]);
+    assertEquals(outX8SingleRootB.includes("steps.ig5x8b.outputs.b"), false);
+    assertEquals(
+      outX8SingleRootB.indexOf("- name: IG5X8D\n") <
+          outX8SingleRootB.indexOf("- name: IG5X8C\n") &&
+        outX8SingleRootB.indexOf("- name: IG5X8C\n") <
+          outX8SingleRootB.indexOf("- name: IG5X8A\n") &&
+        outX8SingleRootB.indexOf("- name: IG5X8A\n") <
+          outX8SingleRootB.indexOf("- name: IG5X8B\n"),
+      true,
+    );
+    // independent listing of x8c (directly or via a 1-hop wrapper x8m) injects
+    // x8b without x8a, turning x8d -> x8b -> x8a -> ... -> x8d into a real
+    // cycle unless x8d's own direct listing already absorbs that branch
+    const x8m = step({
+      id: "ig5x8m",
+      name: "IG5X8M",
+      run: "m",
+      outputs: ["m"],
+    });
+    const x8r = step({
+      id: "ig5x8r",
+      name: "IG5X8R",
+      run: "r",
+      outputs: ["r"],
+    });
+    const x8aRef = step.if(x).dependsOn(x8c, x8e)(x8a);
+    for (
+      const list of [
+        [
+          step.if(x)(x8c),
+          step.if(x.and(x8d.outputs.d.equals("1"))).dependsOn(x8c)(x8a),
+        ],
+        [
+          step.if(x.and(z))(x8c),
+          step.if(x).dependsOn(x8c, x8e)(x8a),
+        ],
+        [
+          step.if(x.and(z)).dependsOn(x8c)(x8m),
+          step.if(x).dependsOn(x8m, x8e)(x8a),
+        ],
+        [
+          step.if(x.and(z)).dependsOn(x8c)(x8m),
+          step.if(x).dependsOn(x8c, x8m, x8e)(x8a),
+        ],
+        [
+          step.if(x.and(z))(x8c),
+          step.if(x).dependsOn(x8c, step.dependsOn(x8c, x8e)(x8a))(x8r),
+        ],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+    // wrapping X8 under a processed common diamond root R (via dependsOn,
+    // condition sources, or 2-hop R -> M -> C) resolves cleanly
+    for (
+      const list of [
+        [
+          step.if(y)(x8d),
+          step.if(y)(x8c),
+          step.if(x).dependsOn(x8c, x8e)(x8a),
+        ],
+        [
+          step.if(x).dependsOn(x8c, step.dependsOn(x8c, x8e)(x8a))(x8r),
+        ],
+        [
+          step.if(
+            x.and(x8c.outputs.c.equals("1")).and(x8aRef.outputs.a.equals("1")),
+          )(x8r),
+        ],
+        [
+          step.if(x).dependsOn(
+            step.dependsOn(x8c)(x8m),
+            step.dependsOn(x8c, x8e)(x8a),
+          )(x8r),
+        ],
+        [
+          step.if(y)(x8d),
+          step.if(x).dependsOn(step.if(y)(x8c))(x8m),
+          step.if(x).dependsOn(step.dependsOn(x8c)(x8m), x8e)(x8a),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5X8B\n"), false);
+      assertEquals(
+        out.indexOf("- name: IG5X8D\n") < out.indexOf("- name: IG5X8C\n") &&
+          out.indexOf("- name: IG5X8C\n") < out.indexOf("- name: IG5X8A\n"),
+        true,
+      );
+    }
+    // processed M1 whose `dependsOn(c)` comes only from P1's StepRef does not
+    // attribute `m1 -> c` to M1's unrelated root (and preserves per-root conds)
+    const x8mRef = step.if(x).dependsOn(x8c)(x8m);
+    for (
+      const list of [
+        [
+          step.if(x)(x8m),
+          step.if(
+            x.and(x8mRef.outputs.m.equals("1")).and(
+              x8aRef.outputs.a.equals("1"),
+            ),
+          )(x8r),
+        ],
+        [
+          step.if(y)(x8d),
+          step.if(x).dependsOn(step.if(y)(x8c))(x8m),
+          step.if(
+            x.and(x8mRef.outputs.m.equals("1")).and(
+              x8aRef.outputs.a.equals("1"),
+            ),
+          )(x8r),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5X8B\n"), false);
+      assertEquals(
+        out.indexOf("- name: IG5X8D\n") < out.indexOf("- name: IG5X8C\n") &&
+          out.indexOf("- name: IG5X8C\n") < out.indexOf("- name: IG5X8A\n") &&
+          out.indexOf("- name: IG5X8A\n") < out.indexOf("- name: IG5X8R\n"),
+        true,
+      );
+    }
+    // multi-root processed M preserves per-root attribution on StepRef.dependencies
+    {
+      const m1p2 = step({
+        id: "ig5m1p2",
+        name: "IG5M1P2",
+        run: "p2",
+        outputs: ["p2"],
+      });
+      const m1w = step({
+        id: "ig5m1w",
+        name: "IG5M1W",
+        run: "w",
+        outputs: ["w"],
+      });
+      const m1wRef = step.if(x).dependsOn(x8c)(m1w);
+      const m1m = step({
+        id: "ig5m1m",
+        name: "IG5M1M",
+        if: m1wRef.outputs.w.equals("1"),
+        run: "m",
+        outputs: ["m"],
+      });
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(m1m.outputs.m.equals("1")))(m1p2),
+            step.if(
+              x.and(m1m.outputs.m.equals("1")).and(
+                x8aRef.outputs.a.equals("1"),
+              ),
+            )(x8r),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+    // in-scope common diamond root R (b references both a and r, keeping R in
+    // scope) propagates its root to boundary node A across dependsOn & StepRef
+    {
+      const rIn = step({
+        id: "ig5r2r",
+        name: "IG5R2R",
+        run: "r",
+        outputs: ["r"],
+      });
+      const aIn = step({
+        id: "ig5r2a",
+        name: "IG5R2A",
+        run: "a",
+        outputs: ["a"],
+      });
+      const bIn = step({
+        id: "ig5r2b",
+        name: "IG5R2B",
+        if: aIn.outputs.a.equals("1").and(rIn.outputs.r.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dIn = step({
+        id: "ig5r2d",
+        name: "IG5R2D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const dInRef = step.if(x.and(bIn.outputs.b.equals("1")))(dIn);
+      const cIn = step({
+        id: "ig5r2c",
+        name: "IG5R2C",
+        if: dInRef.outputs.d.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const eIn = step({
+        id: "ig5r2e",
+        name: "IG5R2E",
+        if: dIn.outputs.d.equals("1"),
+        run: "e",
+        outputs: ["e"],
+      });
+      const aInRef = step.if(x).dependsOn(cIn, eIn)(aIn);
+      for (
+        const list of [
+          [
+            step.if(x).dependsOn(cIn, step.dependsOn(cIn, eIn)(aIn))(rIn),
+          ],
+          [
+            step.if(
+              x.and(cIn.outputs.c.equals("1")).and(
+                aInRef.outputs.a.equals("1"),
+              ),
+            )(rIn),
+          ],
+        ]
+      ) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes("- name: IG5R2B\n"), false);
+        assertEquals(
+          out.indexOf("- name: IG5R2D\n") < out.indexOf("- name: IG5R2C\n") &&
+            out.indexOf("- name: IG5R2C\n") < out.indexOf("- name: IG5R2A\n") &&
+            out.indexOf("- name: IG5R2A\n") < out.indexOf("- name: IG5R2R\n"),
+          true,
+        );
+      }
+    }
+    // symmetric multi-boundary cycle (a1 & a2 mutually masking each other)
+    // still detects the cycle caused by independent c (or 3rd boundary a3)
+    {
+      const sa1 = step({
+        id: "ig5sa1",
+        name: "IG5SA1",
+        run: "a1",
+        outputs: ["a1"],
+      });
+      const sa2 = step({
+        id: "ig5sa2",
+        name: "IG5SA2",
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const sa3 = step({
+        id: "ig5sa3",
+        name: "IG5SA3",
+        run: "a3",
+        outputs: ["a3"],
+      });
+      const sb = step({
+        id: "ig5sb",
+        name: "IG5SB",
+        if: sa1.outputs.a1.equals("1").and(sa2.outputs.a2.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const sd = step({
+        id: "ig5sd",
+        name: "IG5SD",
+        run: "d",
+        outputs: ["d"],
+      });
+      const sdRef = step.if(x.and(sb.outputs.b.equals("1")))(sd);
+      const sc = step({
+        id: "ig5sc",
+        name: "IG5SC",
+        if: sdRef.outputs.d.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const se1 = step({
+        id: "ig5se1",
+        name: "IG5SE1",
+        if: sd.outputs.d.equals("1"),
+        run: "e1",
+        outputs: ["e1"],
+      });
+      const se2 = step({
+        id: "ig5se2",
+        name: "IG5SE2",
+        if: sd.outputs.d.equals("1"),
+        run: "e2",
+        outputs: ["e2"],
+      });
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(z))(sc),
+            step.if(x).dependsOn(sc, se1)(sa1),
+            step.if(x).dependsOn(sc, se2)(sa2),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+      const sb3 = step({
+        id: "ig5sb3",
+        name: "IG5SB3",
+        if: sa1.outputs.a1.equals("1").and(sa2.outputs.a2.equals("1")).and(
+          sa3.outputs.a3.equals("1"),
+        ),
+        run: "b",
+        outputs: ["b"],
+      });
+      const sdRef3 = step.if(x.and(sb3.outputs.b.equals("1")))(sd);
+      const sc3 = step({
+        id: "ig5sc3",
+        name: "IG5SC3",
+        if: sdRef3.outputs.d.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(z)).dependsOn(sc3)(sa3),
+            step.if(x).dependsOn(sc3, se1)(sa1),
+            step.if(x).dependsOn(sc3, se2)(sa2),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // 2-hop sibling dependsOn forwarding through ancestor FS
+    const x7fs = step({
+      id: "ig5x7fs",
+      name: "IG5X7FS",
+      run: "s",
+      outputs: ["s"],
+    });
+    const x7fc = step({
+      id: "ig5x7fc",
+      name: "IG5X7FC",
+      if: x7fs.outputs.s.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const x7fb = step({
+      id: "ig5x7fb",
+      name: "IG5X7FB",
+      if: x7fc.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const x7fd = step({
+      id: "ig5x7fd",
+      name: "IG5X7FD",
+      run: "d",
+      outputs: ["d"],
+    });
+    const x7fe1 = step({ id: "ig5x7fe1", name: "IG5X7FE1", run: "e1" });
+    const x7fe2 = step({ id: "ig5x7fe2", name: "IG5X7FE2", run: "e2" });
+    const outX7 = stepsYaml([
+      step.if(z).dependsOn(
+        step.dependsOn(step.if(x7fb.outputs.b.equals("1"))(x7fd))(x7fe1),
+        step.dependsOn(x7fd)(x7fe2),
+      )(x7fs),
+      step.if(y)(x7fc),
+    ]);
+    assertEquals(outX7.includes("- name: IG5X7FB\n"), false);
+    assertEquals(
+      outX7.indexOf("- name: IG5X7FD\n") <
+          outX7.indexOf("- name: IG5X7FE1\n") &&
+        outX7.indexOf("- name: IG5X7FD\n") <
+          outX7.indexOf("- name: IG5X7FE2\n") &&
+        outX7.indexOf("- name: IG5X7FE1\n") <
+          outX7.indexOf("- name: IG5X7FS\n") &&
+        outX7.indexOf("- name: IG5X7FE2\n") <
+          outX7.indexOf("- name: IG5X7FS\n") &&
+        outX7.indexOf("- name: IG5X7FS\n") < outX7.indexOf("- name: IG5X7FC\n"),
+      true,
+    );
+
+    // cascading stale Round-0 dead edge (P -> U) inside noCycleSim does not
+    // permanently exclude its live victim (U -> D)
+    const x9a = step({
+      id: "ig5x9a",
+      name: "IG5X9A",
+      run: "a",
+      outputs: ["a"],
+    });
+    const x9b = step({
+      id: "ig5x9b",
+      name: "IG5X9B",
+      if: x9a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const x9d = step({
+      id: "ig5x9d",
+      name: "IG5X9D",
+      run: "d",
+      outputs: ["d"],
+    });
+    const x9u = step({
+      id: "ig5x9u",
+      name: "IG5X9U",
+      run: "u",
+      outputs: ["u"],
+    });
+    const x9p = step({
+      id: "ig5x9p",
+      name: "IG5X9P",
+      run: "p",
+      outputs: ["p"],
+    });
+    const x9q = step({
+      id: "ig5x9q",
+      name: "IG5X9Q",
+      if: x9p.outputs.p.equals("1"),
+      run: "q",
+      outputs: ["q"],
+    });
+    const x9dRef = step.if(x.and(x9b.outputs.b.equals("1")))(x9d);
+    const outX9 = stepsYaml([
+      step.if(x.and(z))(x9d),
+      step.if(x.and(x9dRef.outputs.d.equals("1"))).dependsOn(x9q)(x9a),
+      step.if(x.and(x9u.outputs.u.equals("1")))(x9p),
+      step.if(x.and(x9d.outputs.d.equals("1")))(x9u),
+    ]);
+    assertEquals(outX9.includes("- name: IG5X9B\n"), false);
+    assertEquals(outX9.includes("steps.ig5x9u.outputs.u"), false);
+    assertEquals(
+      outX9.indexOf("- name: IG5X9D\n") < outX9.indexOf("- name: IG5X9U\n") &&
+        outX9.indexOf("- name: IG5X9P\n") < outX9.indexOf("- name: IG5X9Q\n") &&
+        outX9.indexOf("- name: IG5X9Q\n") < outX9.indexOf("- name: IG5X9A\n"),
+      true,
+    );
+
+    // common ancestor KC with un-entered KA (true diamond KC -> {KA -> KD, KD})
+    // absorbs KB cleanly
+    const kd = step({ id: "ig5kd", name: "IG5KD", run: "d", outputs: ["d"] });
+    const kc = step({ id: "ig5kc", name: "IG5KC", run: "c", outputs: ["c"] });
+    const kb = step({
+      id: "ig5kb",
+      name: "IG5KB",
+      if: kc.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const kdRef = step.if(x.and(kb.outputs.b.equals("1")))(kd);
+    const ka = step({
+      id: "ig5ka",
+      name: "IG5KA",
+      if: kdRef.outputs.d.equals("1"),
+      run: "a",
+      outputs: ["a"],
+    });
+    const outCommonAnc = stepsYaml([
+      step.if(
+        x.and(ka.outputs.a.equals("1")).and(kd.outputs.d.equals("1")),
+      )(kc),
+    ]);
+    assertEquals(outCommonAnc.includes("- name: IG5KB\n"), false);
+    assertEquals(
+      outCommonAnc.indexOf("- name: IG5KD\n") <
+          outCommonAnc.indexOf("- name: IG5KA\n") &&
+        outCommonAnc.indexOf("- name: IG5KA\n") <
+          outCommonAnc.indexOf("- name: IG5KC\n"),
+      true,
+    );
+
+    // common ancestor KC with in-graph KB (both in-graph KD and un-entered KD,
+    // plus unguarded kdRef and kc.config.if = ka.a && kd.d) resolves cleanly
+    for (
+      const list of [
+        [
+          step.if(x.and(z))(kd),
+          step.if(z)(kb),
+          step.if(
+            x.and(ka.outputs.a.equals("1")).and(kd.outputs.d.equals("1")),
+          )(kc),
+        ],
+        [
+          step.if(z)(kb),
+          step.if(
+            x.and(ka.outputs.a.equals("1")).and(kd.outputs.d.equals("1")),
+          )(kc),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.ig5kb.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: IG5KD\n") < out.indexOf("- name: IG5KA\n") &&
+          out.indexOf("- name: IG5KA\n") < out.indexOf("- name: IG5KC\n") &&
+          out.indexOf("- name: IG5KC\n") < out.indexOf("- name: IG5KB\n"),
+        true,
+      );
+    }
+    const kdRefUng = step.if(kb.outputs.b.equals("1"))(kd);
+    const kaUng = step({
+      id: "ig5kau",
+      name: "IG5KAU",
+      if: kdRefUng.outputs.d.equals("1"),
+      run: "a",
+      outputs: ["a"],
+    });
+    const outCommonAncUng = stepsYaml([
+      step.if(z)(kb),
+      step.if(
+        x.and(kaUng.outputs.a.equals("1")).and(kd.outputs.d.equals("1")),
+      )(kc),
+    ]);
+    assertEquals(outCommonAncUng.includes("steps.ig5kb.outputs.b"), false);
+    assertEquals(
+      outCommonAncUng.indexOf("- name: IG5KD\n") <
+          outCommonAncUng.indexOf("- name: IG5KAU\n") &&
+        outCommonAncUng.indexOf("- name: IG5KAU\n") <
+          outCommonAncUng.indexOf("- name: IG5KC\n") &&
+        outCommonAncUng.indexOf("- name: IG5KC\n") <
+          outCommonAncUng.indexOf("- name: IG5KB\n"),
+      true,
+    );
+    const kbCfg = step({
+      id: "ig5kbc",
+      name: "IG5KBC",
+      run: "b",
+      outputs: ["b"],
+    });
+    const kdRefCfg = step.if(x.and(kbCfg.outputs.b.equals("1")))(kd);
+    const kaCfg = step({
+      id: "ig5kac",
+      name: "IG5KAC",
+      if: kdRefCfg.outputs.d.equals("1"),
+      run: "a",
+      outputs: ["a"],
+    });
+    const kcCfg = step({
+      id: "ig5kcc",
+      name: "IG5KCC",
+      if: kaCfg.outputs.a.equals("1").and(kd.outputs.d.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+    const outCommonAncCfg = stepsYaml([
+      step.if(x.and(z))(kd),
+      step.if(z.and(kcCfg.outputs.c.equals("1")))(kbCfg),
+      step.if(x)(kcCfg),
+    ]);
+    assertEquals(outCommonAncCfg.includes("steps.ig5kbc.outputs.b"), false);
+    assertEquals(
+      outCommonAncCfg.indexOf("- name: IG5KD\n") <
+          outCommonAncCfg.indexOf("- name: IG5KAC\n") &&
+        outCommonAncCfg.indexOf("- name: IG5KAC\n") <
+          outCommonAncCfg.indexOf("- name: IG5KCC\n") &&
+        outCommonAncCfg.indexOf("- name: IG5KCC\n") <
+          outCommonAncCfg.indexOf("- name: IG5KBC\n"),
+      true,
+    );
+
+    // diamond with failure() introduced by sender.config.if, StepRef.if, or
+    // 2-hop dependsOn edge resolves cleanly (unconditional, conditional, and
+    // with in-graph B)
+    const failure = conditions.status.failure();
+    const s1a = step({
+      id: "ig5s1a",
+      name: "IG5S1A",
+      run: "a",
+      outputs: ["a"],
+    });
+    const s1b = step({
+      id: "ig5s1b",
+      name: "IG5S1B",
+      if: s1a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const s1d = step({
+      id: "ig5s1d",
+      name: "IG5S1D",
+      run: "d",
+      outputs: ["d"],
+    });
+    const s1dRef = step.if(s1b.outputs.b.equals("1"))(s1d);
+    const s1c = step({
+      id: "ig5s1c",
+      name: "IG5S1C",
+      if: failure.and(s1dRef.outputs.d.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+    const s1e = step({
+      id: "ig5s1e",
+      name: "IG5S1E",
+      if: failure.and(s1d.outputs.d.equals("1")),
+      run: "e",
+      outputs: ["e"],
+    });
+    for (
+      const list of [
+        [step.if(z)(s1d), step.dependsOn(s1c, s1e)(s1a)],
+        [step.if(z)(s1d), step.if(x).dependsOn(s1c, s1e)(s1a)],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5S1B\n"), false);
+      assertEquals(out.includes("steps.ig5s1b.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: IG5S1D\n") < out.indexOf("- name: IG5S1C\n") &&
+          out.indexOf("- name: IG5S1D\n") < out.indexOf("- name: IG5S1E\n") &&
+          out.indexOf("- name: IG5S1C\n") < out.indexOf("- name: IG5S1A\n") &&
+          out.indexOf("- name: IG5S1E\n") < out.indexOf("- name: IG5S1A\n"),
+        true,
+      );
+    }
+    const outS1WithB = stepsYaml([
+      step.if(z)(s1d),
+      step.if(y)(s1b),
+      step.if(x).dependsOn(s1c, s1e)(s1a),
+    ]);
+    assertEquals(outS1WithB.includes("steps.ig5s1b.outputs.b"), false);
+    assertEquals(
+      outS1WithB.indexOf("- name: IG5S1D\n") <
+          outS1WithB.indexOf("- name: IG5S1A\n") &&
+        outS1WithB.indexOf("- name: IG5S1A\n") <
+          outS1WithB.indexOf("- name: IG5S1B\n"),
+      true,
+    );
+
+    // failure() on StepRef.if in a diamond
+    const s1dRefF = step.if(x.and(failure).and(s1b.outputs.b.equals("1")))(s1d);
+    const s1cf = step({
+      id: "ig5s1cf",
+      name: "IG5S1CF",
+      if: s1dRefF.outputs.d.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const outS1RefF = stepsYaml([
+      step.if(x.and(z))(s1d),
+      step.if(x).dependsOn(s1cf, s1e)(s1a),
+    ]);
+    assertEquals(outS1RefF.includes("- name: IG5S1B\n"), false);
+    assertEquals(
+      outS1RefF.indexOf("- name: IG5S1D\n") <
+          outS1RefF.indexOf("- name: IG5S1CF\n") &&
+        outS1RefF.indexOf("- name: IG5S1CF\n") <
+          outS1RefF.indexOf("- name: IG5S1A\n"),
+      true,
+    );
+
+    // 2-hop failure() diamond (both sender.config.if and depEdgeCond)
+    const s1p = step({
+      id: "ig5s1p",
+      name: "IG5S1P",
+      run: "p",
+      outputs: ["p"],
+    });
+    const s1bp = step({
+      id: "ig5s1bp",
+      name: "IG5S1BP",
+      if: s1p.outputs.p.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const s1dp = step({
+      id: "ig5s1dp",
+      name: "IG5S1DP",
+      run: "d",
+      outputs: ["d"],
+    });
+    const s1dpRef = step.if(s1bp.outputs.b.equals("1"))(s1dp);
+    const s1cp = step({
+      id: "ig5s1cp",
+      name: "IG5S1CP",
+      if: failure.and(s1dpRef.outputs.d.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+    const s1cp2 = step({
+      id: "ig5s1cp2",
+      name: "IG5S1CP2",
+      if: s1dpRef.outputs.d.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const s1ep = step({
+      id: "ig5s1ep",
+      name: "IG5S1EP",
+      if: failure.and(s1dp.outputs.d.equals("1")),
+      run: "e",
+      outputs: ["e"],
+    });
+    const s1ap = step({
+      id: "ig5s1ap",
+      name: "IG5S1AP",
+      run: "a",
+      outputs: ["a"],
+    });
+    for (
+      const list of [
+        [
+          step.if(z)(s1dp),
+          step.dependsOn(step.dependsOn(s1cp)(s1ap), s1ep)(s1p),
+        ],
+        [
+          step.if(z)(s1dp),
+          step.if(x).dependsOn(step.dependsOn(s1cp)(s1ap), s1ep)(s1p),
+        ],
+        [
+          step.if(z)(s1dp),
+          step.dependsOn(
+            step.dependsOn(step.if(failure)(s1cp2))(s1ap),
+            s1ep,
+          )(s1p),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: IG5S1BP\n"), false);
+      assertEquals(
+        out.indexOf("- name: IG5S1DP\n") < out.indexOf("- name: IG5S1AP\n") &&
+          out.indexOf("- name: IG5S1AP\n") < out.indexOf("- name: IG5S1P\n"),
+        true,
+      );
+    }
+
+    // unguarded dRef = step.if(b.b)(d) with in-graph B -> A -> E -> D
+    const dRefUng = step.if(b.outputs.b.equals("1"))(d);
+    const outWithBUng = stepsYaml([
+      step.if(z)(b),
+      step.if(x.and(dRefUng.outputs.d.equals("1"))).dependsOn(e)(a),
+    ]);
+    assertEquals(outWithBUng.includes("steps.ig5b.outputs.b"), false);
+    assertEquals(
+      outWithBUng.indexOf("- name: IG5D\n") <
+          outWithBUng.indexOf("- name: IG5E\n") &&
+        outWithBUng.indexOf("- name: IG5E\n") <
+          outWithBUng.indexOf("- name: IG5A\n") &&
+        outWithBUng.indexOf("- name: IG5A\n") <
+          outWithBUng.indexOf("- name: IG5B\n"),
+      true,
+    );
+  }
+
+  // 6. multi-hop and simultaneous StepRef.if cycles are not falsely absorbed
+  //    by in-cycle widening
+  {
+    // 3-step StepRef.if cycle B -> C -> D -> B
+    const a = step({ id: "ig6a", name: "IG6A", run: "a", outputs: ["a"] });
+    const b = step({
+      id: "ig6b",
+      name: "IG6B",
+      if: x.or(a.outputs.a.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({ id: "ig6c", name: "IG6C", run: "c", outputs: ["c"] });
+    const d = step({ id: "ig6d", name: "IG6D", run: "d", outputs: ["d"] });
+    const bRef = step.if(x.and(c.outputs.c.equals("1")))(b);
+    const cRef = step.if(x.and(d.outputs.d.equals("1")))(c);
+    const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+    const cond = x.and(bRef.outputs.b.equals("1"))
+      .and(cRef.outputs.c.equals("1"))
+      .and(dRef.outputs.d.equals("1"));
+    for (
+      const list of [
+        [step.if(cond)(a)],
+        [step.if(x.and(z))(d), step.if(cond)(a)],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // simultaneous double StepRef.if cycle D <-> B and D <-> C (both single
+    // multi-source dRef and separate dRefB/dRefC, un-entered and in-graph D)
+    const da = step({ id: "ig6da", name: "IG6DA", run: "a", outputs: ["a"] });
+    const db = step({
+      id: "ig6db",
+      name: "IG6DB",
+      if: x.or(da.outputs.a.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dc = step({
+      id: "ig6dc",
+      name: "IG6DC",
+      if: x.or(da.outputs.a.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+    const dd = step({ id: "ig6dd", name: "IG6DD", run: "d", outputs: ["d"] });
+    const dbRef = step.if(x.and(dd.outputs.d.equals("1")))(db);
+    const dcRef = step.if(x.and(dd.outputs.d.equals("1")))(dc);
+    const ddRef = step.if(
+      x.and(db.outputs.b.equals("1")).and(dc.outputs.c.equals("1")),
+    )(dd);
+    const ddRefB = step.if(x.and(db.outputs.b.equals("1")))(dd);
+    const ddRefC = step.if(x.and(dc.outputs.c.equals("1")))(dd);
+    const condSingle = x.and(dbRef.outputs.b.equals("1"))
+      .and(dcRef.outputs.c.equals("1"))
+      .and(ddRef.outputs.d.equals("1"));
+    const condSeparate = x.and(dbRef.outputs.b.equals("1"))
+      .and(dcRef.outputs.c.equals("1"))
+      .and(ddRefB.outputs.d.equals("1"))
+      .and(ddRefC.outputs.d.equals("1"));
+    for (
+      const list of [
+        [step.if(condSingle)(da)],
+        [step.if(x.and(z))(dd), step.if(condSingle)(da)],
+        [step.if(condSeparate)(da)],
+        [step.if(x.and(z))(dd), step.if(condSeparate)(da)],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // common ancestor KC does not absorb independently listed KA's kdRef cycle
+    // (either under matching x or under distinct y)
+    const kd3 = step({
+      id: "ig6kd3",
+      name: "IG6KD3",
+      run: "d",
+      outputs: ["d"],
+    });
+    const kc3 = step({
+      id: "ig6kc3",
+      name: "IG6KC3",
+      run: "c",
+      outputs: ["c"],
+    });
+    const kb3 = step({
+      id: "ig6kb3",
+      name: "IG6KB3",
+      if: kc3.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const kdRef3 = step.if(kb3.outputs.b.equals("1"))(kd3);
+    const ka3 = step({
+      id: "ig6ka3",
+      name: "IG6KA3",
+      if: kdRef3.outputs.d.equals("1"),
+      run: "a",
+      outputs: ["a"],
+    });
+    for (const kaCond of [x, y]) {
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(
+              x.and(ka3.outputs.a.equals("1")).and(kd3.outputs.d.equals("1")),
+            )(kc3),
+            step.if(kaCond)(ka3),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // 3-step StepRef.if cycle B -> C -> D -> B split across A and S is not
+    // broken by an unrelated narrow dependsOn edge C -> S (or by C -> S whose
+    // x context only comes through C's own D-dependent branch)
+    {
+      const wa = step({ id: "ig6wa", name: "IG6WA", run: "a", outputs: ["a"] });
+      const ws = step({ id: "ig6ws", name: "IG6WS", run: "s", outputs: ["s"] });
+      const wb = step({
+        id: "ig6wb",
+        name: "IG6WB",
+        if: x.or(wa.outputs.a.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const wc = step({ id: "ig6wc", name: "IG6WC", run: "c", outputs: ["c"] });
+      const wd = step({ id: "ig6wd", name: "IG6WD", run: "d", outputs: ["d"] });
+      const wbRef = step.if(x.and(y).and(wc.outputs.c.equals("1")))(wb);
+      const wcRef = step.if(x.and(wd.outputs.d.equals("1")))(wc);
+      const wdRef = step.if(x.and(wb.outputs.b.equals("1")))(wd);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(
+              x.and(wbRef.outputs.b.equals("1")).and(
+                wcRef.outputs.c.equals("1"),
+              ),
+            )(wa),
+            step.if(x.and(wdRef.outputs.d.equals("1")))(ws),
+            step.if(x.and(z)).dependsOn(step.if(z)(ws))(wc),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // unabsorbable S.if = wdRef.d with independent step.if(x)(ws2) and
+      // C.dependsOn(ws2) under x && z still throws
+      const ws2 = step({
+        id: "ig6ws2",
+        name: "IG6WS2",
+        if: wdRef.outputs.d.equals("1"),
+        run: "s",
+        outputs: ["s"],
+      });
+      const wm = step({ id: "ig6wm", name: "IG6WM", run: "m", outputs: ["m"] });
+      const wmCond = step({
+        id: "ig6wmc",
+        name: "IG6WMC",
+        if: ws2.outputs.s.equals("1"),
+        run: "m",
+        outputs: ["m"],
+      });
+      for (
+        const list of [
+          [
+            step.if(
+              x.and(wbRef.outputs.b.equals("1")).and(
+                wcRef.outputs.c.equals("1"),
+              ),
+            )(wa),
+            step.if(x)(ws2),
+            step.if(x.and(z)).dependsOn(ws2)(wc),
+          ],
+          [
+            step.if(
+              x.and(wbRef.outputs.b.equals("1")).and(
+                wcRef.outputs.c.equals("1"),
+              ),
+            )(wa),
+            step.if(x.and(z))(ws2),
+            step.if(x.and(z)).dependsOn(ws2)(wc),
+          ],
+          [
+            step.if(
+              x.and(wbRef.outputs.b.equals("1")).and(
+                wcRef.outputs.c.equals("1"),
+              ),
+            )(wa),
+            step.if(x.and(z)).dependsOn(ws2)(wm),
+            step.if(x.and(z)).dependsOn(wm)(wc),
+          ],
+          [
+            step.if(
+              x.and(wbRef.outputs.b.equals("1")).and(
+                wcRef.outputs.c.equals("1"),
+              ),
+            )(wa),
+            step.if(x.and(z))(wmCond),
+            step.if(x.and(z)).dependsOn(wmCond)(wc),
+          ],
+        ]
+      ) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // processed upstream steps contributing isTrue() and failure() combine
+      // into always() on directContexts without isTrue() wiping failure()
+      const f1p1 = step({
+        id: "ig6f1p1",
+        name: "IG6F1P1",
+        run: "p1",
+        outputs: ["p1"],
+      });
+      const f1p2 = step({
+        id: "ig6f1p2",
+        name: "IG6F1P2",
+        run: "p2",
+        outputs: ["p2"],
+      });
+      const f1d = step({
+        id: "ig6f1d",
+        name: "IG6F1D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const f1c = step({
+        id: "ig6f1c",
+        name: "IG6F1C",
+        run: "c",
+        outputs: ["c"],
+      });
+      const f1b = step({
+        id: "ig6f1b",
+        name: "IG6F1B",
+        if: f1c.outputs.c.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const f1dRef = step.if(x.and(f1b.outputs.b.equals("1")))(f1d);
+      const f1s = step({
+        id: "ig6f1s",
+        name: "IG6F1S",
+        if: f1dRef.outputs.d.equals("1"),
+        run: "s",
+        outputs: ["s"],
+      });
+      const failure = conditions.status.failure();
+      const always = conditions.status.always();
+      for (
+        const list of [
+          [
+            step.if(f1s.outputs.s.equals("1"))(f1p1),
+            step.if(failure.and(f1s.outputs.s.equals("1")))(f1p2),
+            step.if(x)(f1d),
+            step.if(always.and(f1d.outputs.d.equals("1"))).dependsOn(f1s)(f1c),
+          ],
+          [
+            step.if(failure.and(f1s.outputs.s.equals("1")))(f1p2),
+            step.if(f1s.outputs.s.equals("1"))(f1p1),
+            step.if(x)(f1d),
+            step.if(always.and(f1d.outputs.d.equals("1"))).dependsOn(f1s)(f1c),
+          ],
+        ]
+      ) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // same with C.config.if = d.d instead of cRef
+      const wcCfg = step({
+        id: "ig6wcc",
+        name: "IG6WCC",
+        if: wd.outputs.d.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const wbRefCfg = step.if(x.and(y).and(wcCfg.outputs.c.equals("1")))(wb);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(
+              x.and(wbRefCfg.outputs.b.equals("1")).and(
+                wcCfg.outputs.c.equals("1"),
+              ),
+            )(wa),
+            step.if(x.and(wdRef.outputs.d.equals("1")))(ws),
+            step.if(x.and(z)).dependsOn(step.if(z)(ws))(wcCfg),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // canReachInSim preserves StepRef.if step-output contexts on startFired
+    // against Phase-2 widening in initialNoFromSim (S -> D -> B -> C -> S)
+    {
+      const ra = step({ id: "ig6ra", name: "IG6RA", run: "a", outputs: ["a"] });
+      const rs = step({ id: "ig6rs", name: "IG6RS", run: "s", outputs: ["s"] });
+      const rb = step({
+        id: "ig6rb",
+        name: "IG6RB",
+        if: x.or(ra.outputs.a.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const rc = step({
+        id: "ig6rc",
+        name: "IG6RC",
+        if: rs.outputs.s.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const rd = step({ id: "ig6rd", name: "IG6RD", run: "d", outputs: ["d"] });
+      const rbRef = step.if(x.and(rc.outputs.c.equals("1")))(rb);
+      const rcRef = step.if(x.and(rd.outputs.d.equals("1")))(rc);
+      const rdRef = step.if(x.and(rb.outputs.b.equals("1")))(rd);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(
+              x.and(rbRef.outputs.b.equals("1")).and(
+                rcRef.outputs.c.equals("1"),
+              ),
+            )(ra),
+            step.if(x.and(rdRef.outputs.d.equals("1")))(rs),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // same with condition-source edge C -> S in listing context
+      const rc2 = step({
+        id: "ig6rc2",
+        name: "IG6RC2",
+        run: "c",
+        outputs: ["c"],
+      });
+      const rbRef2 = step.if(x.and(rc2.outputs.c.equals("1")))(rb);
+      const rcRef2 = step.if(x.and(rd.outputs.d.equals("1")))(rc2);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(
+              x.and(rbRef2.outputs.b.equals("1")).and(
+                rcRef2.outputs.c.equals("1"),
+              ),
+            )(ra),
+            step.if(x.and(rdRef.outputs.d.equals("1")))(rs),
+            step.if(x.and(z).and(rs.outputs.s.equals("1")))(rc2),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // paradoxical cycles where B -> C absorbs C -> D (or B widens C to cover an
+    // independent P -> S -> D path) throw Cycle detected, while the uniquely
+    // acyclic diamond where B -> C does not absorb C -> D resolves cleanly
+    {
+      const wa = step({
+        id: "ig6w7a",
+        name: "IG6W7A",
+        run: "a",
+        outputs: ["a"],
+      });
+      const wb = step({
+        id: "ig6w7b",
+        name: "IG6W7B",
+        if: x.or(wa.outputs.a.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const wd = step({
+        id: "ig6w7d",
+        name: "IG6W7D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const wdRef = step.if(x.and(wb.outputs.b.equals("1")))(wd);
+      const ws = step({
+        id: "ig6w7s",
+        name: "IG6W7S",
+        if: wdRef.outputs.d.equals("1"),
+        run: "s",
+        outputs: ["s"],
+      });
+      const wc = step({
+        id: "ig6w7c",
+        name: "IG6W7C",
+        if: ws.outputs.s.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const wbRefNoY = step.if(x.and(wc.outputs.c.equals("1")))(wb);
+      const wcRef = step.if(x.and(wd.outputs.d.equals("1")))(wc);
+      // B -> C (x) absorbs C -> D (x && d.d): paradoxical cycle (both StepRef
+      // and in-graph Phase-1 B)
+      for (
+        const list of [
+          [
+            step.if(
+              x.and(wbRefNoY.outputs.b.equals("1")).and(
+                wcRef.outputs.c.equals("1"),
+              ),
+            )(wa),
+          ],
+          [
+            step.if(x.and(wc.outputs.c.equals("1")))(wb),
+            step.if(x.and(wcRef.outputs.c.equals("1")))(wa),
+          ],
+        ]
+      ) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // C.dependsOn(s) via StepRef.dependencies with B -> C (x) absorbing C -> D
+      const wcDep = step({
+        id: "ig6w7cd",
+        name: "IG6W7CD",
+        run: "c",
+        outputs: ["c"],
+      });
+      const wcDepRef = step.if(x.and(wd.outputs.d.equals("1"))).dependsOn(ws)(
+        wcDep,
+      );
+      const bDepNoY = step.if(x.and(wcDep.outputs.c.equals("1")))(wb);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(
+              x.and(bDepNoY.outputs.b.equals("1")).and(
+                wcDepRef.outputs.c.equals("1"),
+              ),
+            )(wa),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // 2-hop C -> M -> D with B -> C (x) absorbing C -> M
+      const wm = step({
+        id: "ig6w11m",
+        name: "IG6W11M",
+        if: wd.outputs.d.equals("1"),
+        run: "m",
+        outputs: ["m"],
+      });
+      const wcRef11 = step.if(x.and(wm.outputs.m.equals("1")))(wc);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(
+              x.and(wbRefNoY.outputs.b.equals("1")).and(
+                wcRef11.outputs.c.equals("1"),
+              ),
+            )(wa),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // paradoxical 2-order cycle: independent P -> S (x && y) with narrow
+      // cRef = x && z && d.d and bRef = x && y && c.c
+      const wp = step({
+        id: "ig6pxp",
+        name: "IG6PXP",
+        run: "p",
+        outputs: ["p"],
+      });
+      const wdRefXY = step.if(x.and(y).and(wb.outputs.b.equals("1")))(wd);
+      const wsXY = step({
+        id: "ig6q1s",
+        name: "IG6Q1S",
+        if: wdRefXY.outputs.d.equals("1"),
+        run: "s",
+        outputs: ["s"],
+      });
+      const wcXY = step({
+        id: "ig6q1c",
+        name: "IG6Q1C",
+        if: wsXY.outputs.s.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const wbRefXY = step.if(x.and(y).and(wcXY.outputs.c.equals("1")))(wb);
+      const wcRefXZ = step.if(x.and(z).and(wd.outputs.d.equals("1")))(wcXY);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(y).and(wsXY.outputs.s.equals("1")))(wp),
+            step.if(
+              x.and(wbRefXY.outputs.b.equals("1")).and(
+                wcRefXZ.outputs.c.equals("1"),
+              ),
+            )(wa),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // same with in-graph Phase-1 B (absorbed B -> C has no preserved entry)
+      const wbP1 = step({
+        id: "ig6r2b",
+        name: "IG6R2B",
+        if: x.or(wp.outputs.p.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const wdRefP1 = step.if(x.and(y).and(wbP1.outputs.b.equals("1")))(wd);
+      const wsP1 = step({
+        id: "ig6r2s",
+        name: "IG6R2S",
+        if: wdRefP1.outputs.d.equals("1"),
+        run: "s",
+        outputs: ["s"],
+      });
+      const wcP1 = step({
+        id: "ig6r2c",
+        name: "IG6R2C",
+        if: wsP1.outputs.s.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const wcRefP1 = step.if(x.and(z).and(wd.outputs.d.equals("1")))(wcP1);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(y).and(wsP1.outputs.s.equals("1")))(wp),
+            step.if(x.and(y).and(wcP1.outputs.c.equals("1")))(wbP1),
+            step.if(x.and(wcRefP1.outputs.c.equals("1")))(wa),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // multi-hop D -> M -> B -> C (2-hop, both wbRef and in-graph B) and
+      // D -> M1 -> M2 -> B -> C (3-hop) paradoxical cycles
+      const wm1 = step({
+        id: "ig6r1m1",
+        name: "IG6R1M1",
+        if: wb.outputs.b.equals("1"),
+        run: "m1",
+        outputs: ["m1"],
+      });
+      const wdRefM1 = step.if(x.and(y).and(wm1.outputs.m1.equals("1")))(wd);
+      const wsM1 = step({
+        id: "ig6r1s",
+        name: "IG6R1S",
+        if: wdRefM1.outputs.d.equals("1"),
+        run: "s",
+        outputs: ["s"],
+      });
+      const wcM1 = step({
+        id: "ig6r1c",
+        name: "IG6R1C",
+        if: wsM1.outputs.s.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const wbRefM1 = step.if(x.and(y).and(wcM1.outputs.c.equals("1")))(wb);
+      const wcRefM1 = step.if(x.and(z).and(wd.outputs.d.equals("1")))(wcM1);
+      for (
+        const list of [
+          [
+            step.if(x.and(y).and(wsM1.outputs.s.equals("1")))(wp),
+            step.if(
+              x.and(wbRefM1.outputs.b.equals("1")).and(
+                wcRefM1.outputs.c.equals("1"),
+              ),
+            )(wa),
+          ],
+          [
+            step.if(x.and(y).and(wsM1.outputs.s.equals("1")))(wp),
+            step.if(x.and(y).and(wcM1.outputs.c.equals("1")))(wb),
+            step.if(x.and(wcRefM1.outputs.c.equals("1")))(wa),
+          ],
+        ]
+      ) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+      const wm2 = step({
+        id: "ig6r3m2",
+        name: "IG6R3M2",
+        if: wm1.outputs.m1.equals("1"),
+        run: "m2",
+        outputs: ["m2"],
+      });
+      const wdRefM2 = step.if(x.and(y).and(wm2.outputs.m2.equals("1")))(wd);
+      const wsM2 = step({
+        id: "ig6r3s",
+        name: "IG6R3S",
+        if: wdRefM2.outputs.d.equals("1"),
+        run: "s",
+        outputs: ["s"],
+      });
+      const wcM2 = step({
+        id: "ig6r3c",
+        name: "IG6R3C",
+        if: wsM2.outputs.s.equals("1"),
+        run: "c",
+        outputs: ["c"],
+      });
+      const wbRefM2 = step.if(x.and(y).and(wcM2.outputs.c.equals("1")))(wb);
+      const wcRefM2 = step.if(x.and(z).and(wd.outputs.d.equals("1")))(wcM2);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(y).and(wsM2.outputs.s.equals("1")))(wp),
+            step.if(
+              x.and(wbRefM2.outputs.b.equals("1")).and(
+                wcRefM2.outputs.c.equals("1"),
+              ),
+            )(wa),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // Q3 + independent P -> KA: paradoxical 2-order cycle where KC can be
+      // absorbed by KD -> KB -> KC while P still feeds KA (both bare P and
+      // 6-step all-in-scope P with an absorbed edge KP -> KU alongside raw-live
+      // KP -> KA)
+      const q3p = step({
+        id: "ig6q3p",
+        name: "IG6Q3P",
+        run: "p",
+        outputs: ["p"],
+      });
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(ka3.outputs.a.equals("1")))(q3p),
+            step.if(z)(kb3),
+            step.if(
+              x.and(ka3.outputs.a.equals("1")).and(kd3.outputs.d.equals("1")),
+            )(kc3),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+      const q3u = step({
+        id: "ig6q3u",
+        name: "IG6Q3U",
+        if: ka3.outputs.a.equals("1"),
+        run: "u",
+        outputs: ["u"],
+      });
+      const q3p2 = step({
+        id: "ig6q3p2",
+        name: "IG6Q3P2",
+        if: ka3.outputs.a.equals("1"),
+        run: "p",
+        outputs: ["p"],
+      });
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(q3u.outputs.u.equals("1")))(q3p2),
+            step.if(z.or(y.and(q3p2.outputs.p.equals("1"))))(kb3),
+            step.if(
+              x.and(ka3.outputs.a.equals("1")).and(kd3.outputs.d.equals("1")),
+            )(kc3),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // paradoxical P -> S -> D -> B -> C -> E -> D where B widens C
+      const we = step({
+        id: "ig6pxe",
+        name: "IG6PXE",
+        if: wd.outputs.d.equals("1"),
+        run: "e",
+        outputs: ["e"],
+      });
+      const wpc = step({
+        id: "ig6pxc",
+        name: "IG6PXC",
+        run: "c",
+        outputs: ["c"],
+      });
+      const wbRefPx = step.if(x.and(wpc.outputs.c.equals("1")))(wb);
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x.and(ws.outputs.s.equals("1")))(wp),
+            step.if(x.and(wbRefPx.outputs.b.equals("1")))(wa),
+            step.if(x.and(z)).dependsOn(we, ws)(wpc),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+
+      // uniquely acyclic counterpart without bRef (and with narrower bRef that
+      // does not absorb C -> D): resolves cleanly to D -> S -> C -> (B ->) A
+      const outNoBRef = stepsYaml([
+        step.if(x.and(wcRef.outputs.c.equals("1")))(wa),
+      ]);
+      assertEquals(outNoBRef.includes("- name: IG6W7B\n"), false);
+      assertEquals(
+        outNoBRef.indexOf("- name: IG6W7D\n") <
+            outNoBRef.indexOf("- name: IG6W7S\n") &&
+          outNoBRef.indexOf("- name: IG6W7S\n") <
+            outNoBRef.indexOf("- name: IG6W7C\n") &&
+          outNoBRef.indexOf("- name: IG6W7C\n") <
+            outNoBRef.indexOf("- name: IG6W7A\n"),
+        true,
+      );
+      const wbRefWithY = step.if(x.and(y).and(wc.outputs.c.equals("1")))(wb);
+      const outWithY = stepsYaml([
+        step.if(
+          x.and(wbRefWithY.outputs.b.equals("1")).and(
+            wcRef.outputs.c.equals("1"),
+          ),
+        )(wa),
+      ]);
+      assertStringIncludes(
+        outWithY,
+        `- name: IG6W7D\n        id: ig6w7d\n        if: matrix.x == '1'`,
+      );
+      assertEquals(
+        outWithY.indexOf("- name: IG6W7D\n") <
+            outWithY.indexOf("- name: IG6W7S\n") &&
+          outWithY.indexOf("- name: IG6W7S\n") <
+            outWithY.indexOf("- name: IG6W7C\n") &&
+          outWithY.indexOf("- name: IG6W7C\n") <
+            outWithY.indexOf("- name: IG6W7B\n") &&
+          outWithY.indexOf("- name: IG6W7B\n") <
+            outWithY.indexOf("- name: IG6W7A\n"),
+        true,
+      );
+    }
   }
 });
