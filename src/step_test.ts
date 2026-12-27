@@ -1691,6 +1691,169 @@ jobs:
 `,
   );
 
+  // plain Step condition source targeting a forcedDropped wait step does not
+  // resurrect it, pull in its own dependencies, leak job needs, or cause a
+  // false cycle
+  {
+    const upstreamJob = job("upstream", {
+      runsOn: "ubuntu-latest",
+      outputs: { flag: expr("'1'") },
+      steps: [step({ run: "echo up" })],
+    });
+    const helper = step({
+      id: "fd_helper",
+      name: "FdHelper",
+      run: "echo ok=1 >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const w = step({
+      id: "fd_wait",
+      name: "FdWait",
+      wait: deadBg,
+      if: helper.outputs.ok.equals("1").and(
+        upstreamJob.outputs.flag.equals("1"),
+      ),
+      outputs: ["x"],
+    });
+    const consumer = step({
+      id: "fd_consumer",
+      name: "FdConsumer",
+      if: w.outputs.x.equals("1"),
+      run: "echo c",
+      outputs: ["c"],
+    });
+
+    for (const list of [[deadBg, w, consumer], [deadBg, consumer]]) {
+      const targetJob = job("j", {
+        runsOn: "ubuntu-latest",
+        steps: list,
+      });
+      const wfOut = workflow({
+        name: "test",
+        on: {},
+        jobs: [upstreamJob, targetJob],
+      }).toYamlString();
+      assertEquals(wfOut.includes("FdHelper"), false);
+      assertEquals(wfOut.includes("FdWait"), false);
+      assertEquals(wfOut.includes("needs:"), false);
+      assertStringIncludes(
+        wfOut,
+        "- name: FdConsumer\n        id: fd_consumer\n        if: steps.fd_wait.outputs.x == '1'",
+      );
+      assertEquals(
+        targetJob[internal.resolveSteps]().map((s) => s.config.name),
+        ["FdConsumer"],
+      );
+    }
+
+    // false-cycle check: helper depending on consumer does not cycle through
+    // dropped w (both explicitly listed and auto-pulled wCyc)
+    const cCyc = step({
+      id: "fd_cyc_c",
+      name: "FdCycC",
+      run: "echo c",
+      outputs: ["c"],
+    });
+    const cycHelper = step({
+      id: "fd_cyc_helper",
+      name: "FdCycHelper",
+      if: cCyc.outputs.c.equals("1"),
+      run: "echo ok=1 >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const wCyc = step({
+      id: "fd_cyc_wait",
+      name: "FdCycWait",
+      wait: deadBg,
+      if: cycHelper.outputs.ok.equals("1"),
+      outputs: ["x"],
+    });
+    for (
+      const list of [
+        [deadBg, wCyc, step.if(wCyc.outputs.x.equals("1"))(cCyc)],
+        [deadBg, step.if(wCyc.outputs.x.equals("1"))(cCyc)],
+      ]
+    ) {
+      const cycOut = stepsYaml(list);
+      assertEquals(cycOut.includes("FdCycHelper"), false);
+      assertEquals(cycOut.includes("FdCycWait"), false);
+      assertStringIncludes(cycOut, "- name: FdCycC");
+    }
+
+    // always-false plain Step background target referenced only via outputs
+    // (not listed directly in steps) still drops wait steps cleanly in both
+    // acyclic (drainReady), mixed live+dead wait, and cyclic (cycleQueue) paths
+    const unlistedDeadBg = step({
+      id: "unlisted_dead_bg",
+      name: "UnlistedDeadBg",
+      background: true,
+      if: conditions.isFalse(),
+      run: "echo bg",
+      outputs: ["ok"],
+    });
+    const liveBg = step({
+      id: "live_bg",
+      name: "LiveBg",
+      background: true,
+      run: "echo live",
+    });
+    const acyclicOut = stepsYaml([
+      step({ name: "WaitDead", wait: unlistedDeadBg }),
+      step({
+        name: "Reader",
+        if: unlistedDeadBg.outputs.ok.equals("1"),
+        run: "echo read",
+      }),
+    ]);
+    assertEquals(acyclicOut.includes("UnlistedDeadBg"), false);
+    assertEquals(acyclicOut.includes("WaitDead"), false);
+    assertStringIncludes(acyclicOut, "- name: Reader");
+
+    const mixedOut = stepsYaml([
+      liveBg,
+      step({ name: "WaitMixed", wait: [unlistedDeadBg, liveBg] }),
+      step({
+        name: "Reader",
+        if: unlistedDeadBg.outputs.ok.equals("1"),
+        run: "echo read",
+      }),
+    ]);
+    assertEquals(mixedOut.includes("UnlistedDeadBg"), false);
+    assertStringIncludes(mixedOut, "- name: LiveBg");
+    assertStringIncludes(mixedOut, "- name: WaitMixed");
+    assertStringIncludes(mixedOut, "wait: live_bg");
+
+    const cycA = step({
+      id: "fd_ca",
+      name: "FdCA",
+      run: "echo a",
+      outputs: ["a"],
+    });
+    const cycB = step({
+      id: "fd_cb",
+      name: "FdCB",
+      if: cycA.outputs.a.equals("1"),
+      run: "echo b",
+      outputs: ["b"],
+    });
+    const cycW = step({
+      id: "fd_cw",
+      name: "FdCW",
+      wait: unlistedDeadBg,
+      if: cycB.outputs.b.equals("1"),
+      outputs: ["x"],
+    });
+    const cycleOut = stepsYaml([
+      cycW,
+      step.if(cycW.outputs.x.equals("1"))(cycA),
+      step.if(unlistedDeadBg.outputs.ok.equals("1"))(cycB),
+    ]);
+    assertEquals(cycleOut.includes("UnlistedDeadBg"), false);
+    assertEquals(cycleOut.includes("FdCW"), false);
+    assertStringIncludes(cycleOut, "- name: FdCA");
+    assertStringIncludes(cycleOut, "- name: FdCB");
+  }
+
   // propagatableCondition OR-distribution cases: OR inside AND, mixed status/step OR,
   // wrapper-only Step source on OR, and wrapper-only Job source on OR
   const prep = step({ name: "Prep", run: "prep" });
