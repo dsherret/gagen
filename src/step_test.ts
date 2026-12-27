@@ -1849,6 +1849,64 @@ jobs:
 `,
   );
 
+  // always-false StepRef wrapping a background step that is live elsewhere in
+  // the job does not emit wait/cancel for the disabled ref (or before it starts)
+  const server = step({ id: "server", run: "serve", background: true });
+  const disabledServer = step.if(conditions.isFalse())(server);
+  assertEquals(
+    stepsYaml([
+      step.waitFor(disabledServer),
+      step.cancel(disabledServer),
+      server,
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: server
+        run: serve
+        background: true
+`,
+  );
+  assertEquals(
+    stepsYaml([
+      step.waitFor(disabledServer, active),
+      server,
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: active
+        run: serve-active
+        background: true
+      - wait: active
+      - id: server
+        run: serve
+        background: true
+`,
+  );
+  assertEquals(
+    stepsYaml([
+      step.waitFor(disabledServer, server),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - id: server
+        run: serve
+        background: true
+      - wait: server
+`,
+  );
+
   // direct wait/cancel config referencing a step not in the job throws
   const outside = step({ id: "outside", run: "serve", background: true });
   assertThrows(

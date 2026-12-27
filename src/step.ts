@@ -3,6 +3,7 @@ import {
   Condition,
   type ExpressionSource,
   ExpressionValue,
+  isAlwaysFalse,
   isAlwaysTrue,
   propertyAccess,
   RawCondition,
@@ -260,7 +261,9 @@ export class Step<O extends string = never> implements ExpressionSource {
         ? this.config.wait
         : [this.config.wait];
       const active = visibleSteps != null
-        ? refs.filter((r) => visibleSteps.has(unwrapStep(r)))
+        ? refs.filter((r) =>
+          !isDeadWaitCancelRef(r) && visibleSteps.has(unwrapStep(r))
+        )
         : refs;
       const ids = [...new Set(active.map(waitCancelTargetId))];
       result.wait = ids.length === 1 ? ids[0] : ids;
@@ -655,6 +658,13 @@ export function normalizeStepLike(
 export function unwrapStep(item: StepLike): Step<string> {
   const normalized = normalizeStepLike(item);
   return normalized instanceof StepRef ? normalized.step : normalized;
+}
+
+/** Gets whether a wait/cancel target reference is statically disabled. */
+export function isDeadWaitCancelRef(ref: StepLike): boolean {
+  return ref instanceof StepRef &&
+    ref.condition != null &&
+    isAlwaysFalse(toCondition(ref.condition));
 }
 
 /** Extracts all underlying leaf Steps from a StepLike (recursively for composites). */
