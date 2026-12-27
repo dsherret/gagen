@@ -1159,6 +1159,905 @@ jobs:
   );
 });
 
+Deno.test("condition-source dependencies inherit consumer conditions and status checks", () => {
+  setup();
+  const os = expr("matrix.os");
+  const setupStep = step({ name: "Setup", run: "echo setup" });
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+
+  // shared step pulled conditionally via dependsOn and also referenced via output
+  // widens both the source step and its transitive deps regardless of list order
+  const macOnly = step.dependsOn(check.dependsOn(setupStep)).if(
+    os.equals("macos"),
+  )({
+    name: "Mac task",
+    run: "echo mac",
+  });
+  const linuxChecked = step.if(os.equals("linux"))({
+    name: "Linux checked",
+    if: check.outputs.ok.equals("true"),
+    run: "echo linux",
+  });
+  assertEquals(
+    stepsYaml([macOnly, linuxChecked]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup
+        if: matrix.os == 'macos' || matrix.os == 'linux'
+        run: echo setup
+      - name: Check
+        id: check
+        if: matrix.os == 'macos' || matrix.os == 'linux'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Mac task
+        if: matrix.os == 'macos'
+        run: echo mac
+      - name: Linux checked
+        if: matrix.os == 'linux' && steps.check.outputs.ok == 'true'
+        run: echo linux
+`,
+  );
+  assertEquals(
+    stepsYaml([linuxChecked, macOnly]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup
+        if: matrix.os == 'macos' || matrix.os == 'linux'
+        run: echo setup
+      - name: Check
+        id: check
+        if: matrix.os == 'macos' || matrix.os == 'linux'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Linux checked
+        if: matrix.os == 'linux' && steps.check.outputs.ok == 'true'
+        run: echo linux
+      - name: Mac task
+        if: matrix.os == 'macos'
+        run: echo mac
+`,
+  );
+
+  // status check propagates to an automatically pulled-in condition source
+  const cleanup = step({
+    name: "Cleanup",
+    if: conditions.status.always().and(check.outputs.ok.equals("true")),
+    run: "echo cleanup",
+  });
+  assertEquals(
+    stepsYaml([cleanup]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: always()
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Cleanup
+        if: always() && steps.check.outputs.ok == 'true'
+        run: echo cleanup
+`,
+  );
+
+  // sibling consumer without a status check does not erase always() in either order
+  const deploy = step({
+    name: "Deploy",
+    if: check.outputs.ok.equals("true"),
+    run: "echo deploy",
+  });
+  assertEquals(
+    stepsYaml([cleanup, deploy]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: always()
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Cleanup
+        if: always() && steps.check.outputs.ok == 'true'
+        run: echo cleanup
+      - name: Deploy
+        if: steps.check.outputs.ok == 'true'
+        run: echo deploy
+`,
+  );
+  assertEquals(
+    stepsYaml([deploy, cleanup]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: always()
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Deploy
+        if: steps.check.outputs.ok == 'true'
+        run: echo deploy
+      - name: Cleanup
+        if: always() && steps.check.outputs.ok == 'true'
+        run: echo cleanup
+`,
+  );
+
+  // transitive propagation carries config.if guards down source step's deps
+  const arch = expr("matrix.arch");
+  const guardedCheck = step({
+    id: "gcheck",
+    name: "Guarded check",
+    if: arch.equals("x64"),
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const macGuarded = step.dependsOn(guardedCheck.dependsOn(setupStep)).if(
+    os.equals("macos"),
+  )({ name: "Mac guarded", run: "echo mac" });
+  const linuxGuarded = step.if(os.equals("linux"))({
+    name: "Linux guarded",
+    if: guardedCheck.outputs.ok.equals("true"),
+    run: "echo linux",
+  });
+  assertEquals(
+    stepsYaml([macGuarded, linuxGuarded]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup
+        if: matrix.arch == 'x64' && (matrix.os == 'macos' || matrix.os == 'linux')
+        run: echo setup
+      - name: Guarded check
+        id: gcheck
+        if: (matrix.os == 'macos' || matrix.os == 'linux') && matrix.arch == 'x64'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Mac guarded
+        if: matrix.os == 'macos'
+        run: echo mac
+      - name: Linux guarded
+        if: matrix.os == 'linux' && steps.gcheck.outputs.ok == 'true'
+        run: echo linux
+`,
+  );
+
+  // transitive condition-source propagation is order-independent
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("2");
+  const a = step({
+    id: "a",
+    name: "A",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const b = step({
+    id: "b",
+    name: "B",
+    run: "echo v=1 >> $GITHUB_OUTPUT",
+    outputs: ["v"],
+  });
+  const bRef = step.if(x).if(a.outputs.ok.equals("true"))(b);
+  const c = step.if(y)({
+    name: "C",
+    if: b.outputs.v.equals("1"),
+    run: "echo c",
+  });
+  assertEquals(
+    stepsYaml([bRef, c]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        id: a
+        if: matrix.x == '1' || matrix.y == '2'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: B
+        id: b
+        if: (matrix.x == '1' && steps.a.outputs.ok == 'true') || matrix.y == '2'
+        run: echo v=1 >> $GITHUB_OUTPUT
+      - name: C
+        if: matrix.y == '2' && steps.b.outputs.v == '1'
+        run: echo c
+`,
+  );
+  assertEquals(
+    stepsYaml([c, bRef]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        id: a
+        if: matrix.x == '1' || matrix.y == '2'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: B
+        id: b
+        if: (matrix.x == '1' && steps.a.outputs.ok == 'true') || matrix.y == '2'
+        run: echo v=1 >> $GITHUB_OUTPUT
+      - name: C
+        if: matrix.y == '2' && steps.b.outputs.v == '1'
+        run: echo c
+`,
+  );
+
+  // when an outer consumer widens B to unconditional, B's simplified-away
+  // condition source A is not emitted regardless of list order
+  const bGated = step.if(a.outputs.ok.equals("true"))(b);
+  const cUncond = step({
+    name: "C",
+    if: b.outputs.v.equals("1"),
+    run: "echo c",
+  });
+  const expectedNoGhostA = `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: B
+        id: b
+        run: echo v=1 >> $GITHUB_OUTPUT
+      - name: C
+        if: steps.b.outputs.v == '1'
+        run: echo c
+`;
+  assertEquals(stepsYaml([bGated, cUncond]), expectedNoGhostA);
+  assertEquals(stepsYaml([cUncond, bGated]), expectedNoGhostA);
+
+  // mixed explicit dependsOn on one encounter and condition-source dep on another
+  const target = step({ name: "Target", run: "echo target" });
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(check).if(x)(target),
+      step.if(y).if(check.outputs.ok.equals("true"))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: matrix.x == '1' || matrix.y == '2'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: matrix.x == '1' || (matrix.y == '2' && steps.check.outputs.ok == 'true')
+        run: echo target
+`,
+  );
+
+  // failure() propagates to an automatically pulled-in condition source
+  const onFail = step({
+    name: "OnFail",
+    if: conditions.status.failure().and(check.outputs.ok.equals("true")),
+    run: "echo fail",
+  });
+  assertEquals(
+    stepsYaml([onFail]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: failure()
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: OnFail
+        if: failure() && steps.check.outputs.ok == 'true'
+        run: echo fail
+`,
+  );
+
+  // transitive auto-pulled chain (neither A nor B listed explicitly)
+  const autoA = step({
+    id: "auto_a",
+    name: "AutoA",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const autoB = step({
+    id: "auto_b",
+    name: "AutoB",
+    if: autoA.outputs.ok.equals("true"),
+    run: "echo v=1 >> $GITHUB_OUTPUT",
+    outputs: ["v"],
+  });
+  const autoC = step.if(x)({
+    name: "AutoC",
+    if: autoB.outputs.v.equals("1"),
+    run: "echo c",
+  });
+  assertEquals(
+    stepsYaml([autoC]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: AutoA
+        id: auto_a
+        if: matrix.x == '1'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: AutoB
+        id: auto_b
+        if: matrix.x == '1' && steps.auto_a.outputs.ok == 'true'
+        run: echo v=1 >> $GITHUB_OUTPUT
+      - name: AutoC
+        if: matrix.x == '1' && steps.auto_b.outputs.v == '1'
+        run: echo c
+`,
+  );
+
+  // multi-level chained simplification leaves no ghost steps in either order
+  const linux = os.equals("linux");
+  const chainA = step({
+    id: "ca",
+    name: "CA",
+    run: "echo a",
+    outputs: ["ok"],
+  });
+  const chainX = step({
+    id: "cx",
+    name: "CX",
+    run: "echo x",
+    outputs: ["p"],
+  });
+  const chainB = step({ id: "cb", name: "CB", run: "echo b", outputs: ["v"] });
+  const chainC = step({
+    id: "cc",
+    name: "CC",
+    if: chainB.outputs.v.equals("1"),
+    run: "echo c",
+    outputs: ["w"],
+  });
+  const chainD = step.if(linux)({
+    name: "CD",
+    if: chainC.outputs.w.equals("1"),
+    run: "echo d",
+  });
+  const chainBRef = step.if(linux.and(chainA.outputs.ok.equals("true")))(
+    chainB,
+  );
+  const chainCRef = step.if(linux.and(chainX.outputs.p.equals("1")))(chainC);
+  const expectedChain = `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: CB
+        id: cb
+        if: matrix.os == 'linux'
+        run: echo b
+      - name: CC
+        id: cc
+        if: matrix.os == 'linux' && steps.cb.outputs.v == '1'
+        run: echo c
+      - name: CD
+        if: matrix.os == 'linux' && steps.cc.outputs.w == '1'
+        run: echo d
+`;
+  assertEquals(stepsYaml([chainBRef, chainCRef, chainD]), expectedChain);
+  assertEquals(stepsYaml([chainD, chainCRef, chainBRef]), expectedChain);
+
+  // complement and absorption simplification on transitive condition sources
+  // produce the same simplified output regardless of declaration order
+  const compB = step({
+    id: "comp_b",
+    name: "CompB",
+    if: a.outputs.ok.equals("true"),
+    run: "echo b",
+    outputs: ["v"],
+  });
+  const compBRef = step.if(x.not())(compB);
+  const compC = step.if(y)({
+    name: "CompC",
+    if: compB.outputs.v.equals("1"),
+    run: "echo c",
+  });
+  const compD = step.if(x)({
+    name: "CompD",
+    if: compB.outputs.v.equals("1"),
+    run: "echo d",
+  });
+  for (
+    const order of [
+      [compBRef, compC, compD],
+      [compC, compD, compBRef],
+      [compC, compBRef, compD],
+    ]
+  ) {
+    const out = stepsYaml(order);
+    assertStringIncludes(
+      out,
+      `- name: A\n        id: a\n        run: echo ok=true >> $GITHUB_OUTPUT`,
+    );
+    assertStringIncludes(
+      out,
+      `- name: CompB\n        id: comp_b\n        if: steps.a.outputs.ok == 'true'`,
+    );
+  }
+
+  const z = expr("matrix.z").equals("1");
+  const m = expr("matrix.m").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const absBRef = step.if(z.and(m))(compB);
+  const absC = step.if(w)({
+    name: "AbsC",
+    if: compB.outputs.v.equals("1"),
+    run: "echo c",
+  });
+  const absD = step.if(z)({
+    name: "AbsD",
+    if: compB.outputs.v.equals("1"),
+    run: "echo d",
+  });
+  assertStringIncludes(
+    stepsYaml([absC, absBRef, absD]),
+    `- name: A\n        id: a\n        if: matrix.w == '1' || matrix.z == '1'`,
+  );
+
+  // diamond graph reaching a shared transitive dep with distinct config.if guards
+  const base = step({ name: "Base", run: "echo base" });
+  const leftArm = step({
+    id: "left",
+    name: "Left",
+    if: x,
+    run: "echo left",
+    outputs: ["ok"],
+  });
+  const rightArm = step({
+    id: "right",
+    name: "Right",
+    if: y,
+    run: "echo right",
+    outputs: ["ok"],
+  });
+  const diamondMac = step.dependsOn(
+    leftArm.dependsOn(base),
+    rightArm.dependsOn(base),
+  ).if(os.equals("macos"))({ name: "DiamondMac", run: "echo mac" });
+  const diamondLinux = step.if(linux)({
+    name: "DiamondLinux",
+    if: leftArm.outputs.ok.equals("true").and(
+      rightArm.outputs.ok.equals("true"),
+    ),
+    run: "echo linux",
+  });
+  assertStringIncludes(
+    stepsYaml([diamondMac, diamondLinux]),
+    `- name: Base\n        if: (matrix.os == 'macos' && matrix.x == '1') || (matrix.os == 'macos' && matrix.y == '2') || (matrix.os == 'linux' && matrix.x == '1') || (matrix.os == 'linux' && matrix.y == '2')`,
+  );
+
+  // forcedDropped wait step does not leak its condition onto a shared condition source
+  const deadBg = step({
+    id: "dead_bg",
+    name: "DeadBg",
+    if: conditions.isFalse(),
+    run: "echo bg",
+    background: true,
+  });
+  const deadWait = step.waitFor(deadBg).if(linux).if(
+    check.outputs.ok.equals("true"),
+  );
+  assertEquals(
+    stepsYaml([macOnly, deadWait]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup
+        if: matrix.os == 'macos'
+        run: echo setup
+      - name: Check
+        id: check
+        if: matrix.os == 'macos'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Mac task
+        if: matrix.os == 'macos'
+        run: echo mac
+`,
+  );
+
+  // propagatableCondition OR-distribution cases: OR inside AND, mixed status/step OR,
+  // wrapper-only Step source on OR, and wrapper-only Job source on OR
+  const prep = step({ name: "Prep", run: "prep" });
+  assertStringIncludes(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(
+        isTag().and(
+          x.and(check.outputs.ok.equals("true")).or(
+            y.and(check.outputs.ok.equals("true")),
+          ),
+        ),
+      )({ name: "OrInAnd", run: "go" }),
+    ]),
+    `- name: Prep\n        if: 'startsWith(github.ref, ''refs/tags/'') && (matrix.x == ''1'' || matrix.y == ''2'')'`,
+  );
+  assertStringIncludes(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(
+        x.and(check.outputs.ok.equals("true")).or(
+          y.and(conditions.status.failure()),
+        ),
+      )({ name: "OrWithStatus", run: "go" }),
+    ]),
+    `- name: Prep\n        if: matrix.x == '1' || (matrix.y == '2' && failure())`,
+  );
+
+  // wrapper-only Step source on an OR widens safely without leaking step output
+  const untypedOr = x.and(expr("steps.check.outputs.ok").equals("true")).or(y);
+  const rawNegatedOr = new ExpressionValue(untypedOr.toExpression(), check)
+    .not();
+  const wrapperOrStep = untypedOr.not().and(rawNegatedOr).not();
+  assertStringIncludes(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(wrapperOrStep)({ name: "WrapOrStep", run: "go" }),
+    ]),
+    `- name: Prep\n        run: prep`,
+  );
+
+  // wrapper-only Job source on an OR survives on non-tautology result,
+  // and does not leak phantom needs when the OR widens to true or always()
+  const jobProducer = job("build", {
+    runsOn: "ubuntu-latest",
+    steps: [
+      step({
+        id: "out",
+        run: "echo ok=true >> $GITHUB_OUTPUT",
+        outputs: ["ok"],
+      }),
+    ],
+    outputs: { ok: expr("steps.out.outputs.ok") },
+  });
+  const untypedJobOr = expr("needs.build.outputs.ok").equals("true").and(
+    check.outputs.ok.equals("true"),
+  ).or(y);
+  const rawNegatedJobOr = new ExpressionValue(
+    untypedJobOr.toExpression(),
+    jobProducer,
+  ).not();
+  const wrapperJobOr = untypedJobOr.not().and(rawNegatedJobOr).not();
+  const jobOrConsumer = step({ name: "JobOrConsumer", run: "consume" });
+  assertStringIncludes(
+    workflow({
+      name: "test",
+      on: {},
+      jobs: [
+        jobProducer,
+        job("deploy", {
+          runsOn: "ubuntu-latest",
+          steps: [
+            check,
+            step.dependsOn(prep).if(wrapperJobOr)(jobOrConsumer),
+            jobOrConsumer,
+          ],
+        }),
+      ],
+    }).toYamlString(),
+    "needs:\n      - build",
+  );
+
+  const tautologyJobOr = check.outputs.ok.equals("true").or(
+    conditions.status.failure(),
+  );
+  const rawNegatedTautJob = new ExpressionValue(
+    tautologyJobOr.toExpression(),
+    jobProducer,
+  ).not();
+  const wrapperTautJobOr = tautologyJobOr.not().and(rawNegatedTautJob).not();
+  const tautConsumer = step({ name: "TautConsumer", run: "consume" });
+  const tautYaml = workflow({
+    name: "test",
+    on: {},
+    jobs: [
+      jobProducer,
+      job("deploy", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          check,
+          step.dependsOn(prep).if(wrapperTautJobOr)(tautConsumer),
+          tautConsumer,
+        ],
+      }),
+    ],
+  }).toYamlString();
+  assertEquals(tautYaml.includes("needs:"), false);
+
+  // real condition-source cycles throw deterministically regardless of order
+  const cycA = step({ id: "cyc_a", name: "CycA", run: "a", outputs: ["ok"] });
+  const cycB = step({ id: "cyc_b", name: "CycB", run: "b", outputs: ["v"] });
+  assertThrows(
+    () => stepsYaml([step.if(cycA.outputs.ok.equals("true"))(cycA)]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  // 2-step StepRef cycle
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(cycB.outputs.v.equals("1"))(cycA),
+        step.if(cycA.outputs.ok.equals("true"))(cycB),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(cycA.outputs.ok.equals("true"))(cycB),
+        step.if(cycB.outputs.v.equals("1"))(cycA),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  // guarded 2-step cycle
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(cycB.outputs.v.equals("1")))(cycA),
+        step.if(x.and(cycA.outputs.ok.equals("true")))(cycB),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(cycA.outputs.ok.equals("true")))(cycB),
+        step.if(x.and(cycB.outputs.v.equals("1")))(cycA),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  // StepRef + config.if cycle
+  const cycBCfg = step({
+    id: "cyc_b_cfg",
+    name: "CycBCfg",
+    if: cycA.outputs.ok.equals("true"),
+    run: "b",
+    outputs: ["v"],
+  });
+  assertThrows(
+    () => stepsYaml([step.if(cycBCfg.outputs.v.equals("1"))(cycA), cycBCfg]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  assertThrows(
+    () => stepsYaml([cycBCfg, step.if(cycBCfg.outputs.v.equals("1"))(cycA)]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  // 3-step mixed dependsOn + condition-source cycle
+  const cycC = step({ id: "cyc_c", name: "CycC", run: "c", outputs: ["w"] });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.dependsOn(cycB).if(y)(cycA),
+        step.if(x.and(cycC.outputs.w.equals("1")))(cycB),
+        step.if(x.and(cycA.outputs.ok.equals("true")))(cycC),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(cycA.outputs.ok.equals("true")))(cycC),
+        step.if(x.and(cycC.outputs.w.equals("1")))(cycB),
+        step.dependsOn(cycB).if(y)(cycA),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+
+  // seeming cycle broken by an external unconditional consumer resolves cleanly
+  const breakD = step({
+    name: "BreakD",
+    if: cycA.outputs.ok.equals("true"),
+    run: "d",
+  });
+  assertEquals(
+    stepsYaml([step.if(cycBCfg.outputs.v.equals("1"))(cycA), cycBCfg, breakD]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: CycA
+        id: cyc_a
+        run: a
+      - name: CycBCfg
+        id: cyc_b_cfg
+        if: steps.cyc_a.outputs.ok == 'true'
+        run: b
+      - name: BreakD
+        if: steps.cyc_a.outputs.ok == 'true'
+        run: d
+`,
+  );
+
+  // absorbed config.if condition source does not cause a false cycle
+  const absorbedShared = step({
+    name: "AbsorbedShared",
+    if: x.or(check.outputs.ok.equals("true")),
+    run: "shared",
+  });
+  assertEquals(
+    stepsYaml([
+      step.if(x)(absorbedShared),
+      step.if(x).dependsOn(absorbedShared)(check),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: AbsorbedShared
+        if: matrix.x == '1'
+        run: shared
+      - name: Check
+        id: check
+        if: matrix.x == '1'
+        run: echo ok=true >> $GITHUB_OUTPUT
+`,
+  );
+
+  // auto-pulled cycle member discovered earlier than its puller still reports a cycle
+  const acA = step({ id: "ac_a", name: "AcA", run: "a", outputs: ["ok"] });
+  const acB = step({
+    id: "ac_b",
+    name: "AcB",
+    if: acA.outputs.ok.equals("true"),
+    run: "b",
+    outputs: ["v"],
+  });
+  const acC = step({
+    id: "ac_c",
+    name: "AcC",
+    if: acB.outputs.v.equals("1"),
+    run: "c",
+    outputs: ["w"],
+  });
+  const acD = step({ id: "ac_d", name: "AcD", run: "d", outputs: ["z"] });
+  const acE = step({
+    name: "AcE",
+    if: acD.outputs.z.equals("1"),
+    run: "e",
+  });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(acB.outputs.v.equals("1"))(acD),
+        step.if(acC.outputs.w.equals("1"))(acA),
+        acE,
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+
+  // upstream absorbed cycle widens a downstream absorbed cycle before the
+  // downstream cycle's inactive edge can be dropped prematurely
+  const setup2 = step({ name: "Setup2", run: "setup2" });
+  const check1 = step({
+    id: "check1",
+    name: "Check1",
+    run: "c1",
+    outputs: ["ok"],
+  });
+  const shared1 = step({
+    id: "shared1",
+    name: "Shared1",
+    if: x.or(check1.outputs.ok.equals("true")),
+    run: "s1",
+  });
+  const check2 = step({
+    id: "check2",
+    name: "Check2",
+    run: "c2",
+    outputs: ["q"],
+  });
+  const shared2 = step({
+    id: "shared2",
+    name: "Shared2",
+    if: x.or(check2.outputs.q.equals("1")),
+    run: "s2",
+    outputs: ["v"],
+  });
+  const mid = step({
+    id: "mid",
+    name: "Mid",
+    run: "mid",
+    outputs: ["m"],
+  });
+  const bridge = step({
+    id: "bridge",
+    name: "Bridge",
+    if: x.and(check2.outputs.q.equals("1")),
+    run: "bridge",
+  });
+  const sccOut = stepsYaml([
+    step.if(x)(shared1),
+    step.dependsOn(shared1, bridge).if(x)(check1),
+    step.if(y).if(shared2.outputs.v.equals("1"))(check1),
+    step.if(x)(shared2),
+    step.if(x.and(z).and(shared2.outputs.v.equals("1")))(mid),
+    step.dependsOn(setup2).if(x.and(z).and(mid.outputs.m.equals("1")))(check2),
+  ]);
+  assertStringIncludes(
+    sccOut,
+    `- name: Setup2\n        if: matrix.x == '1' || matrix.y == '2'`,
+  );
+  assertStringIncludes(
+    sccOut,
+    `- name: Check2\n        id: check2\n        if: matrix.x == '1' || matrix.y == '2'`,
+  );
+
+  // cyclic condition-source dependencies with status checks report a cycle cleanly
+  const s1 = step({
+    id: "s1",
+    name: "S1",
+    if: conditions.status.failure(),
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const s2 = step({
+    id: "s2",
+    name: "S2",
+    if: conditions.status.success().and(s1.outputs.ok.equals("true")),
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  assertThrows(
+    () => stepsYaml([step.if(x)(step.dependsOn(s2)(s1))]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  assertThrows(
+    () =>
+      stepsYaml([step.if(x)(s1), step.if(s2.outputs.ok.equals("true"))(s1)]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+});
+
 Deno.test("composite tautology does not erase status checks on shared dependencies", () => {
   setup();
   const prep = step({ name: "Prep", run: "prep" });
@@ -1960,6 +2859,7 @@ jobs:
     steps:
       - name: Check
         id: check
+        if: matrix.x == '1' || matrix.y == '2'
         run: echo ok=true >> $GITHUB_OUTPUT
       - name: Target
         if: steps.check.outputs.ok == 'true' && (matrix.x == '1' || matrix.y == '2')
@@ -2034,6 +2934,7 @@ jobs:
     steps:
       - name: Check
         id: check
+        if: matrix.x == '1'
         run: echo ok=true >> $GITHUB_OUTPUT
       - name: Target
         if: matrix.x == '1' && steps.check.outputs.ok == 'true'
@@ -2057,6 +2958,7 @@ jobs:
     steps:
       - name: Check
         id: check
+        if: matrix.x == '1' || matrix.z == '3'
         run: echo ok=true >> $GITHUB_OUTPUT
       - name: Target
         if: (matrix.x == '1' || matrix.z == '3') && steps.check.outputs.ok == 'true'
