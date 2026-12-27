@@ -1257,6 +1257,51 @@ jobs:
 `,
   );
 
+  // composite wrapping dropped wait/cancel steps does not leak standalone deps
+  // or strip conditions from shared deps
+  assertEquals(
+    stepsYaml([
+      step.if(isBranch("main"))(sharedPrep),
+      step.dependsOn(standalonePrep, sharedPrep)(
+        step.waitFor(dropped),
+        step.cancel(dropped),
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SharedPrep
+        if: github.ref == 'refs/heads/main'
+        run: prep2
+`,
+  );
+
+  // composite mixing a dropped wait step with a conditional sibling gates its dep on the sibling
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(standalonePrep)(
+        step.waitFor(dropped),
+        step.if(isBranch("main"))({ name: "Deploy", run: "deploy" }),
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: StandalonePrep
+        if: github.ref == 'refs/heads/main'
+        run: prep1
+      - name: Deploy
+        if: github.ref == 'refs/heads/main'
+        run: deploy
+`,
+  );
+
   // dropped wait step referencing an external job output does not infer needs
   const producer = step({ id: "p", run: "echo ok", outputs: ["ok"] });
   const external = job("external", {
