@@ -658,8 +658,8 @@ export function isAlwaysTrue(
   c: Condition | ExpressionValue | string,
 ): boolean {
   if (c instanceof Condition) return c.isAlwaysTrue();
-  if (typeof c === "string") return c === "true";
-  return false;
+  if (c instanceof ExpressionValue) return c.expression === "true";
+  return c === "true";
 }
 
 /** Checks if a condition-like value always evaluates to false. */
@@ -667,8 +667,8 @@ export function isAlwaysFalse(
   c: Condition | ExpressionValue | string,
 ): boolean {
   if (c instanceof Condition) return c.isAlwaysFalse();
-  if (typeof c === "string") return c === "false";
-  return false;
+  if (c instanceof ExpressionValue) return c.expression === "false";
+  return c === "false";
 }
 
 const VALID_PROPERTY_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_-]*$/;
