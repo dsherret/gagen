@@ -646,18 +646,80 @@ function flattenDep(
  *
  * Processes steps in reverse topological order (consumers before dependencies)
  * so each step receives its complete widened context before deciding which
- * condition sources remain live and what condition to propagate downward. Any
- * steps left blocked once the ready queue drains belong to a cycle and have
- * their live condition-source edges added directly without widening each other,
- * letting the topological sort report the cycle deterministically.
+ * condition sources remain live and what condition to propagate downward.
+ * Inactive candidate edges inside source SCCs are dropped to break false
+ * cycles; if widening later resurrects a dropped edge into an already-processed
+ * target without closing a live cycle, that edge is pinned and the pass
+ * replays from the base graph. Any genuine cycle has its live condition-source
+ * edges registered directly so the topological sort reports it deterministically.
  */
 function addConditionSourceDeps(
   graph: Map<Step<string>, GraphEntry>,
 ): void {
+  const baseSnapshot = cloneGraph(graph);
+  const initialDepsMap = new Map<Step<string>, ReadonlySet<Step<string>>>();
+  for (const [step, entry] of baseSnapshot) {
+    initialDepsMap.set(step, entry.deps);
+  }
+  const pinnedEdges = new Map<Step<string>, Set<Step<string>>>();
+
+  while (true) {
+    const resurrected = runConditionSourceDeps(
+      graph,
+      initialDepsMap,
+      pinnedEdges,
+    );
+    const stillLive = resurrected.filter(({ from, to }) => {
+      const entry = graph.get(from);
+      return entry != null && liveCondSources(from, entry).has(to);
+    });
+    if (stillLive.length === 0) break;
+
+    const nonCycleResurrected = stillLive.filter(({ from, to }) =>
+      !canReachViaLiveDeps(to, from, graph, initialDepsMap)
+    );
+    if (nonCycleResurrected.length === 0) {
+      // every resurrected edge closes a live cycle; flush live condition
+      // sources onto graph.deps so topoSort reports the full cycle cleanly
+      flushLiveCondSourceDeps(graph);
+      break;
+    }
+
+    let pinnedNew = false;
+    for (const { from, to } of nonCycleResurrected) {
+      let pinned = pinnedEdges.get(from);
+      if (!pinned) {
+        pinned = new Set<Step<string>>();
+        pinnedEdges.set(from, pinned);
+      }
+      if (!pinned.has(to)) {
+        pinned.add(to);
+        pinnedNew = true;
+      }
+    }
+    if (!pinnedNew) break;
+
+    graph.clear();
+    for (const [s, e] of cloneGraph(baseSnapshot)) {
+      graph.set(s, e);
+    }
+  }
+}
+
+function runConditionSourceDeps(
+  graph: Map<Step<string>, GraphEntry>,
+  initialDepsMap: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  pinnedEdges: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): { from: Step<string>; to: Step<string> }[] {
   const candidateSteps = new Set<Step<string>>(graph.keys());
   const discoverQueue = [...graph.keys()];
   const candCondTargets = new Map<Step<string>, Set<Step<string>>>();
   const upstreamCount = new Map<Step<string>, number>();
+  const resurrected: { from: Step<string>; to: Step<string> }[] = [];
+  const processedAdj = new Map<Step<string>, Set<Step<string>>>();
+  for (const [step, deps] of initialDepsMap) {
+    if (deps.size > 0) processedAdj.set(step, new Set(deps));
+  }
 
   for (const s of candidateSteps) {
     upstreamCount.set(s, 0);
@@ -718,23 +780,6 @@ function addConditionSourceDeps(
       applyContextCondition(targetEntry, branch);
       extra.push(branch);
     }
-
-    // if widening target simplified away a candidate condition-source edge,
-    // drop it immediately so downstream steps aren't spuriously blocked
-    if (!processed.has(target)) {
-      const prevCondTargets = candCondTargets.get(target);
-      if (prevCondTargets && prevCondTargets.size > 0) {
-        const nextCondTargets = potentialCondSources(target, targetEntry);
-        for (const dep of [...prevCondTargets]) {
-          if (!nextCondTargets.has(dep)) {
-            prevCondTargets.delete(dep);
-            if (!targetEntry.deps.has(dep)) {
-              decrementUpstream(dep);
-            }
-          }
-        }
-      }
-    }
   };
 
   const drainReady = () => {
@@ -760,9 +805,27 @@ function addConditionSourceDeps(
           }
           if (liveSrcSet.size > 0) {
             const depContext = toCondition(propagatableCondition(effective)!);
+            let adj = processedAdj.get(step);
+            if (!adj) {
+              adj = new Set<Step<string>>();
+              processedAdj.set(step, adj);
+            }
             for (const srcStep of liveSrcSet) {
               ensureEntry(graph, srcStep);
               entry.deps.add(srcStep);
+              const isProcessed = processed.has(srcStep);
+              if (isProcessed) {
+                resurrected.push({ from: step, to: srcStep });
+              }
+              // skip widening an already-processed step that can already reach
+              // this step so cycle self-widening cannot erase the return edge
+              if (
+                isProcessed &&
+                reachableInAdjacency(srcStep, processedAdj).has(step)
+              ) {
+                continue;
+              }
+              adj.add(srcStep);
               applyToTarget(srcStep, depContext);
             }
           }
@@ -800,7 +863,7 @@ function addConditionSourceDeps(
 
   // if unprocessed steps remain, first prune any unreachable dead candidate
   // cycles (not in graph and unreachable from any unprocessed graph step), then
-  // drop inactive config.if edges only from source SCCs of the unprocessed
+  // drop inactive candidate edges only from source SCCs of the unprocessed
   // subgraph so upstream cycles finish widening downstream steps first
   while (true) {
     drainReady();
@@ -859,8 +922,9 @@ function addConditionSourceDeps(
       }
       if (!isSourceScc) continue;
 
+      const pinned = pinnedEdges.get(step);
       for (const dep of [...prevCondTargets]) {
-        if (!live.has(dep) && rev.has(dep)) {
+        if (!live.has(dep) && rev.has(dep) && !pinned?.has(dep)) {
           prevCondTargets.delete(dep);
           if (!entry.deps.has(dep)) {
             decrementUpstream(dep);
@@ -895,6 +959,7 @@ function addConditionSourceDeps(
       }
     }
   }
+  return resurrected;
 }
 
 function potentialCondSources(
@@ -902,17 +967,20 @@ function potentialCondSources(
   entry?: GraphEntry,
 ): Set<Step<string>> {
   const result = new Set<Step<string>>();
-  if (entry) {
-    const ctx = combineContexts(entry);
-    if (ctx != null && !isAlwaysFalse(ctx) && !isAlwaysTrue(ctx)) {
+  if (entry && !entry.hasUnconditionalContext) {
+    // scan raw contexts rather than combineContexts(entry) because later OR
+    // widening can resurrect a Step source that was initially absorbed
+    for (const rawCtx of entry.contexts) {
+      const ctx = toCondition(rawCtx);
+      if (isAlwaysFalse(ctx) || isAlwaysTrue(ctx)) continue;
       for (const s of ctx.sources) {
         if (s instanceof Step) result.add(s as Step<string>);
       }
     }
   }
-  if (step.config.if != null && !isDeadCondition(step.config.if)) {
+  if (step.config.if != null) {
     const cfg = toCondition(step.config.if);
-    if (!isAlwaysTrue(cfg)) {
+    if (!isAlwaysFalse(cfg) && !isAlwaysTrue(cfg)) {
       for (const s of cfg.sources) {
         if (s instanceof Step) result.add(s as Step<string>);
       }
@@ -1033,6 +1101,73 @@ function reachableInAdjacency(
     }
   }
   return visited;
+}
+
+function cloneGraph(
+  graph: Map<Step<string>, GraphEntry>,
+): Map<Step<string>, GraphEntry> {
+  const copy = new Map<Step<string>, GraphEntry>();
+  for (const [step, entry] of graph) {
+    copy.set(step, {
+      deps: new Set(entry.deps),
+      afterDeps: new Set(entry.afterDeps),
+      contexts: [...entry.contexts],
+      hasUnconditionalContext: entry.hasUnconditionalContext,
+    });
+  }
+  return copy;
+}
+
+function canReachViaLiveDeps(
+  start: Step<string>,
+  target: Step<string>,
+  graph: Map<Step<string>, GraphEntry>,
+  initialDepsMap: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): boolean {
+  const visited = new Set<Step<string>>([start]);
+  const queue = [start];
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i];
+    if (cur === target) return true;
+    const initialDeps = initialDepsMap.get(cur);
+    if (initialDeps) {
+      for (const dep of initialDeps) {
+        if (!visited.has(dep)) {
+          visited.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    const entry = graph.get(cur);
+    if (entry) {
+      for (const dep of liveCondSources(cur, entry)) {
+        if (!visited.has(dep)) {
+          visited.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function flushLiveCondSourceDeps(
+  graph: Map<Step<string>, GraphEntry>,
+): void {
+  const queue = [...graph.keys()];
+  const queued = new Set<Step<string>>(queue);
+  for (let i = 0; i < queue.length; i++) {
+    const step = queue[i];
+    const entry = graph.get(step)!;
+    for (const srcStep of liveCondSources(step, entry)) {
+      ensureEntry(graph, srcStep);
+      entry.deps.add(srcStep);
+      if (!queued.has(srcStep)) {
+        queued.add(srcStep);
+        queue.push(srcStep);
+      }
+    }
+  }
 }
 
 // --- Job class ---

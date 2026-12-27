@@ -2056,6 +2056,429 @@ jobs:
     Error,
     "Cycle detected in step ordering",
   );
+
+  // condition sources resurrected by later OR widening still pull transitive
+  // condition sources, widen dependsOn deps, and report cycles
+  const rCheck0 = step({
+    id: "rcheck0",
+    name: "RCheck0",
+    run: "echo w=1 >> $GITHUB_OUTPUT",
+    outputs: ["w"],
+  });
+  const rCheck = step({
+    id: "rcheck",
+    name: "RCheck",
+    if: rCheck0.outputs.w.equals("1"),
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const rMid = step({
+    id: "rmid",
+    name: "RMid",
+    run: "echo v=1 >> $GITHUB_OUTPUT",
+    outputs: ["v"],
+  });
+  const rConsumer = step({
+    name: "RConsumer",
+    if: y.and(rMid.outputs.v.equals("1")),
+    run: "echo c",
+  });
+
+  // 1. absorption + status-check resurrection pulls in transitive RCheck0
+  const resAbsYaml = stepsYaml([
+    step.if(x.and(z))(rMid),
+    step.if(
+      x.and(z).and(conditions.status.failure()).and(
+        rCheck.outputs.ok.equals("true"),
+      ),
+    )(rMid),
+    step.if(y.and(conditions.status.failure()))(rMid),
+    rConsumer,
+  ]);
+  assertStringIncludes(resAbsYaml, "- name: RCheck0\n        id: rcheck0");
+  assertStringIncludes(resAbsYaml, "- name: RCheck\n        id: rcheck");
+  assertEquals(
+    resAbsYaml.indexOf("- name: RCheck0\n") <
+      resAbsYaml.indexOf("- name: RCheck\n"),
+    true,
+  );
+  assertEquals(
+    resAbsYaml.indexOf("- name: RCheck\n") <
+      resAbsYaml.indexOf("- name: RMid\n"),
+    true,
+  );
+
+  // 2. resurrected source already in graph widens its dependsOn dep
+  const rSetup = step({ name: "RSetup", run: "echo setup" });
+  const rCheckPlain = step({
+    id: "rcheck_plain",
+    name: "RCheckPlain",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const aCond = expr("matrix.a").equals("1");
+  const resDepYaml = stepsYaml([
+    step.if(aCond).dependsOn(rSetup)(rCheckPlain),
+    step.if(x.and(z))(rMid),
+    step.if(
+      x.and(z).and(conditions.status.failure()).and(
+        rCheckPlain.outputs.ok.equals("true"),
+      ),
+    )(rMid),
+    step.if(y.and(conditions.status.failure()))(rMid),
+    rConsumer,
+  ]);
+  assertStringIncludes(
+    resDepYaml,
+    `- name: RSetup\n        if: matrix.a == '1' || (matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || matrix.y == '2'`,
+  );
+
+  // 3. cycle involving a resurrected condition source still throws
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(rCheck.outputs.ok.equals("true"))(rCheck0),
+        step.if(x.and(z))(rMid),
+        step.if(
+          x.and(z).and(conditions.status.failure()).and(
+            rCheck.outputs.ok.equals("true"),
+          ),
+        )(rMid),
+        step.if(y.and(conditions.status.failure()))(rMid),
+        rConsumer,
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+
+  // 4. complement-merge + always() resurrection pulls in transitive RCheck0 in order
+  const compResYaml = stepsYaml([
+    step.if(x.and(conditions.status.success()))(rMid),
+    step.if(
+      x.and(conditions.status.success()).and(rCheck.outputs.ok.equals("true")),
+    )(rMid),
+    step({
+      name: "CompConsumer",
+      if: x.and(conditions.status.success().not()).and(
+        rMid.outputs.v.equals("1"),
+      ),
+      run: "echo c",
+    }),
+  ]);
+  assertStringIncludes(compResYaml, "- name: RCheck0\n        id: rcheck0");
+  assertStringIncludes(compResYaml, "- name: RCheck\n        id: rcheck");
+  assertEquals(
+    compResYaml.indexOf("- name: RCheck0\n") <
+      compResYaml.indexOf("- name: RCheck\n"),
+    true,
+  );
+  assertEquals(
+    compResYaml.indexOf("- name: RCheck\n") <
+      compResYaml.indexOf("- name: RMid\n"),
+    true,
+  );
+
+  // 5. two-consumer dynamic trigger (first absorbs, second resurrects) widens RSetup
+  const dynYaml = stepsYaml([
+    step.if(aCond).dependsOn(rSetup)(rCheckPlain),
+    step.if(x.and(z))(rMid),
+    step.if(
+      x.and(z).and(conditions.status.failure()).and(
+        rCheckPlain.outputs.ok.equals("true"),
+      ),
+    )(rMid),
+    step({
+      name: "DynC1",
+      if: y.and(conditions.status.failure()).and(rMid.outputs.v.equals("1")),
+      run: "echo c1",
+    }),
+    step({
+      name: "DynC2",
+      if: y.and(rMid.outputs.v.equals("1")),
+      run: "echo c2",
+    }),
+  ]);
+  assertStringIncludes(
+    dynYaml,
+    `- name: RSetup\n        if: matrix.a == '1' || (matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || matrix.y == '2'`,
+  );
+
+  // 6. acyclic SCC resurrection exercises pinnedEdges retry and widens dependsOn dep
+  const pinSetup = step({ name: "PinSetup", run: "echo pin-setup" });
+  const pinV = step({ id: "pin_v", name: "PinV", run: "v", outputs: ["ok"] });
+  const pinU = step({ id: "pin_u", name: "PinU", run: "u", outputs: ["v"] });
+  const pinW = step({
+    id: "pin_w",
+    name: "PinW",
+    if: y.and(pinU.outputs.v.equals("1")),
+    run: "w",
+    outputs: ["w"],
+  });
+  const pinSccYaml = stepsYaml([
+    step.if(aCond).dependsOn(pinSetup)(pinV),
+    step.if(aCond.and(pinW.outputs.w.equals("1")))(pinV),
+    step.if(x.and(z))(pinU),
+    step.if(
+      x.and(z).and(conditions.status.failure()).and(
+        pinV.outputs.ok.equals("true"),
+      ),
+    )(pinU),
+    step.if(y.and(conditions.status.failure()))(pinU),
+    pinW,
+  ]);
+  assertStringIncludes(
+    pinSccYaml,
+    `- name: PinSetup\n        if: matrix.a == '1' || (matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || matrix.y == '2'`,
+  );
+  assertEquals(
+    pinSccYaml.indexOf("- name: PinSetup\n") <
+      pinSccYaml.indexOf("- name: PinV\n"),
+    true,
+  );
+  assertEquals(
+    pinSccYaml.indexOf("- name: PinV\n") < pinSccYaml.indexOf("- name: PinU\n"),
+    true,
+  );
+  assertEquals(
+    pinSccYaml.indexOf("- name: PinU\n") < pinSccYaml.indexOf("- name: PinW\n"),
+    true,
+  );
+
+  // 7. genuine cycles resurrected inside an SCC throw Cycle detected
+  const cycResCheck = step({
+    id: "cyc_res_check",
+    name: "CycResCheck",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const cycResShared = step({
+    name: "CycResShared",
+    if: x.or(cycResCheck.outputs.ok.equals("true")),
+    run: "shared",
+  });
+  const cycResConsumer = step({
+    name: "CycResConsumer",
+    if: y.and(cycResCheck.outputs.ok.equals("true")),
+    run: "consume",
+  });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x)(cycResShared),
+        step.if(x).dependsOn(cycResShared)(cycResCheck),
+        cycResConsumer,
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  const absCycA = step({ id: "abs_a", name: "AbsA", run: "a", outputs: ["v"] });
+  const absCycB = step({
+    id: "abs_b",
+    name: "AbsB",
+    if: y.and(absCycA.outputs.v.equals("1")),
+    run: "b",
+    outputs: ["ok"],
+  });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(z))(absCycA),
+        step.if(
+          x.and(z).and(conditions.status.failure()).and(
+            absCycB.outputs.ok.equals("true"),
+          ),
+        )(absCycA),
+        step.if(y.and(conditions.status.failure()))(absCycA),
+        absCycB,
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  const compCycA = step({
+    id: "cmp_a",
+    name: "CmpA",
+    run: "a",
+    outputs: ["v"],
+  });
+  const compCycB = step({
+    id: "cmp_b",
+    name: "CmpB",
+    if: x.and(conditions.status.success().not()).and(
+      compCycA.outputs.v.equals("1"),
+    ),
+    run: "b",
+    outputs: ["ok"],
+  });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(conditions.status.success()))(compCycA),
+        step.if(
+          x.and(conditions.status.success()).and(
+            compCycB.outputs.ok.equals("true"),
+          ),
+        )(compCycA),
+        compCycB,
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+
+  // StepRef-conditioned resurrected cycles also throw (no self-widening erasure)
+  const srCycB = step({ id: "sr_b", name: "SrB", run: "b", outputs: ["ok"] });
+  const srCycA = step({
+    id: "sr_a",
+    name: "SrA",
+    if: x.or(srCycB.outputs.ok.equals("true")),
+    run: "a",
+    outputs: ["v"],
+  });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x)(srCycA),
+        step.if(y.and(srCycA.outputs.v.equals("1")))(srCycB),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+  const srAbsA = step({
+    id: "sr_abs_a",
+    name: "SrAbsA",
+    run: "a",
+    outputs: ["v"],
+  });
+  const srAbsB = step({
+    id: "sr_abs_b",
+    name: "SrAbsB",
+    run: "b",
+    outputs: ["ok"],
+  });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(z))(srAbsA),
+        step.if(
+          x.and(z).and(conditions.status.failure()).and(
+            srAbsB.outputs.ok.equals("true"),
+          ),
+        )(srAbsA),
+        step.if(y.and(conditions.status.failure()))(srAbsA),
+        step.if(y.and(srAbsA.outputs.v.equals("1")))(srAbsB),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+
+  // 8. transient resurrection (absorbed -> resurrected -> re-absorbed) in an
+  // acyclic SCC resolves cleanly in topological order without pinning dead edge
+  const u = expr("matrix.u").equals("1");
+  const trA = step({ id: "tr_a", name: "TrA", run: "a", outputs: ["v"] });
+  const trB = step({ id: "tr_b", name: "TrB", run: "b", outputs: ["ok"] });
+  const trD = step({ id: "tr_d", name: "TrD", run: "d", outputs: ["q"] });
+  const trM = step({
+    id: "tr_m",
+    name: "TrM",
+    if: u.and(conditions.status.success().not()).and(trD.outputs.q.equals("1")),
+    run: "m",
+    outputs: ["m"],
+  });
+  const trYaml = stepsYaml([
+    step.if(x.and(z))(trA),
+    step.if(
+      x.and(z).and(conditions.status.failure()).and(
+        trB.outputs.ok.equals("true"),
+      ),
+    )(trA),
+    step.if(y.and(conditions.status.failure()))(trA),
+    step.if(y.and(trA.outputs.v.equals("1")).and(trM.outputs.m.equals("1")))(
+      trB,
+    ),
+    step.if(y.not())(trM),
+    step.if(u.and(conditions.status.success()))(trD),
+    step.if(u.and(conditions.status.success()).and(trA.outputs.v.equals("1")))(
+      trD,
+    ),
+  ]);
+  assertEquals(
+    trYaml.indexOf("- name: TrA\n") < trYaml.indexOf("- name: TrD\n"),
+    true,
+  );
+  assertEquals(
+    trYaml.indexOf("- name: TrD\n") < trYaml.indexOf("- name: TrM\n"),
+    true,
+  );
+  assertEquals(
+    trYaml.indexOf("- name: TrM\n") < trYaml.indexOf("- name: TrB\n"),
+    true,
+  );
+  // TrB was re-absorbed in TrA once TrD widened TrA with always() && matrix.u == '1'
+  assertEquals(trYaml.includes("steps.tr_b.outputs.ok"), false);
+  assertStringIncludes(
+    trYaml,
+    `- name: TrA\n        id: tr_a\n        if: (matrix.x == '1' && matrix.z == '1') || matrix.y == '2' || (matrix.u == '1' && (always() || success()))`,
+  );
+
+  // 9. 5-step multi-pass acyclic transient resurrection with StepRef on B
+  const p = expr("matrix.p").equals("1");
+  const tr5A = step({ id: "tr5_a", name: "Tr5A", run: "a", outputs: ["v"] });
+  const tr5B = step({ id: "tr5_b", name: "Tr5B", run: "b", outputs: ["ok"] });
+  const tr5D = step({ id: "tr5_d", name: "Tr5D", run: "d", outputs: ["q"] });
+  const tr5M = step({
+    id: "tr5_m",
+    name: "Tr5M",
+    if: u.and(conditions.status.success().not()).and(
+      tr5D.outputs.q.equals("1"),
+    ),
+    run: "m",
+    outputs: ["m"],
+  });
+  const tr5N = step({
+    id: "tr5_n",
+    name: "Tr5N",
+    if: p.or(tr5M.outputs.m.equals("1")),
+    run: "n",
+    outputs: ["n"],
+  });
+  const tr5Yaml = stepsYaml([
+    step.if(x.and(z))(tr5A),
+    step.if(
+      x.and(z).and(conditions.status.failure()).and(
+        tr5B.outputs.ok.equals("true"),
+      ),
+    )(tr5A),
+    step.if(y.and(conditions.status.failure()))(tr5A),
+    step.if(y.and(tr5A.outputs.v.equals("1")).and(tr5N.outputs.n.equals("1")))(
+      tr5B,
+    ),
+    step.if(p)(tr5N),
+    step.if(y.not())(tr5M),
+    step.if(u.and(conditions.status.success()))(tr5D),
+    step.if(u.and(conditions.status.success()).and(tr5A.outputs.v.equals("1")))(
+      tr5D,
+    ),
+  ]);
+  assertEquals(
+    tr5Yaml.indexOf("- name: Tr5A\n") < tr5Yaml.indexOf("- name: Tr5D\n"),
+    true,
+  );
+  assertEquals(
+    tr5Yaml.indexOf("- name: Tr5D\n") < tr5Yaml.indexOf("- name: Tr5M\n"),
+    true,
+  );
+  assertEquals(
+    tr5Yaml.indexOf("- name: Tr5M\n") < tr5Yaml.indexOf("- name: Tr5N\n"),
+    true,
+  );
+  assertEquals(
+    tr5Yaml.indexOf("- name: Tr5N\n") < tr5Yaml.indexOf("- name: Tr5B\n"),
+    true,
+  );
+  assertEquals(tr5Yaml.includes("steps.tr5_b.outputs.ok"), false);
+  assertStringIncludes(
+    tr5Yaml,
+    `- name: Tr5A\n        id: tr5_a\n        if: (matrix.x == '1' && matrix.z == '1') || matrix.y == '2' || (matrix.u == '1' && (always() || success()))`,
+  );
 });
 
 Deno.test("composite tautology does not erase status checks on shared dependencies", () => {
