@@ -121,6 +121,19 @@ export type JobDef =
 
 // --- per-job dependency graph ---
 
+interface DirectContext {
+  /** Undefined means unconditional (`step(s)`). */
+  cond?: ConditionLike;
+  /** Top-level listed root step(s) that contributed this context. */
+  roots: ReadonlySet<Step<string>>;
+}
+
+interface DepEdgeRootEntry {
+  /** Null means at least one unconditional edge from `roots` to `dep`. */
+  conds: ConditionLike[] | null;
+  roots: Set<Step<string>>;
+}
+
 interface GraphEntry {
   deps: Set<Step<string>>;
   /**
@@ -129,10 +142,14 @@ interface GraphEntry {
    * an array records each conditional edge's relative condition.
    */
   depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
+  /** Per-root `dependsOn` edge conditions so shared roots do not overwrite independent ones. */
+  depEdgeEntries?: Map<Step<string>, DepEdgeRootEntry[]>;
   afterDeps: Set<Step<string>>;
   /** individual context conditions from each encounter (OR'd together later) */
   contexts: ConditionLike[];
   hasUnconditionalContext?: boolean;
+  /** contexts from direct listing or already-processed upstream steps */
+  directContexts?: DirectContext[];
 }
 
 interface FlattenedContribution {
@@ -211,6 +228,87 @@ function applyContextCondition(
     return;
   }
   entry.contexts.push(context);
+}
+
+function recordDepEdgeEntry(
+  entry: GraphEntry,
+  dep: Step<string>,
+  relativeCond: ConditionLike | undefined,
+  roots: ReadonlySet<Step<string>> | undefined,
+): void {
+  if (!roots || roots.size === 0) return;
+  entry.depEdgeEntries ??= new Map();
+  let list = entry.depEdgeEntries.get(dep);
+  if (!list) {
+    list = [];
+    entry.depEdgeEntries.set(dep, list);
+  }
+  const item = list.find((e) => sameStepSet(e.roots, roots));
+  if (!item) {
+    list.push({
+      conds: relativeCond == null ? null : [relativeCond],
+      roots: new Set(roots),
+    });
+    return;
+  }
+  if (item.conds === null) return;
+  if (relativeCond == null) {
+    item.conds = null;
+    return;
+  }
+  const next = toCondition(relativeCond);
+  const expr = next.toExpression();
+  const idx = item.conds.findIndex((c) =>
+    toCondition(c).toExpression() === expr
+  );
+  if (idx !== -1) {
+    item.conds[idx] = mergeDuplicateSources(toCondition(item.conds[idx]), next);
+  } else {
+    item.conds.push(relativeCond);
+  }
+}
+
+function sameStepSet(
+  a: ReadonlySet<Step<string>>,
+  b: ReadonlySet<Step<string>>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const s of a) {
+    if (!b.has(s)) return false;
+  }
+  return true;
+}
+
+function applyDirectContext(
+  entry: GraphEntry,
+  context: ConditionLike | undefined,
+  roots: ReadonlySet<Step<string>>,
+): void {
+  if (roots.size === 0) return;
+  let normalized: Condition | undefined;
+  if (context != null) {
+    const cond = toCondition(context);
+    if (isAlwaysFalse(cond)) return;
+    normalized = cond;
+  }
+  entry.directContexts ??= [];
+  const expr = normalized?.toExpression();
+  for (const existing of entry.directContexts) {
+    if (!sameStepSet(existing.roots, roots)) continue;
+    if (existing.cond == null && normalized == null) return;
+    if (
+      existing.cond != null &&
+      normalized != null &&
+      toCondition(existing.cond).toExpression() === expr
+    ) {
+      existing.cond = mergeDuplicateSources(
+        toCondition(existing.cond),
+        normalized,
+      );
+      return;
+    }
+  }
+  entry.directContexts.push({ cond: normalized, roots: new Set(roots) });
 }
 
 /**
@@ -554,6 +652,7 @@ function flattenStepLike(
   relativeCondition?: ConditionLike,
   hooks?: FlattenHooks,
   depAncestors?: ReadonlySet<Step<string>>,
+  rootSteps?: ReadonlySet<Step<string>>,
 ): FlattenedContribution[] {
   const item = normalizeStepLike(rawItem);
   if (item instanceof StepRef) {
@@ -584,6 +683,7 @@ function flattenStepLike(
             newRelative,
             hooks,
             depAncestors,
+            rootSteps,
           ),
         );
       }
@@ -613,6 +713,8 @@ function flattenStepLike(
           childAncestors = new Set(depAncestors);
           for (const { step: s } of contributed) childAncestors.add(s);
         }
+        const compRoots = rootSteps ??
+          new Set(contributed.map(({ step: s }) => s));
         for (const dep of item.dependencies) {
           const depSteps = flattenStepLike(
             dep,
@@ -628,11 +730,14 @@ function flattenStepLike(
             undefined,
             hooks,
             childAncestors,
+            compRoots,
           );
           for (const { step: s } of contributed) {
             const entry = graph.get(s)!;
+            const ownerRoots = rootSteps ?? new Set([s]);
             for (const { step: ds, relativeCond } of depSteps) {
               recordDepEdge(entry, ds, relativeCond);
+              recordDepEdgeEntry(entry, ds, relativeCond, ownerRoots);
               hooks?.onDepEdge?.(s, ds);
             }
           }
@@ -672,7 +777,9 @@ function flattenStepLike(
     if (isLeaf) leafSteps.push(step);
     if (parallelGroup) recordMember(membership, parallelGroup, step);
     if (!hooks?.shouldSkipWiden?.(step, depAncestors)) {
+      const leafRoots = isLeaf ? (rootSteps ?? new Set([step])) : rootSteps;
       applyContextCondition(entry, effectiveCtx);
+      if (isLeaf) applyDirectContext(entry, effectiveCtx, leafRoots!);
       hooks?.onLeafContext?.(step, effectiveCtx);
       // include step's config.if in the dep context. both the context and the
       // config.if are filtered so output-referencing conditions don't propagate
@@ -699,6 +806,7 @@ function flattenStepLike(
           forcedDropped,
           hooks,
           childAncestors,
+          leafRoots,
         );
       }
     }
@@ -731,6 +839,7 @@ function flattenStepLike(
           relativeCondition,
           hooks,
           depAncestors,
+          rootSteps,
         ),
       );
     }
@@ -750,6 +859,9 @@ function flattenStepLike(
   if (parallelGroup) recordMember(membership, parallelGroup, item);
   if (!hooks?.shouldSkipWiden?.(item, depAncestors)) {
     applyContextCondition(entry, effectiveCtx);
+    if (isLeaf) {
+      applyDirectContext(entry, effectiveCtx, rootSteps ?? new Set([item]));
+    }
     hooks?.onLeafContext?.(item, effectiveCtx);
   }
   return [{ step: item, relativeCond: relativeCondition }];
@@ -768,6 +880,7 @@ function flattenDep(
   forcedDropped?: ReadonlySet<Step<string>>,
   hooks?: FlattenHooks,
   depAncestors?: ReadonlySet<Step<string>>,
+  rootSteps?: ReadonlySet<Step<string>>,
 ): void {
   const contributions = flattenStepLike(
     dep,
@@ -783,9 +896,11 @@ function flattenDep(
     undefined,
     hooks,
     depAncestors,
+    rootSteps,
   );
   for (const { step, relativeCond } of contributions) {
     recordDepEdge(ownerEntry, step, relativeCond);
+    recordDepEdgeEntry(ownerEntry, step, relativeCond, rootSteps);
     hooks?.onDepEdge?.(ownerStep, step);
   }
 }
@@ -1421,12 +1536,61 @@ function runConditionSourceDeps(
     }
   };
 
-  const applyToTarget = (target: Step<string>, cond: Condition) => {
+  const stepDirectRootGroups = (
+    step: Step<string>,
+    entry: GraphEntry,
+  ): {
+    allRoots: Set<Step<string>>;
+    singles: { entry: GraphEntry; roots: ReadonlySet<Step<string>> }[];
+  } => {
+    const allRoots = new Set<Step<string>>();
+    const dcs = entry.directContexts;
+    if (dcs) {
+      for (const dc of dcs) {
+        for (const r of dc.roots) allRoots.add(r);
+      }
+    }
+    if (allRoots.size === 0) allRoots.add(step);
+    const singles: { entry: GraphEntry; roots: ReadonlySet<Step<string>> }[] =
+      [];
+    if (dcs && allRoots.size > 1) {
+      for (const root of allRoots) {
+        const subDcs = dcs.filter((dc) =>
+          dc.roots.size === 1 && dc.roots.has(root)
+        );
+        if (subDcs.length === 0) continue;
+        const hasUncond = subDcs.some((dc) => dc.cond == null);
+        singles.push({
+          entry: {
+            deps: entry.deps,
+            depEdgeConditions: entry.depEdgeConditions,
+            afterDeps: entry.afterDeps,
+            contexts: hasUncond ? [] : subDcs.map((dc) => dc.cond!),
+            hasUnconditionalContext: hasUncond,
+          },
+          roots: new Set([root]),
+        });
+      }
+    }
+    return { allRoots, singles };
+  };
+
+  const applyToTarget = (
+    target: Step<string>,
+    cond: Condition,
+    roots: ReadonlySet<Step<string>>,
+    skipDirect = false,
+  ) => {
     if (isDeadCondition(cond)) return;
     const targetEntry = ensureEntry(graph, target);
+    const branches = splitPropagatedOrBranches(cond);
+    if (!skipDirect) {
+      for (const branch of branches) {
+        applyDirectContext(targetEntry, branch, roots);
+      }
+    }
     if (targetEntry.hasUnconditionalContext) return;
 
-    const branches = splitPropagatedOrBranches(cond);
     let extra = propagatedToNode.get(target);
     if (!extra) {
       extra = [];
@@ -1487,6 +1651,7 @@ function runConditionSourceDeps(
       const unguardedLiveSrcSet = new Set<Step<string>>();
 
       if (entry) {
+        const { allRoots, singles } = stepDirectRootGroups(step, entry);
         const effective = effectiveConditionOf(step, entry);
         if (
           effective != null &&
@@ -1549,7 +1714,7 @@ function runConditionSourceDeps(
               if (!(source instanceof StepRef) || source.condition == null) {
                 unguardedLiveSrcSet.add(srcStep);
               }
-              applyToTarget(srcStep, targetCtx);
+              applyToTarget(srcStep, targetCtx, allRoots);
 
               if (source instanceof StepRef) {
                 const srcEntry = graph.get(srcStep)!;
@@ -1603,10 +1768,175 @@ function runConditionSourceDeps(
                     forcedDropped,
                     stepFlattenHooks,
                     baseAncestors,
+                    allRoots,
                   );
                 }
                 for (const dep of source.afterDependencies) {
                   deferredAfterDeps.push({ step: srcStep, target: dep });
+                }
+              }
+            }
+            const recordDepTreeRootEntries = (
+              rawItem: StepLike,
+              ctx: ConditionLike | undefined,
+              relCond: ConditionLike | undefined,
+              roots: ReadonlySet<Step<string>>,
+            ): FlattenedContribution[] => {
+              const item = normalizeStepLike(rawItem);
+              if (item instanceof StepRef) {
+                const nextCtx = combineAndConditions(ctx, item.condition);
+                const nextRel = combineAndConditions(relCond, item.condition);
+                if (item.step.children.length > 0) {
+                  const contributed: FlattenedContribution[] = [];
+                  for (const child of item.step.children) {
+                    contributed.push(
+                      ...recordDepTreeRootEntries(
+                        child,
+                        nextCtx,
+                        nextRel,
+                        roots,
+                      ),
+                    );
+                  }
+                  const depBaseCtx = contributed.length === 0
+                    ? conditions.isFalse()
+                    : propagatableCondition(nextCtx);
+                  const compCtx =
+                    contributed.length > 0 && item.dependencies.length > 0
+                      ? propagatableRunCondition(
+                        item.step,
+                        forcedDropped,
+                        depBaseCtx,
+                      )
+                      : depBaseCtx;
+                  for (const dep of item.dependencies) {
+                    const depContribs = recordDepTreeRootEntries(
+                      dep,
+                      compCtx,
+                      undefined,
+                      roots,
+                    );
+                    for (const { step: s } of contributed) {
+                      const sEntry = graph.get(s);
+                      if (!sEntry) continue;
+                      for (const { step: ds, relativeCond } of depContribs) {
+                        if (sEntry.deps.has(ds)) {
+                          recordDepEdgeEntry(sEntry, ds, relativeCond, roots);
+                        }
+                      }
+                    }
+                  }
+                  return contributed;
+                }
+                const effCtx = forcedDropped?.has(item.step)
+                  ? conditions.isFalse()
+                  : nextCtx;
+                if (
+                  isDeadCondition(effCtx) ||
+                  isDeadCondition(item.step.config.if)
+                ) {
+                  return [];
+                }
+                const targetEntry = graph.get(item.step);
+                if (targetEntry && item.dependencies.length > 0) {
+                  const depCtx = combineAndConditions(
+                    propagatableCondition(effCtx),
+                    propagatableConfigIf(item.step),
+                  );
+                  for (const dep of item.dependencies) {
+                    const depContribs = recordDepTreeRootEntries(
+                      dep,
+                      depCtx,
+                      undefined,
+                      roots,
+                    );
+                    for (const { step: ds, relativeCond } of depContribs) {
+                      if (targetEntry.deps.has(ds)) {
+                        recordDepEdgeEntry(
+                          targetEntry,
+                          ds,
+                          relativeCond,
+                          roots,
+                        );
+                      }
+                    }
+                  }
+                }
+                return [{ step: item.step, relativeCond: nextRel }];
+              }
+              if (item.children.length > 0) {
+                const contributed: FlattenedContribution[] = [];
+                for (const child of item.children) {
+                  contributed.push(
+                    ...recordDepTreeRootEntries(child, ctx, relCond, roots),
+                  );
+                }
+                return contributed;
+              }
+              const effCtx = forcedDropped?.has(item)
+                ? conditions.isFalse()
+                : ctx;
+              if (isDeadCondition(effCtx) || isDeadCondition(item.config.if)) {
+                return [];
+              }
+              return [{ step: item, relativeCond: relCond }];
+            };
+            for (const sub of singles) {
+              const subEff = effectiveConditionOf(step, sub.entry);
+              if (
+                subEff == null ||
+                isAlwaysFalse(subEff) ||
+                isAlwaysTrue(subEff)
+              ) {
+                continue;
+              }
+              const subDepCtx = toCondition(propagatableCondition(subEff)!);
+              for (const source of subEff.sources) {
+                if (
+                  !isStepSource(source) ||
+                  isDeadStepSource(source, forcedDropped)
+                ) {
+                  continue;
+                }
+                const srcStep = stepOfSource(source);
+                if (skippedStep.has(srcStep)) continue;
+                const srcEntry = graph.get(srcStep);
+                if (!srcEntry) continue;
+                const subTargetCtx = source instanceof StepRef &&
+                    source.condition != null
+                  ? toCondition(
+                    combineAndConditions(subDepCtx, source.condition)!,
+                  )
+                  : subDepCtx;
+                if (isDeadCondition(subTargetCtx)) continue;
+                for (const branch of splitPropagatedOrBranches(subTargetCtx)) {
+                  applyDirectContext(srcEntry, branch, sub.roots);
+                }
+                if (
+                  source instanceof StepRef && source.dependencies.length > 0
+                ) {
+                  const subRefDepCtx = combineAndConditions(
+                    propagatableCondition(subTargetCtx),
+                    propagatableConfigIf(srcStep),
+                  );
+                  for (const dep of source.dependencies) {
+                    const depContribs = recordDepTreeRootEntries(
+                      dep,
+                      subRefDepCtx,
+                      undefined,
+                      sub.roots,
+                    );
+                    for (const { step: ds, relativeCond } of depContribs) {
+                      if (srcEntry.deps.has(ds)) {
+                        recordDepEdgeEntry(
+                          srcEntry,
+                          ds,
+                          relativeCond,
+                          sub.roots,
+                        );
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -1641,7 +1971,7 @@ function runConditionSourceDeps(
                 if (baseCtx != null) {
                   const cond = toCondition(baseCtx);
                   if (!isDeadCondition(cond)) {
-                    applyToTarget(dep, cond);
+                    applyToTarget(dep, cond, allRoots, true);
                     recordWidened(step, dep);
                     forwardedAny = true;
                   }
@@ -1652,7 +1982,7 @@ function runConditionSourceDeps(
                   if (childCtx != null) {
                     const cond = toCondition(childCtx);
                     if (!isDeadCondition(cond)) {
-                      applyToTarget(dep, cond);
+                      applyToTarget(dep, cond, allRoots, true);
                       recordWidened(step, dep);
                       forwardedAny = true;
                     }
@@ -1663,6 +1993,69 @@ function runConditionSourceDeps(
             if (depProcessed && forwardedAny) {
               recordResurrected(step, dep);
             }
+          }
+        }
+
+        // step is processed (outside any future SCC), so contexts it forwards
+        // down initial dependsOn edges are external for those deps; attribute
+        // each forwarded context to the union of the context roots and the
+        // specific dep-edge entry's roots
+        const forwardDirectDeps = (
+          srcEntry: GraphEntry,
+          srcRoots: ReadonlySet<Step<string>>,
+        ) => {
+          const hasContext = srcEntry.hasUnconditionalContext ||
+            srcEntry.contexts.length > 0;
+          if (!hasContext || isDeadCondition(step.config.if)) return;
+          const srcEff = srcEntry === entry
+            ? effective
+            : effectiveConditionOf(step, srcEntry);
+          const baseCtx = srcEntry.hasUnconditionalContext
+            ? propagatableConfigIf(step)
+            : srcEff != null
+            ? propagatableCondition(srcEff)
+            : undefined;
+          if (isDeadCondition(baseCtx)) return;
+          const applyWithConds = (
+            depEntry: GraphEntry,
+            conds: ConditionLike[] | null | undefined,
+            roots: ReadonlySet<Step<string>>,
+          ) => {
+            if (conds == null) {
+              applyDirectContext(depEntry, baseCtx, roots);
+            } else {
+              for (const ec of conds) {
+                const childCtx = combineAndConditions(baseCtx, ec);
+                if (!isDeadCondition(childCtx)) {
+                  applyDirectContext(depEntry, childCtx, roots);
+                }
+              }
+            }
+          };
+          for (const dep of initialDeps) {
+            if (processed.has(dep)) continue;
+            const depEntry = graph.get(dep);
+            if (!depEntry) continue;
+            const rootEntries = entry.depEdgeEntries?.get(dep);
+            if (rootEntries && rootEntries.length > 0) {
+              for (const re of rootEntries) {
+                const combinedRoots = new Set<Step<string>>(srcRoots);
+                for (const r of re.roots) combinedRoots.add(r);
+                applyWithConds(depEntry, re.conds, combinedRoots);
+              }
+            } else {
+              applyWithConds(
+                depEntry,
+                entry.depEdgeConditions.get(dep),
+                srcRoots,
+              );
+            }
+          }
+        };
+        if (initialDeps.length > 0) {
+          forwardDirectDeps(entry, allRoots);
+          for (const sub of singles) {
+            forwardDirectDeps(sub.entry, sub.roots);
           }
         }
       }
@@ -1774,23 +2167,27 @@ function runConditionSourceDeps(
           info.rev,
           graph,
           propagatedToNode,
+          candCondTargets,
           hasUnactivatedRefDep,
           forcedDropped,
         );
       }
 
       if (hasCondTargets) {
-        const live = entry
+        const phase1Live = entry
           ? liveCondSources(
             step,
             info.sim.dependsOnEntries.get(step) ?? entry,
             forcedDropped,
           )
-          : info.sim.unenteredLiveSources.get(step);
-        if (live) {
+          : undefined;
+        const phase2Live = info.sim.phase2LiveSources.get(step);
+        if (phase1Live || phase2Live) {
           const pinned = activePins.get(step);
           for (const dep of [...prevCondTargets]) {
-            if (!live.has(dep) && info.rev.has(dep) && !pinned?.has(dep)) {
+            const isLive = (phase1Live?.has(dep) ?? false) ||
+              (phase2Live?.has(dep) ?? false);
+            if (!isLive && info.rev.has(dep) && !pinned?.has(dep)) {
               prevCondTargets.delete(dep);
               addPin(droppedEdges, { from: step, to: dep });
               if (!entry?.deps.has(dep) && !prevRefDeps?.has(dep)) {
@@ -1842,7 +2239,7 @@ function runConditionSourceDeps(
             info.sim?.dependsOnEntries.get(step) ?? entry,
             forcedDropped,
           )
-          : info.sim?.unenteredLiveSources.get(step);
+          : undefined;
 
         const fullSim = simulateFullScc(
           liveUnprocessed,
@@ -1851,10 +2248,7 @@ function runConditionSourceDeps(
           step,
           forcedDropped,
         );
-        const fullEntry = fullSim.simEntries.get(step);
-        const fullLive = fullEntry
-          ? liveCondSources(step, fullEntry, forcedDropped)
-          : undefined;
+        const fullLive = fullSim.liveSources.get(step);
         const fullLiveRefDeps = fullSim.liveRefDeps.get(step);
 
         for (const dep of [...pinned]) {
@@ -1921,7 +2315,7 @@ function runConditionSourceDeps(
       cycleQueue.push(s);
     }
   };
-  // flush Phase-2-activated StepRef edges that kept stalled source SCCs alive
+  // flush Phase-2-activated edges that kept stalled source SCCs alive
   for (const { rev, sim } of stalledSourceSccs) {
     for (const [owner, deps] of sim.activatedRefDeps) {
       if (!rev.has(owner)) continue;
@@ -1940,7 +2334,7 @@ function runConditionSourceDeps(
       if (!rev.has(owner)) continue;
       liveCondStepSources(owner, simEntry, forcedDropped, droppedSteps);
     }
-    for (const [owner, liveDeps] of sim.unenteredLiveSources) {
+    for (const [owner, liveDeps] of sim.phase2LiveSources) {
       if (!rev.has(owner)) continue;
       const candConds = candCondTargets.get(owner);
       if (!candConds) continue;
@@ -2410,15 +2804,11 @@ interface SimulatedSccContexts {
    */
   phase2Entries: Map<Step<string>, GraphEntry>;
   /**
-   * Simulated entries for un-entered (`!graph.has(s)`) SCC members after full
-   * SCC context propagation.
+   * Live condition-source steps for SCC members simulated in Phase 2,
+   * preserving `StepRef.if` step-output contexts against in-cycle Phase 2
+   * OR-absorption.
    */
-  unenteredEntries: Map<Step<string>, GraphEntry>;
-  /**
-   * Live condition-source steps for un-entered SCC members, preserving
-   * `StepRef.if` step-output contexts against Phase 2 in-SCC OR-absorption.
-   */
-  unenteredLiveSources: Map<Step<string>, Set<Step<string>>>;
+  phase2LiveSources: Map<Step<string>, Set<Step<string>>>;
   /**
    * `dependsOn` edges activated from live `StepRef` condition sources during
    * Phase 2 simulation.
@@ -2434,18 +2824,36 @@ interface SimulatedSccContexts {
  * in-graph SCC members to detect back-edges absorbed by an already-processed
  * upstream consumer without self-widening in-graph condition-source cycles.
  *
- * Phase 2 (when un-entered steps or unactivated `StepRef` dependencies exist in
- * the SCC) propagates live condition-source edges and resulting `dependsOn`
- * forwarding across all SCC members to compute `unenteredEntries` and
- * `activatedRefDeps`.
+ * Phase 2 (when un-entered steps, unactivated `StepRef` dependencies, or
+ * Phase-1-inactive in-SCC candidate condition edges exist) propagates live
+ * condition-source edges and resulting `dependsOn` forwarding across all SCC
+ * members with stale-free dead-edge refinement to compute `phase2Entries`,
+ * `phase2LiveSources`, and `activatedRefDeps`.
  */
 function simulateSccContexts(
   scc: ReadonlySet<Step<string>>,
   graph: Map<Step<string>, GraphEntry>,
   propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+  candCondTargets: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
   hasUnactivatedRefDep = false,
   forcedDropped?: ReadonlySet<Step<string>>,
 ): SimulatedSccContexts {
+  const hasInactiveInSccCond = (
+    entries: ReadonlyMap<Step<string>, GraphEntry>,
+  ): boolean => {
+    for (const step of scc) {
+      const entry = entries.get(step);
+      if (!entry) continue;
+      const targets = candCondTargets.get(step);
+      if (!targets || targets.size === 0) continue;
+      const live = liveCondSources(step, entry, forcedDropped);
+      for (const dep of targets) {
+        if (scc.has(dep) && !live.has(dep)) return true;
+      }
+    }
+    return false;
+  };
+
   let hasUnentered = false;
   let hasPendingProp = false;
   for (const step of scc) {
@@ -2455,12 +2863,16 @@ function simulateSccContexts(
       hasPendingProp = true;
     }
   }
-  if (!hasUnentered && !hasPendingProp && !hasUnactivatedRefDep) {
+  if (
+    !hasUnentered &&
+    !hasPendingProp &&
+    !hasUnactivatedRefDep &&
+    !hasInactiveInSccCond(graph)
+  ) {
     return {
       dependsOnEntries: new Map(),
       phase2Entries: new Map(),
-      unenteredEntries: new Map(),
-      unenteredLiveSources: new Map(),
+      phase2LiveSources: new Map(),
       activatedRefDeps: new Map(),
     };
   }
@@ -2474,12 +2886,15 @@ function simulateSccContexts(
   );
   sim.drainDependsOn();
 
-  if (!hasUnentered && !hasUnactivatedRefDep) {
+  if (
+    !hasUnentered &&
+    !hasUnactivatedRefDep &&
+    !hasInactiveInSccCond(sim.simEntries)
+  ) {
     return {
       dependsOnEntries: sim.simEntries,
       phase2Entries: new Map(),
-      unenteredEntries: new Map(),
-      unenteredLiveSources: new Map(),
+      phase2LiveSources: new Map(),
       activatedRefDeps: new Map(),
     };
   }
@@ -2499,146 +2914,1378 @@ function simulateSccContexts(
   // propagate live condition-source edges (and resulting dependsOn forwarding)
   // across SCC members, excluding any edge proven acyclically dead without
   // self-widening so stale Round-0 activations do not persist
-  let phase2Sim = sim;
-  const excludedCondEdges = new Map<Step<string>, Set<Step<string>>>();
-  let isFirstIter = true;
-  while (true) {
-    if (!isFirstIter) {
-      phase2Sim = createDependsOnSim(
-        scc,
-        graph,
-        propagatedToNode,
-        undefined,
-        forcedDropped,
-      );
-      phase2Sim.drainDependsOn();
-    }
-    isFirstIter = false;
-    phase2Sim.setPreventCycleContextAbsorption(true);
-    const baseExcluded = excludedCondEdges.size > 0
-      ? excludedCondEdges
-      : undefined;
-    const firedCondEdges = runFullSccRounds(
-      scc,
-      phase2Sim,
-      undefined,
-      forcedDropped,
-      baseExcluded,
-    );
-    const newlyExcluded: StepEdge[] = [];
-    for (const [from, byTo] of firedCondEdges) {
-      const finalLive = phase2Sim.liveSourcesOf(from);
-      for (const [to, fired] of byTo) {
-        if (finalLive.has(to) || excludedCondEdges.get(from)?.has(to)) {
-          continue;
-        }
-        const initialNoFromSim = createDependsOnSim(
-          scc,
-          graph,
-          propagatedToNode,
-          from,
-          forcedDropped,
-        );
-        initialNoFromSim.drainDependsOn();
-        initialNoFromSim.setPreventCycleContextAbsorption(true);
-        const initialNoFromFired = runFullSccRounds(
-          scc,
-          initialNoFromSim,
-          from,
-          forcedDropped,
-          baseExcluded,
-        );
-        if (
-          initialNoFromSim.liveSourcesOf(from).has(to) ||
-          canReachInSim(
-            initialNoFromSim,
-            initialNoFromFired,
-            to,
-            from,
-            scc,
-            fired,
-            forcedDropped,
-          )
-        ) {
-          continue;
-        }
+  const phase2Sim = runRefinedPhase2Sim(
+    scc,
+    graph,
+    propagatedToNode,
+    forcedDropped,
+    undefined,
+    sim,
+  );
 
-        // refine noFromSim locally until no fired edge inside it dies, so
-        // stale Round-0 widening inside noFromSim cannot falsely prove
-        // from -> to dead on paradoxical cycles
-        let curSim = initialNoFromSim;
-        let curFired = initialNoFromFired;
-        let localExcluded: Map<Step<string>, Set<Step<string>>> | undefined;
-        let provenStaleFree = false;
-        while (true) {
-          const deadInner: StepEdge[] = [];
-          for (const [u, uByTo] of curFired) {
-            const uLive = curSim.liveSourcesOf(u);
-            for (const v of uByTo.keys()) {
-              if (!uLive.has(v) && !localExcluded?.get(u)?.has(v)) {
-                deadInner.push({ from: u, to: v });
-              }
-            }
-          }
-          if (deadInner.length === 0) {
-            provenStaleFree = curSim === initialNoFromSim ||
-              !canReachInSim(
-                curSim,
-                curFired,
-                to,
-                from,
-                scc,
-                fired,
-                forcedDropped,
-              );
-            break;
-          }
-          localExcluded ??= clonePinMap(excludedCondEdges);
-          for (const edge of deadInner) addPin(localExcluded, edge);
-          curSim = createDependsOnSim(
-            scc,
-            graph,
-            propagatedToNode,
-            from,
-            forcedDropped,
-          );
-          curSim.drainDependsOn();
-          curSim.setPreventCycleContextAbsorption(true);
-          curFired = runFullSccRounds(
-            scc,
-            curSim,
-            from,
-            forcedDropped,
-            localExcluded,
-          );
-          if (curSim.liveSourcesOf(from).has(to)) {
-            break;
-          }
-        }
-        if (provenStaleFree) {
-          newlyExcluded.push({ from, to });
-        }
-      }
-    }
-    if (newlyExcluded.length === 0) break;
-    for (const edge of newlyExcluded) addPin(excludedCondEdges, edge);
-  }
-
-  const unenteredEntries = new Map<Step<string>, GraphEntry>();
-  const unenteredLiveSources = new Map<Step<string>, Set<Step<string>>>();
-  for (const [step, entry] of phase2Sim.simEntries) {
-    if (!graph.has(step)) {
-      unenteredEntries.set(step, entry);
-      unenteredLiveSources.set(step, phase2Sim.liveSourcesOf(step));
-    }
+  const phase2LiveSources = new Map<Step<string>, Set<Step<string>>>();
+  for (const step of phase2Sim.simEntries.keys()) {
+    phase2LiveSources.set(step, phase2Sim.liveSourcesOf(step));
   }
   return {
     dependsOnEntries,
     phase2Entries: phase2Sim.simEntries,
-    unenteredEntries,
-    unenteredLiveSources,
+    phase2LiveSources,
     activatedRefDeps: phase2Sim.activatedRefDeps,
   };
+}
+
+/**
+ * Runs full context simulation (both `dependsOn` forwarding and live
+ * condition-source propagation) across `scope` without mutating `graph`.
+ * When `excludedStep` is provided, outgoing propagation (both `dependsOn`
+ * forwarding and condition-source edges) from `excludedStep` is suppressed so
+ * it cannot self-widen itself around a cycle.
+ */
+function simulateFullScc(
+  scope: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+  excludedStep?: Step<string>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): {
+  simEntries: Map<Step<string>, GraphEntry>;
+  liveSources: Map<Step<string>, Set<Step<string>>>;
+  liveRefDeps: Map<Step<string>, Set<Step<string>>>;
+} {
+  const excludedSteps = excludedStep ? new Set([excludedStep]) : undefined;
+  const sim = runRefinedPhase2Sim(
+    scope,
+    graph,
+    propagatedToNode,
+    forcedDropped,
+    excludedSteps,
+  );
+  const liveSources = new Map<Step<string>, Set<Step<string>>>();
+  for (const step of sim.simEntries.keys()) {
+    liveSources.set(step, sim.liveSourcesOf(step));
+  }
+  return {
+    simEntries: sim.simEntries,
+    liveSources,
+    liveRefDeps: collectLiveSimRefDeps(sim, scope, forcedDropped),
+  };
+}
+
+function runRefinedPhase2Sim(
+  scope: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+  excludedSteps?: ReadonlySet<Step<string>>,
+  initialSim?: DependsOnSim,
+): DependsOnSim {
+  let sim = initialSim;
+  const excludedCondEdges = new Map<Step<string>, Set<Step<string>>>();
+  const excludedPreservedEdges = new Map<Step<string>, Set<Step<string>>>();
+  while (true) {
+    if (!sim) {
+      sim = createDependsOnSim(
+        scope,
+        graph,
+        propagatedToNode,
+        excludedSteps,
+        forcedDropped,
+      );
+      sim.drainDependsOn();
+    }
+    const curSim = sim;
+    sim = undefined;
+    const baseExcludedPreserved = excludedPreservedEdges.size > 0
+      ? excludedPreservedEdges
+      : undefined;
+    curSim.setPreventCycleContextAbsorption(true, baseExcludedPreserved);
+    const baseExcluded = excludedCondEdges.size > 0
+      ? excludedCondEdges
+      : undefined;
+    const firedCondEdges = runFullSccRounds(
+      scope,
+      curSim,
+      excludedSteps,
+      forcedDropped,
+      baseExcluded,
+    );
+    const newlyExcluded = findStaleDeadCondEdges(
+      curSim,
+      firedCondEdges,
+      scope,
+      graph,
+      propagatedToNode,
+      forcedDropped,
+      excludedCondEdges,
+      baseExcludedPreserved,
+      excludedSteps,
+    );
+    if (newlyExcluded.length > 0) {
+      for (const edge of newlyExcluded) addPin(excludedCondEdges, edge);
+      continue;
+    }
+
+    const newlyExcludedPreserved = findAcyclicallyAbsorbedPreservedEdges(
+      curSim,
+      firedCondEdges,
+      scope,
+      graph,
+      propagatedToNode,
+      forcedDropped,
+      baseExcluded,
+      baseExcludedPreserved,
+      excludedSteps,
+    );
+    if (newlyExcludedPreserved.length === 0) return curSim;
+    for (const edge of newlyExcludedPreserved) {
+      addPin(excludedPreservedEdges, edge);
+      addPin(excludedCondEdges, edge);
+    }
+  }
+}
+
+function findStaleDeadCondEdges(
+  sim: DependsOnSim,
+  firedCondEdges: ReadonlyMap<
+    Step<string>,
+    ReadonlyMap<Step<string>, FiredSimTarget>
+  >,
+  scope: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+  forcedDropped: ReadonlySet<Step<string>> | undefined,
+  excludedCondEdges: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  excludedPreservedEdges:
+    | ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>
+    | undefined,
+  extraExcludedSteps?: ReadonlySet<Step<string>>,
+): StepEdge[] {
+  const baseExcluded = excludedCondEdges.size > 0
+    ? excludedCondEdges
+    : undefined;
+  const newlyExcluded: StepEdge[] = [];
+  for (const [from, byTo] of firedCondEdges) {
+    const finalLive = sim.liveSourcesOf(from);
+    for (const [to, fired] of byTo) {
+      if (finalLive.has(to) || excludedCondEdges.get(from)?.has(to)) {
+        continue;
+      }
+      const excludedFrom = new Set<Step<string>>(extraExcludedSteps);
+      excludedFrom.add(from);
+      const initialNoFromSim = createDependsOnSim(
+        scope,
+        graph,
+        propagatedToNode,
+        excludedFrom,
+        forcedDropped,
+      );
+      initialNoFromSim.drainDependsOn();
+      initialNoFromSim.setPreventCycleContextAbsorption(
+        true,
+        excludedPreservedEdges,
+      );
+      const initialNoFromFired = runFullSccRounds(
+        scope,
+        initialNoFromSim,
+        excludedFrom,
+        forcedDropped,
+        baseExcluded,
+      );
+      if (
+        initialNoFromSim.liveSourcesOf(from).has(to) ||
+        canReachInSim(
+          initialNoFromSim,
+          initialNoFromFired,
+          to,
+          from,
+          scope,
+          fired,
+          forcedDropped,
+          extraExcludedSteps,
+        )
+      ) {
+        continue;
+      }
+
+      // refine noFromSim locally until no fired edge inside it dies, so
+      // stale Round-0 widening inside noFromSim cannot falsely prove
+      // from -> to dead on paradoxical cycles
+      let curSim = initialNoFromSim;
+      let curFired = initialNoFromFired;
+      let localExcluded: Map<Step<string>, Set<Step<string>>> | undefined;
+      let provenStaleFree = false;
+      while (true) {
+        const deadInner: StepEdge[] = [];
+        for (const [u, uByTo] of curFired) {
+          const uLive = curSim.liveSourcesOf(u);
+          for (const v of uByTo.keys()) {
+            if (!uLive.has(v) && !localExcluded?.get(u)?.has(v)) {
+              deadInner.push({ from: u, to: v });
+            }
+          }
+        }
+        if (deadInner.length === 0) {
+          provenStaleFree = curSim === initialNoFromSim ||
+            !canReachInSim(
+              curSim,
+              curFired,
+              to,
+              from,
+              scope,
+              fired,
+              forcedDropped,
+              extraExcludedSteps,
+            );
+          break;
+        }
+        localExcluded ??= clonePinMap(excludedCondEdges);
+        for (
+          const edge of filterUntaintedDeadEdges(deadInner, curSim, curFired)
+        ) {
+          addPin(localExcluded, edge);
+        }
+        curSim = createDependsOnSim(
+          scope,
+          graph,
+          propagatedToNode,
+          excludedFrom,
+          forcedDropped,
+        );
+        curSim.drainDependsOn();
+        curSim.setPreventCycleContextAbsorption(true, excludedPreservedEdges);
+        curFired = runFullSccRounds(
+          scope,
+          curSim,
+          excludedFrom,
+          forcedDropped,
+          localExcluded,
+        );
+        if (curSim.liveSourcesOf(from).has(to)) {
+          break;
+        }
+      }
+      if (provenStaleFree) {
+        newlyExcluded.push({ from, to });
+      }
+    }
+  }
+  return newlyExcluded;
+}
+
+function findAcyclicallyAbsorbedPreservedEdges(
+  sim: DependsOnSim,
+  firedCondEdges: ReadonlyMap<
+    Step<string>,
+    ReadonlyMap<Step<string>, FiredSimTarget>
+  >,
+  scope: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+  excludedCondEdges?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  excludedPreservedEdges?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  extraExcludedSteps?: ReadonlySet<Step<string>>,
+): StepEdge[] {
+  const result: StepEdge[] = [];
+  let adj:
+    | {
+      fwdAdj: Map<Step<string>, Set<Step<string>>>;
+      revAdj: Map<Step<string>, Set<Step<string>>>;
+    }
+    | undefined;
+  for (const [from, entry] of sim.simEntries) {
+    if (entry.hasUnconditionalContext) continue;
+    const preserved = sim.preservedEntriesOf(from);
+    if (!preserved || preserved.size === 0) continue;
+    const rawLive = liveCondSources(from, entry, forcedDropped);
+    const fullLive = sim.liveSourcesOf(from);
+    const alreadyExcluded = excludedPreservedEdges?.get(from);
+    let blockedTargets: Set<Step<string>> | undefined;
+    let noFromExcluded: Set<Step<string>> | undefined;
+    let noFromSim: DependsOnSim | undefined;
+    let noFromRawResult:
+      | {
+        sim: DependsOnSim;
+        firedCondEdges: Map<Step<string>, Map<Step<string>, FiredSimTarget>>;
+      }
+      | undefined;
+    let absorbedEdgesByFrom: StepEdge[] | undefined;
+    for (const to of fullLive) {
+      if (rawLive.has(to) || alreadyExcluded?.has(to)) continue;
+      adj ??= buildSimAdjacency(sim, firedCondEdges, scope);
+      if (!blockedTargets) {
+        // block from together with all of its live/fired targets and in-scope
+        // dependsOn deps so simultaneous cycles sharing from (e.g. D <-> B and
+        // D <-> C) cannot mutually prove each other absorbed
+        blockedTargets = new Set<Step<string>>([from]);
+        for (const dep of fullLive) {
+          if (scope.has(dep)) blockedTargets.add(dep);
+        }
+        for (const dep of entry.deps) {
+          if (scope.has(dep)) blockedTargets.add(dep);
+        }
+        const fromFired = firedCondEdges.get(from);
+        if (fromFired) {
+          for (const dep of fromFired.keys()) {
+            if (scope.has(dep) && !excludedCondEdges?.get(from)?.has(dep)) {
+              blockedTargets.add(dep);
+            }
+          }
+        }
+      }
+      if (
+        !noFromSim || !noFromRawResult || !noFromExcluded ||
+        !absorbedEdgesByFrom
+      ) {
+        noFromExcluded = new Set<Step<string>>([from]);
+        if (extraExcludedSteps) {
+          for (const s of extraExcludedSteps) noFromExcluded.add(s);
+        }
+        noFromSim = runDeadEdgeCleanSim(
+          scope,
+          graph,
+          propagatedToNode,
+          noFromExcluded,
+          forcedDropped,
+          excludedCondEdges,
+          true,
+        ).sim;
+        noFromRawResult = runDeadEdgeCleanSim(
+          scope,
+          graph,
+          propagatedToNode,
+          noFromExcluded,
+          forcedDropped,
+          excludedCondEdges,
+        );
+        // collect the specific condition-source edges reachable from from's
+        // targets (avoiding from) that are live without from firing but
+        // absorbed in sim when from fires; suppressing only these edges (rather
+        // than whole nodes) preserves unabsorbed edges on the same node
+        absorbedEdgesByFrom = [];
+        const visitedReach = new Set<Step<string>>();
+        const fromOnly = new Set<Step<string>>([from]);
+        for (const target of blockedTargets) {
+          if (target === from) continue;
+          for (const u of reachableAvoiding(target, fromOnly, adj.fwdAdj)) {
+            if (visitedReach.has(u)) continue;
+            visitedReach.add(u);
+            const uEntry = sim.simEntries.get(u);
+            if (!uEntry) continue;
+            const uRawLive = liveCondSources(u, uEntry, forcedDropped);
+            const seenDeps = new Set<Step<string>>();
+            const checkDep = (dep: Step<string>) => {
+              if (
+                !scope.has(dep) ||
+                seenDeps.has(dep) ||
+                uRawLive.has(dep) ||
+                excludedCondEdges?.get(u)?.has(dep)
+              ) {
+                return;
+              }
+              seenDeps.add(dep);
+              absorbedEdgesByFrom!.push({ from: u, to: dep });
+            };
+            for (const dep of noFromRawResult.sim.liveSourcesOf(u)) {
+              checkDep(dep);
+            }
+            for (const dep of noFromSim.liveSourcesOf(u)) {
+              checkDep(dep);
+            }
+          }
+        }
+      }
+      // if from -> to remains live even without from firing or cycle-context
+      // preservation (e.g. B -> C absorbs C -> D), it is not acyclically absorbed
+      if (noFromRawResult.sim.liveSourcesOf(from).has(to)) continue;
+      if (
+        isPreservedEdgeAcyclicallyAbsorbed(
+          from,
+          to,
+          noFromSim.preservedEntriesOf(from),
+          blockedTargets,
+          noFromExcluded,
+          absorbedEdgesByFrom,
+          sim,
+          noFromRawResult,
+          adj.fwdAdj,
+          adj.revAdj,
+          scope,
+          graph,
+          propagatedToNode,
+          forcedDropped,
+          excludedCondEdges,
+          extraExcludedSteps,
+        )
+      ) {
+        result.push({ from, to });
+      }
+    }
+  }
+  return result;
+}
+
+function isPreservedEdgeAcyclicallyAbsorbed(
+  from: Step<string>,
+  to: Step<string>,
+  preserved: ReadonlyMap<string, PreservedContextEntry> | undefined,
+  blockedTargets: ReadonlySet<Step<string>>,
+  noFromExcluded: ReadonlySet<Step<string>>,
+  absorbedEdgesByFrom: readonly StepEdge[],
+  sim: DependsOnSim,
+  noFromRawResult: {
+    sim: DependsOnSim;
+    firedCondEdges: Map<Step<string>, Map<Step<string>, FiredSimTarget>>;
+  },
+  fwdAdj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  revAdj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  scope: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+  excludedCondEdges?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  extraExcludedSteps?: ReadonlySet<Step<string>>,
+): boolean {
+  if (!preserved || preserved.size === 0) return false;
+  const matching: PreservedContextEntry[] = [];
+  for (const item of preserved.values()) {
+    for (const s of item.cond.sources) {
+      if (
+        isStepSource(s) &&
+        stepOfSource(s) === to &&
+        !isDeadStepSource(s, forcedDropped)
+      ) {
+        matching.push(item);
+        break;
+      }
+    }
+  }
+  if (matching.length === 0) return false;
+
+  const senderCoversInSim = (
+    testSim: DependsOnSim,
+    sender: Step<string>,
+    need: Condition,
+  ): boolean => {
+    const sEntry = testSim.simEntries.get(sender);
+    if (!sEntry || isDeadCondition(sender.config.if)) return false;
+    if (sEntry.hasUnconditionalContext) {
+      const cfg = propagatableConfigIf(sender);
+      return coversCondition(
+        [cfg != null ? toCondition(cfg) : conditions.isTrue()],
+        need,
+      );
+    }
+    const eff = effectiveConditionOf(sender, sEntry);
+    if (eff == null || isDeadCondition(eff)) return false;
+    const prop = propagatableCondition(eff);
+    return prop != null && !isDeadCondition(prop) &&
+      coversCondition([toCondition(prop)], need);
+  };
+
+  // suppress absorbedEdgesByFrom edges that do not starve sender of senderNeed:
+  // if suppressing an edge still leaves sender covering senderNeed (e.g. via an
+  // independent path P -> S or an unabsorbed edge KP -> KA on the same node),
+  // that edge can be cut in an alternate cycle order; if suppressing it starves
+  // sender (e.g. sole diamond edge KC -> KA), it stays active in cleanSim
+  const resolveCleanFor = (
+    sender: Step<string>,
+    senderNeed: Condition,
+  ): {
+    sim: DependsOnSim;
+    firedCondEdges: Map<Step<string>, Map<Step<string>, FiredSimTarget>>;
+  } => {
+    const candidates = absorbedEdgesByFrom.filter(
+      (e) => e.from !== sender && !noFromExcluded.has(e.from),
+    );
+    if (candidates.length === 0) return noFromRawResult;
+    const needProp = propagatableCondition(senderNeed);
+    if (needProp == null || isDeadCondition(needProp)) return noFromRawResult;
+    const need = toCondition(needProp);
+    const withEdges = (edges: readonly StepEdge[]) => {
+      const pin = excludedCondEdges
+        ? clonePinMap(excludedCondEdges)
+        : new Map();
+      for (const edge of edges) addPin(pin, edge);
+      return pin;
+    };
+    const allRan = runDeadEdgeCleanSim(
+      scope,
+      graph,
+      propagatedToNode,
+      noFromExcluded,
+      forcedDropped,
+      withEdges(candidates),
+    );
+    if (senderCoversInSim(allRan.sim, sender, need)) return allRan;
+    if (candidates.length === 1) return noFromRawResult;
+    const removable: StepEdge[] = [];
+    for (const edge of candidates) {
+      const singleRan = runDeadEdgeCleanSim(
+        scope,
+        graph,
+        propagatedToNode,
+        noFromExcluded,
+        forcedDropped,
+        withEdges([edge]),
+      );
+      if (senderCoversInSim(singleRan.sim, sender, need)) {
+        removable.push(edge);
+      }
+    }
+    if (removable.length === 0 || removable.length === candidates.length) {
+      return noFromRawResult;
+    }
+    const partialRan = runDeadEdgeCleanSim(
+      scope,
+      graph,
+      propagatedToNode,
+      noFromExcluded,
+      forcedDropped,
+      withEdges(removable),
+    );
+    return senderCoversInSim(partialRan.sim, sender, need)
+      ? partialRan
+      : noFromRawResult;
+  };
+
+  const keepsToLive = (
+    simEntry: GraphEntry | undefined,
+    extraCond: ConditionLike,
+  ): boolean => {
+    if (isDeadCondition(extraCond)) return false;
+    const testEntry: GraphEntry = simEntry?.hasUnconditionalContext
+      ? simEntry
+      : {
+        deps: simEntry?.deps ?? new Set(),
+        depEdgeConditions: simEntry?.depEdgeConditions ?? new Map(),
+        afterDeps: simEntry?.afterDeps ?? new Set(),
+        contexts: [...(simEntry?.contexts ?? []), extraCond],
+      };
+    const testEff = effectiveConditionOf(from, testEntry);
+    if (testEff == null || isAlwaysFalse(testEff) || isAlwaysTrue(testEff)) {
+      return false;
+    }
+    for (const s of testEff.sources) {
+      if (
+        isStepSource(s) &&
+        stepOfSource(s) === to &&
+        !isDeadStepSource(s, forcedDropped)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const computeAvoidFor = (
+    stops: ReadonlySet<Step<string>>,
+  ): Set<Step<string>> => {
+    const avoid = new Set<Step<string>>([from]);
+    if (extraExcludedSteps) {
+      for (const s of extraExcludedSteps) avoid.add(s);
+    }
+    for (const target of blockedTargets) {
+      if (target === from) continue;
+      for (const u of reachableAvoiding(target, stops, fwdAdj)) {
+        avoid.add(u);
+      }
+    }
+    return avoid;
+  };
+
+  const collectRootsOf = (step: Step<string>, out: Set<Step<string>>) => {
+    const dcs = graph.get(step)?.directContexts;
+    if (!dcs) return;
+    for (const dc of dcs) {
+      for (const r of dc.roots) out.add(r);
+    }
+  };
+
+  // collect roots of `start` and its in-stopNodes ancestors (avoiding
+  // blockedTargets and sender) so a non-root boundary node inherits the root
+  // of an in-scope common diamond ancestor above it
+  const collectStopAncestorRoots = (
+    start: Step<string>,
+    stops: ReadonlySet<Step<string>>,
+    senderStep: Step<string>,
+    out: Set<Step<string>>,
+  ) => {
+    const seen = new Set<Step<string>>([start]);
+    const q: Step<string>[] = [start];
+    for (let i = 0; i < q.length; i++) {
+      const cur = q[i];
+      collectRootsOf(cur, out);
+      const preds = revAdj.get(cur);
+      if (!preds) continue;
+      for (const pred of preds) {
+        if (
+          seen.has(pred) ||
+          !stops.has(pred) ||
+          pred === from ||
+          pred === senderStep ||
+          blockedTargets.has(pred)
+        ) {
+          continue;
+        }
+        seen.add(pred);
+        q.push(pred);
+      }
+    }
+  };
+
+  for (const { cond, senders } of matching) {
+    if (senders.size === 0) return false;
+    for (const [sender, senderNeedsMap] of senders) {
+      const allNeeds = senderNeedsMap.size > 0
+        ? [...senderNeedsMap.values()]
+        : [cond];
+      let needsToCheck = allNeeds;
+      if (allNeeds.length > 1) {
+        // ignore sender needs widened solely by preserved cycle edges in
+        // noFromSim when noFromRawResult already covers a narrower valid need
+        const coveredByRaw = allNeeds.filter((n) => {
+          const p = propagatableCondition(n);
+          return p != null && !isDeadCondition(p) &&
+            senderCoversInSim(noFromRawResult.sim, sender, toCondition(p));
+        });
+        if (coveredByRaw.length > 0) {
+          needsToCheck = coveredByRaw;
+        }
+      }
+
+      for (const senderNeed of needsToCheck) {
+        const clean = resolveCleanFor(sender, senderNeed);
+        // exclude from and every node forward-reachable from from's targets
+        // without traversing sender or its causal ancestors for senderNeed;
+        // this blocks cycle widening (including non-causal back-edges into
+        // sender) while letting acyclic diamond/sibling paths rooted at
+        // sender's causal ancestors widen
+        const stopNodes = causalStopNodes(
+          from,
+          sender,
+          senderNeed,
+          blockedTargets,
+          noFromExcluded,
+          sim,
+          clean.sim,
+          clean.firedCondEdges,
+          fwdAdj,
+          revAdj,
+          graph,
+          forcedDropped,
+        );
+        // prune any boundary stop node(s) (spared from avoidCycle) that are not
+        // causally necessary for `from -> to`: if excluding them (with their
+        // direct and stopNodes-ancestor roots) still leaves `from -> to` live
+        // from independent direct contexts alone, they are not required
+        const senderOnly = new Set<Step<string>>([sender]);
+        const prunedStopNodes = new Set<Step<string>>();
+        const testBoundaryGroup = (
+          group: readonly Step<string>[],
+          curAvoid: ReadonlySet<Step<string>>,
+        ): boolean => {
+          const testExcluded = new Set<Step<string>>([from]);
+          if (extraExcludedSteps) {
+            for (const s of extraExcludedSteps) testExcluded.add(s);
+          }
+          const sharedRoots = new Set<Step<string>>();
+          for (const u of group) {
+            testExcluded.add(u);
+            collectStopAncestorRoots(u, stopNodes, sender, sharedRoots);
+          }
+          for (const u of prunedStopNodes) {
+            testExcluded.add(u);
+            collectRootsOf(u, sharedRoots);
+          }
+          for (const w of curAvoid) {
+            if (testExcluded.has(w)) continue;
+            if (blockedTargets.has(w)) {
+              testExcluded.add(w);
+              continue;
+            }
+            // keep curAvoid nodes that can only reach `from` through `sender`
+            // un-excluded so an independent injector above `sender` (e.g. a
+            // narrow `dependsOn(sender)` wrapper hit by `blockedTargets`) still
+            // fires `from -> to` in directSim
+            if (reachableAvoiding(w, senderOnly, fwdAdj).has(from)) {
+              testExcluded.add(w);
+              collectRootsOf(w, sharedRoots);
+            }
+          }
+          const { sim: directSim } = runDeadEdgeCleanSim(
+            scope,
+            graph,
+            propagatedToNode,
+            testExcluded,
+            forcedDropped,
+            excludedCondEdges,
+            false,
+            { sharedRoots, keepFrom: from },
+          );
+          return directSim.liveSourcesOf(from).has(to);
+        };
+        let avoidCycle = computeAvoidFor(stopNodes);
+        while (true) {
+          const boundary: Step<string>[] = [];
+          for (const u of stopNodes) {
+            if (u === sender || u === from) continue;
+            let isBoundary = blockedTargets.has(u);
+            if (!isBoundary) {
+              for (const w of avoidCycle) {
+                if (w !== from && fwdAdj.get(w)?.has(u)) {
+                  isBoundary = true;
+                  break;
+                }
+              }
+            }
+            if (isBoundary) boundary.push(u);
+          }
+          let removedAny = false;
+          if (boundary.length > 1 && testBoundaryGroup(boundary, avoidCycle)) {
+            for (const u of boundary) {
+              stopNodes.delete(u);
+              prunedStopNodes.add(u);
+            }
+            removedAny = true;
+          } else {
+            for (const u of boundary) {
+              if (testBoundaryGroup([u], avoidCycle)) {
+                stopNodes.delete(u);
+                prunedStopNodes.add(u);
+                removedAny = true;
+              }
+            }
+            if (!removedAny && boundary.length > 2) {
+              for (const keeper of boundary) {
+                const others = boundary.filter((u) => u !== keeper);
+                if (testBoundaryGroup(others, avoidCycle)) {
+                  for (const u of others) {
+                    stopNodes.delete(u);
+                    prunedStopNodes.add(u);
+                  }
+                  removedAny = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!removedAny) break;
+          avoidCycle = computeAvoidFor(stopNodes);
+        }
+
+        const { sim: noCycleSim } = runDeadEdgeCleanSim(
+          scope,
+          graph,
+          propagatedToNode,
+          avoidCycle,
+          forcedDropped,
+          excludedCondEdges,
+        );
+
+        if (keepsToLive(noCycleSim.simEntries.get(from), cond)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+interface DirectSeedConfig {
+  sharedRoots: ReadonlySet<Step<string>>;
+  keepFrom: Step<string>;
+}
+
+function runDeadEdgeCleanSim(
+  scope: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+  excludedSteps: ReadonlySet<Step<string>>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+  excludedCondEdges?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  preserveCycleContexts = false,
+  directSeed?: DirectSeedConfig,
+): {
+  sim: DependsOnSim;
+  firedCondEdges: Map<Step<string>, Map<Step<string>, FiredSimTarget>>;
+} {
+  let localExcluded = excludedCondEdges
+    ? clonePinMap(excludedCondEdges)
+    : undefined;
+  while (true) {
+    const sim = createDependsOnSim(
+      scope,
+      graph,
+      propagatedToNode,
+      excludedSteps,
+      forcedDropped,
+      directSeed,
+    );
+    sim.drainDependsOn();
+    if (preserveCycleContexts) {
+      sim.setPreventCycleContextAbsorption(true);
+    }
+    const firedCondEdges = runFullSccRounds(
+      scope,
+      sim,
+      excludedSteps,
+      forcedDropped,
+      localExcluded,
+    );
+    const deadInner: StepEdge[] = [];
+    for (const [u, uByTo] of firedCondEdges) {
+      const uLive = sim.liveSourcesOf(u);
+      for (const v of uByTo.keys()) {
+        if (!uLive.has(v) && !localExcluded?.get(u)?.has(v)) {
+          deadInner.push({ from: u, to: v });
+        }
+      }
+    }
+    if (deadInner.length === 0) {
+      return { sim, firedCondEdges };
+    }
+    localExcluded ??= new Map();
+    for (
+      const edge of filterUntaintedDeadEdges(deadInner, sim, firedCondEdges)
+    ) {
+      addPin(localExcluded, edge);
+    }
+  }
+}
+
+function causalStopNodes(
+  from: Step<string>,
+  sender: Step<string>,
+  senderNeed: Condition,
+  blockedTargets: ReadonlySet<Step<string>>,
+  excludedSteps: ReadonlySet<Step<string>>,
+  sim: DependsOnSim,
+  cleanSim: DependsOnSim,
+  cleanFiredCondEdges: ReadonlyMap<
+    Step<string>,
+    ReadonlyMap<Step<string>, FiredSimTarget>
+  >,
+  fwdAdj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  revAdj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  graph: Map<Step<string>, GraphEntry>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): Set<Step<string>> {
+  const visited = new Set<Step<string>>();
+  if (blockedTargets.has(sender)) return visited;
+  visited.add(sender);
+  const needCond = propagatableCondition(senderNeed);
+  if (needCond == null || isDeadCondition(needCond)) return visited;
+  const initNeed = toCondition(needCond);
+
+  // reject contexts that reference from's cycle targets (blockedTargets \ from)
+  // while permitting a true diamond ancestor to reference `from` itself
+  // alongside `sender` (e.g. KC -> {KA -> KD, KD} or A.dependsOn(C) with d.d)
+  const hasBlockedTargetSource = (ctx: ConditionLike): boolean => {
+    const c = toCondition(ctx);
+    for (const s of c.sources) {
+      if (!isStepSource(s)) continue;
+      const step = stepOfSource(s);
+      if (
+        step !== from &&
+        blockedTargets.has(step) &&
+        !isDeadStepSource(s, forcedDropped)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const propagatableOfContexts = (
+    step: Step<string>,
+    baseEntry: GraphEntry,
+    contexts: readonly ConditionLike[],
+    excludeBlocked: boolean,
+  ): Condition[] => {
+    if (isDeadCondition(step.config.if)) return [];
+    if (baseEntry.hasUnconditionalContext) {
+      if (excludeBlocked) {
+        const eff = effectiveConditionOf(step, baseEntry);
+        if (eff != null && hasBlockedTargetSource(eff)) return [];
+      }
+      const cfg = propagatableConfigIf(step);
+      return [cfg != null ? toCondition(cfg) : conditions.isTrue()];
+    }
+    const kept = excludeBlocked
+      ? contexts.filter((ctx) => !hasBlockedTargetSource(ctx))
+      : contexts;
+    if (kept.length === 0) return [];
+    const eff = effectiveConditionOf(step, {
+      ...baseEntry,
+      contexts: [...kept],
+    });
+    if (
+      eff == null ||
+      isDeadCondition(eff) ||
+      (excludeBlocked && hasBlockedTargetSource(eff))
+    ) {
+      return [];
+    }
+    const prop = propagatableCondition(eff);
+    return prop != null && !isDeadCondition(prop) ? [toCondition(prop)] : [];
+  };
+
+  const phase1PropCache = new Map<Step<string>, Condition[]>();
+  const phase1Propagatable = (
+    step: Step<string>,
+    excludeBlocked: boolean,
+  ): Condition[] => {
+    if (!excludeBlocked) {
+      const baseEntry = graph.get(step);
+      if (!baseEntry) return [];
+      const p1Ctxs = sim.phase1ContextsOf(step) ?? [];
+      return propagatableOfContexts(step, baseEntry, p1Ctxs, false);
+    }
+    let cached = phase1PropCache.get(step);
+    if (cached) return cached;
+    const baseEntry = graph.get(step);
+    if (!baseEntry) {
+      cached = [];
+    } else {
+      const p1Ctxs = sim.phase1ContextsOf(step) ?? [];
+      cached = propagatableOfContexts(step, baseEntry, p1Ctxs, true);
+    }
+    phase1PropCache.set(step, cached);
+    return cached;
+  };
+
+  const phase2PropCache = new Map<Step<string>, Condition[]>();
+  const phase2Propagatable = (step: Step<string>): Condition[] => {
+    let cached = phase2PropCache.get(step);
+    if (cached) return cached;
+    const predSim = cleanSim.simEntries.get(step);
+    cached = predSim
+      ? propagatableOfContexts(step, predSim, predSim.contexts, true)
+      : [];
+    phase2PropCache.set(step, cached);
+    return cached;
+  };
+
+  const cleanCondEdgeForwarded = (
+    pred: Step<string>,
+    cur: Step<string>,
+    predSim: GraphEntry,
+  ): { forwarded: Condition[]; predProp?: Condition } => {
+    if (!cleanFiredCondEdges.get(pred)?.has(cur)) return { forwarded: [] };
+    if (isDeadCondition(pred.config.if)) return { forwarded: [] };
+    const eff = predSim.hasUnconditionalContext
+      ? effectiveConditionOf(pred, predSim)
+      : (() => {
+        const kept = predSim.contexts.filter((ctx) =>
+          !hasBlockedTargetSource(ctx)
+        );
+        return kept.length > 0
+          ? effectiveConditionOf(pred, { ...predSim, contexts: kept })
+          : undefined;
+      })();
+    if (
+      eff == null ||
+      isAlwaysFalse(eff) ||
+      isAlwaysTrue(eff) ||
+      hasBlockedTargetSource(eff)
+    ) {
+      return { forwarded: [] };
+    }
+    const depProp = propagatableCondition(eff);
+    if (depProp == null || isDeadCondition(depProp)) return { forwarded: [] };
+    const depCtx = toCondition(depProp);
+    const out: Condition[] = [];
+    for (const source of eff.sources) {
+      if (
+        !isStepSource(source) ||
+        stepOfSource(source) !== cur ||
+        isDeadStepSource(source, forcedDropped)
+      ) {
+        continue;
+      }
+      if (
+        source instanceof StepRef &&
+        source.condition != null &&
+        hasBlockedTargetSource(source.condition)
+      ) {
+        continue;
+      }
+      const targetCond = source instanceof StepRef && source.condition != null
+        ? combineAndConditions(depCtx, source.condition)
+        : depCtx;
+      if (targetCond == null || isDeadCondition(targetCond)) continue;
+      const prop = propagatableCondition(targetCond);
+      if (prop != null && !isDeadCondition(prop)) out.push(toCondition(prop));
+    }
+    return { forwarded: out, predProp: out.length > 0 ? depCtx : undefined };
+  };
+
+  const forwardedDownDepEdge = (
+    baseProps: readonly Condition[],
+    edgeConds: ConditionLike[] | null | undefined,
+  ): Condition[] => {
+    if (baseProps.length === 0) return [];
+    if (edgeConds == null) return [...baseProps];
+    const out: Condition[] = [];
+    for (const base of baseProps) {
+      for (const ec of edgeConds) {
+        if (hasBlockedTargetSource(ec)) continue;
+        const combined = combineAndConditions(base, ec);
+        if (combined == null || isDeadCondition(combined)) continue;
+        const prop = propagatableCondition(combined);
+        if (prop != null && !isDeadCondition(prop)) out.push(toCondition(prop));
+      }
+    }
+    return out;
+  };
+
+  const seenNeeds = new Map<Step<string>, Set<string>>();
+  const queue: { step: Step<string>; need: Condition }[] = [];
+  const enqueue = (step: Step<string>, need: Condition) => {
+    if (excludedSteps.has(step)) return;
+    visited.add(step);
+    const expr = need.toExpression();
+    let set = seenNeeds.get(step);
+    if (!set) {
+      set = new Set();
+      seenNeeds.set(step, set);
+    }
+    if (!set.has(expr)) {
+      set.add(expr);
+      queue.push({ step, need });
+    }
+  };
+  enqueue(sender, initNeed);
+
+  for (let i = 0; i < queue.length; i++) {
+    const { step: cur, need: curNeed } = queue[i];
+    const preds = revAdj.get(cur);
+    if (!preds || preds.size === 0) continue;
+    const curCfgRaw = propagatableConfigIf(cur);
+    const curCfg = curCfgRaw != null && !isDeadCondition(curCfgRaw)
+      ? toCondition(curCfgRaw)
+      : undefined;
+    const curHasPhase1 = coversCondition(
+      phase1Propagatable(cur, false),
+      curNeed,
+    );
+    const covering: { pred: Step<string>; nextNeed: Condition }[] = [];
+    const contributing: {
+      pred: Step<string>;
+      forwarded: Condition[];
+      predProps: Condition[];
+      expr: string;
+    }[] = [];
+    const allForwarded: Condition[] = [];
+
+    for (const pred of preds) {
+      if (pred === cur || excludedSteps.has(pred)) continue;
+      if (
+        blockedTargets.has(pred) &&
+        reachableAvoiding(pred, visited, fwdAdj).has(from)
+      ) {
+        continue;
+      }
+      let forwarded: Condition[];
+      let predProps: Condition[];
+      if (curHasPhase1) {
+        // cur already covers curNeed in Phase 1, so only Phase-1 dependsOn
+        // parents that could have supplied curNeed count as causal ancestors
+        const predBase = graph.get(pred);
+        if (!predBase || !predBase.deps.has(cur)) continue;
+        predProps = phase1Propagatable(pred, true);
+        forwarded = forwardedDownDepEdge(
+          predProps,
+          predBase.depEdgeConditions.get(cur),
+        );
+      } else {
+        forwarded = [];
+        const predSim = cleanSim.simEntries.get(pred);
+        if (!predSim) continue;
+        predProps = phase2Propagatable(pred);
+        if (predSim.deps.has(cur)) {
+          forwarded.push(
+            ...forwardedDownDepEdge(
+              predProps,
+              predSim.depEdgeConditions.get(cur),
+            ),
+          );
+        }
+        const condEdge = cleanCondEdgeForwarded(pred, cur, predSim);
+        forwarded.push(...condEdge.forwarded);
+        if (predProps.length === 0 && condEdge.predProp != null) {
+          predProps = [condEdge.predProp];
+        }
+      }
+      if (forwarded.length === 0) continue;
+      if (coversWithConfig(forwarded, curNeed, curCfg)) {
+        const nextNeed = predProps.length > 0
+          ? restrictNeedToForwarded(curNeed, predProps)
+          : curNeed;
+        covering.push({ pred, nextNeed });
+      } else {
+        const merged = simplifyOrConditions([...forwarded]);
+        if (merged != null && !isDeadCondition(merged)) {
+          contributing.push({
+            pred,
+            forwarded,
+            predProps,
+            expr: merged.toExpression(),
+          });
+          allForwarded.push(...forwarded);
+        }
+      }
+    }
+
+    if (covering.length > 0) {
+      for (const { pred, nextNeed } of covering) {
+        enqueue(pred, nextNeed);
+      }
+    } else if (contributing.length > 0) {
+      const curBase = !curHasPhase1 ? graph.get(cur) : undefined;
+      const curSelfPhase1 = curBase
+        ? propagatableOfContexts(
+          cur,
+          curBase,
+          sim.phase1ContextsOf(cur) ?? [],
+          cur !== sender,
+        )
+        : [];
+      const unionForwarded = [...curSelfPhase1, ...allForwarded];
+      if (coversWithConfig(unionForwarded, curNeed, curCfg)) {
+        for (const item of contributing) {
+          const others = [
+            ...curSelfPhase1,
+            ...contributing
+              .filter((o) => o.expr !== item.expr)
+              .flatMap((o) => o.forwarded),
+          ];
+          if (
+            others.length > 0 &&
+            coversWithConfig(others, curNeed, curCfg)
+          ) {
+            continue;
+          }
+          const mergedPred = item.predProps.length > 0
+            ? simplifyOrConditions([...item.predProps])
+            : undefined;
+          const nextNeed = mergedPred != null && !isDeadCondition(mergedPred)
+            ? mergedPred
+            : curNeed;
+          enqueue(item.pred, nextNeed);
+        }
+      }
+    }
+  }
+  return visited;
+}
+
+function coversWithConfig(
+  forwarded: readonly Condition[],
+  need: Condition,
+  curCfg: Condition | undefined,
+): boolean {
+  if (coversCondition(forwarded, need)) return true;
+  if (curCfg == null || forwarded.length === 0) return false;
+  const merged = simplifyOrConditions([...forwarded]);
+  if (merged == null || isDeadCondition(merged)) return false;
+  const combined = combineAndConditions(merged, curCfg);
+  if (combined == null || isDeadCondition(combined)) return false;
+  return coversCondition([toCondition(combined)], need);
+}
+
+function restrictNeedToForwarded(
+  need: Condition,
+  forwarded: readonly Condition[],
+): Condition {
+  if (coversCondition(forwarded, need)) return need;
+  const branches: Condition[] = [];
+  for (const nb of splitPropagatedOrBranches(need)) {
+    const kept: Condition[] = [];
+    for (const term of nb[internal.flattenAnd]()) {
+      if (coversCondition(forwarded, term)) kept.push(term);
+    }
+    if (kept.length === 0) {
+      branches.push(conditions.isTrue());
+    } else {
+      let conj = kept[0];
+      for (let i = 1; i < kept.length; i++) {
+        conj = conj.and(kept[i]);
+      }
+      branches.push(conj);
+    }
+  }
+  return simplifyOrConditions(branches) ?? conditions.isTrue();
+}
+
+function resolveBranchSenderNeed(
+  branch: Condition,
+  senderNeed: Condition | undefined,
+  edgeCond: ConditionLike | undefined,
+): Condition {
+  if (senderNeed == null) return branch;
+  const sBranches = splitPropagatedOrBranches(senderNeed);
+  if (sBranches.length <= 1) return senderNeed;
+  const propBranchRaw = propagatableCondition(branch);
+  if (propBranchRaw == null || isDeadCondition(propBranchRaw)) {
+    return senderNeed;
+  }
+  const propBranch = toCondition(propBranchRaw);
+  const matched: Condition[] = [];
+  for (const sb of sBranches) {
+    const combined = edgeCond != null ? combineAndConditions(sb, edgeCond) : sb;
+    if (combined == null || isDeadCondition(combined)) continue;
+    const propComb = propagatableCondition(combined);
+    if (propComb == null || isDeadCondition(propComb)) continue;
+    if (coversCondition([toCondition(propComb)], propBranch)) {
+      matched.push(sb);
+    }
+  }
+  return (matched.length > 0 ? simplifyOrConditions(matched) : undefined) ??
+    senderNeed;
+}
+
+function coversCondition(
+  forwarded: readonly Condition[],
+  need: Condition,
+): boolean {
+  if (forwarded.length === 0) return false;
+  const rawMerged = simplifyOrConditions([...forwarded]);
+  if (rawMerged == null || isDeadCondition(rawMerged)) return false;
+  const merged = simplifyOrConditions(
+    splitPropagatedOrBranches(rawMerged).map(deduplicateAndTerms),
+  );
+  if (merged == null || isDeadCondition(merged)) return false;
+  if (isAlwaysFalse(need)) return true;
+  const mergedHasStatus = containsStatusCheck(merged);
+  const needHasStatus = containsStatusCheck(need);
+  if (needHasStatus && !mergedHasStatus) return false;
+  if (merged.toExpression() === "always()") return true;
+  if (isAlwaysTrue(merged)) return !needHasStatus;
+  if (isAlwaysTrue(need)) return false;
+  const mergedExpr = merged.toExpression();
+  for (const nb of splitPropagatedOrBranches(need)) {
+    const check = simplifyOrConditions([merged, nb]);
+    if (check == null || check.toExpression() !== mergedExpr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Prefers dead edges whose source was not widened by another dead edge in the
+ * same simulation pass, so cascading victims of a stale Round-0 edge are not
+ * permanently excluded alongside the stale edge that killed them.
+ */
+function filterUntaintedDeadEdges(
+  deadEdges: StepEdge[],
+  sim: DependsOnSim,
+  firedCondEdges: ReadonlyMap<
+    Step<string>,
+    ReadonlyMap<Step<string>, FiredSimTarget>
+  >,
+): StepEdge[] {
+  if (deadEdges.length <= 1) return deadEdges;
+  const directTargets = new Set<Step<string>>();
+  const tainted = new Set<Step<string>>();
+  const queue: Step<string>[] = [];
+  for (const { to } of deadEdges) {
+    directTargets.add(to);
+    if (!tainted.has(to)) {
+      tainted.add(to);
+      queue.push(to);
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i];
+    const entry = sim.simEntries.get(cur);
+    if (entry) {
+      for (const dep of entry.deps) {
+        if (!tainted.has(dep)) {
+          tainted.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    const fired = firedCondEdges.get(cur);
+    if (fired) {
+      for (const dep of fired.keys()) {
+        if (!tainted.has(dep)) {
+          tainted.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+  }
+  const untainted = deadEdges.filter(({ from }) => !tainted.has(from));
+  if (untainted.length > 0) return untainted;
+  const directUntainted = deadEdges.filter(({ from }) =>
+    !directTargets.has(from)
+  );
+  return directUntainted.length > 0 ? directUntainted : deadEdges;
+}
+
+function buildSimAdjacency(
+  sim: DependsOnSim,
+  firedCondEdges: ReadonlyMap<
+    Step<string>,
+    ReadonlyMap<Step<string>, FiredSimTarget>
+  >,
+  scope: ReadonlySet<Step<string>>,
+): {
+  fwdAdj: Map<Step<string>, Set<Step<string>>>;
+  revAdj: Map<Step<string>, Set<Step<string>>>;
+} {
+  const fwdAdj = new Map<Step<string>, Set<Step<string>>>();
+  const revAdj = new Map<Step<string>, Set<Step<string>>>();
+  const addEdge = (u: Step<string>, v: Step<string>) => {
+    if (!scope.has(u) || !scope.has(v)) return;
+    let fwd = fwdAdj.get(u);
+    if (!fwd) {
+      fwd = new Set();
+      fwdAdj.set(u, fwd);
+    }
+    fwd.add(v);
+    let rev = revAdj.get(v);
+    if (!rev) {
+      rev = new Set();
+      revAdj.set(v, rev);
+    }
+    rev.add(u);
+  };
+  for (const [u, entry] of sim.simEntries) {
+    for (const dep of entry.deps) addEdge(u, dep);
+    for (const dep of sim.liveSourcesOf(u)) addEdge(u, dep);
+  }
+  for (const [u, byTo] of firedCondEdges) {
+    for (const v of byTo.keys()) addEdge(u, v);
+  }
+  return { fwdAdj, revAdj };
+}
+
+function reachableAvoiding(
+  start: Step<string>,
+  blocked: ReadonlySet<Step<string>>,
+  adj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): Set<Step<string>> {
+  const visited = new Set<Step<string>>();
+  if (blocked.has(start)) return visited;
+  visited.add(start);
+  const queue = [start];
+  for (let i = 0; i < queue.length; i++) {
+    const neighbors = adj.get(queue[i]);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (!blocked.has(next) && !visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return visited;
 }
 
 interface FiredSimTarget {
@@ -2657,8 +4304,10 @@ function canReachInSim(
   scope: ReadonlySet<Step<string>>,
   startFired: FiredSimTarget,
   forcedDropped?: ReadonlySet<Step<string>>,
+  excludedSteps?: ReadonlySet<Step<string>>,
 ): boolean {
   if (start === target) return true;
+  if (excludedSteps?.has(start)) return false;
   const visited = new Set<Step<string>>();
   const nodeQueue: Step<string>[] = [];
   const seenIncoming = new Map<
@@ -2802,7 +4451,9 @@ function canReachInSim(
     dep: Step<string>,
     relativeCond?: ConditionLike,
   ): boolean => {
-    if (!scope.has(owner) || !scope.has(dep)) return false;
+    if (!scope.has(owner) || !scope.has(dep) || excludedSteps?.has(owner)) {
+      return false;
+    }
     if (visitNode(dep)) return true;
     let byDep = extraDeps.get(owner);
     if (!byDep) {
@@ -2881,6 +4532,7 @@ function canReachInSim(
           : undefined;
         for (const dep of item.dependencies) {
           for (const s of contributed) {
+            if (excludedSteps?.has(s)) continue;
             if (walkDep(dep, s, undefined, subCtx).reached) {
               return { reached: true, contributed };
             }
@@ -2898,15 +4550,17 @@ function canReachInSim(
       if (nextCtx != null && deliverContext(depStep, toCondition(nextCtx))) {
         return { reached: true, contributed: [depStep] };
       }
-      const subCtx = nextCtx != null
-        ? combineAndConditions(
-          propagatableCondition(nextCtx),
-          propagatableConfigIf(depStep),
-        )
-        : undefined;
-      for (const dep of item.dependencies) {
-        if (walkDep(dep, depStep, undefined, subCtx).reached) {
-          return { reached: true, contributed: [depStep] };
+      if (!excludedSteps?.has(depStep)) {
+        const subCtx = nextCtx != null
+          ? combineAndConditions(
+            propagatableCondition(nextCtx),
+            propagatableConfigIf(depStep),
+          )
+          : undefined;
+        for (const dep of item.dependencies) {
+          if (walkDep(dep, depStep, undefined, subCtx).reached) {
+            return { reached: true, contributed: [depStep] };
+          }
         }
       }
       return { reached: false, contributed: [depStep] };
@@ -2956,6 +4610,7 @@ function canReachInSim(
   while (nodeIdx < nodeQueue.length || ctxIdx < contextQueue.length) {
     while (nodeIdx < nodeQueue.length) {
       const cur = nodeQueue[nodeIdx++];
+      if (excludedSteps?.has(cur)) continue;
       const entry = sim.simEntries.get(cur);
       if (entry) {
         for (const dep of entry.deps) {
@@ -2974,6 +4629,7 @@ function canReachInSim(
     }
     while (ctxIdx < contextQueue.length) {
       const { step, branch } = contextQueue[ctxIdx++];
+      if (excludedSteps?.has(step)) continue;
       const simEntry = sim.simEntries.get(step);
       let effective: Condition | undefined;
       if (simEntry) {
@@ -2985,16 +4641,24 @@ function canReachInSim(
         const combined = combineAndConditions(branch, step.config.if);
         effective = combined != null ? toCondition(combined) : undefined;
       }
-      if (
-        effective != null &&
-        !isAlwaysFalse(effective) &&
-        !isAlwaysTrue(effective)
-      ) {
+      const propagateEffectiveSources = (
+        eff: Condition | undefined,
+        onlyFrom?: ReadonlySet<ExpressionSource>,
+      ): boolean => {
+        if (eff == null || isAlwaysFalse(eff) || isAlwaysTrue(eff)) {
+          return false;
+        }
         let depCtx: Condition | undefined;
-        for (const s of effective.sources) {
+        for (const s of eff.sources) {
           if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
           const srcStep = stepOfSource(s);
-          depCtx ??= toCondition(propagatableCondition(effective)!);
+          if (
+            onlyFrom &&
+            (!onlyFrom.has(s) || sim.isPreservedExcluded(step, srcStep))
+          ) {
+            continue;
+          }
+          depCtx ??= toCondition(propagatableCondition(eff)!);
           const targetCond = s instanceof StepRef && s.condition != null
             ? toCondition(combineAndConditions(depCtx, s.condition)!)
             : depCtx;
@@ -3003,6 +4667,7 @@ function canReachInSim(
           if (
             s instanceof StepRef &&
             s.dependencies.length > 0 &&
+            !excludedSteps?.has(srcStep) &&
             !isDeadStepRef(s, forcedDropped)
           ) {
             const refDepCtx = combineAndConditions(
@@ -3015,6 +4680,24 @@ function canReachInSim(
               }
             }
           }
+        }
+        return false;
+      };
+      if (propagateEffectiveSources(effective)) return true;
+      // preserve StepRef.if step-output contexts on `branch` against Phase-2
+      // widening already present in `simEntry`
+      if (
+        simEntry &&
+        !simEntry.hasUnconditionalContext &&
+        hasLiveStepSource(branch, forcedDropped)
+      ) {
+        const basePhase1 = sim.phase1ContextsOf(step);
+        const preservedEff = effectiveConditionOf(step, {
+          ...simEntry,
+          contexts: basePhase1 ? [...basePhase1, branch] : [branch],
+        });
+        if (propagateEffectiveSources(preservedEff, branch.sources)) {
+          return true;
         }
       }
       if (simEntry) {
@@ -3040,38 +4723,6 @@ function canReachInSim(
     }
   }
   return false;
-}
-
-/**
- * Runs full context simulation (both `dependsOn` forwarding and live
- * condition-source propagation) across `scope` without mutating `graph`.
- * When `excludedStep` is provided, outgoing propagation (both `dependsOn`
- * forwarding and condition-source edges) from `excludedStep` is suppressed so
- * it cannot self-widen itself around a cycle.
- */
-function simulateFullScc(
-  scope: ReadonlySet<Step<string>>,
-  graph: Map<Step<string>, GraphEntry>,
-  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
-  excludedStep?: Step<string>,
-  forcedDropped?: ReadonlySet<Step<string>>,
-): {
-  simEntries: Map<Step<string>, GraphEntry>;
-  liveRefDeps: Map<Step<string>, Set<Step<string>>>;
-} {
-  const sim = createDependsOnSim(
-    scope,
-    graph,
-    propagatedToNode,
-    excludedStep,
-    forcedDropped,
-  );
-  sim.drainDependsOn();
-  runFullSccRounds(scope, sim, excludedStep, forcedDropped);
-  return {
-    simEntries: sim.simEntries,
-    liveRefDeps: collectLiveSimRefDeps(sim, scope, forcedDropped),
-  };
 }
 
 function collectLiveSimRefDeps(
@@ -3171,15 +4822,39 @@ function collectLiveSimRefDeps(
   return result;
 }
 
+interface PreservedContextEntry {
+  cond: Condition;
+  senders: Map<Step<string>, Map<string, Condition>>;
+}
+
 interface DependsOnSim {
   simEntries: Map<Step<string>, GraphEntry>;
   activatedRefDeps: Map<Step<string>, Set<Step<string>>>;
-  setPreventCycleContextAbsorption: (enabled: boolean) => void;
+  setPreventCycleContextAbsorption: (
+    enabled: boolean,
+    excludedPreservedEdges?: ReadonlyMap<
+      Step<string>,
+      ReadonlySet<Step<string>>
+    >,
+  ) => void;
+  preservedEntriesOf: (
+    step: Step<string>,
+  ) => ReadonlyMap<string, PreservedContextEntry> | undefined;
+  phase1ContextsOf: (
+    step: Step<string>,
+  ) => readonly ConditionLike[] | undefined;
+  isPreservedExcluded: (step: Step<string>, target: Step<string>) => boolean;
   liveStepSourcesWithContext: (
     step: Step<string>,
   ) => { source: StepSource; depContext: Condition }[];
   liveSourcesOf: (step: Step<string>) => Set<Step<string>>;
-  applyBranch: (target: Step<string>, cond: Condition) => boolean;
+  applyBranch: (
+    target: Step<string>,
+    cond: Condition,
+    sender?: Step<string>,
+    senderNeed?: Condition,
+    edgeCond?: ConditionLike,
+  ) => boolean;
   addSimEdge: (
     owner: Step<string>,
     dep: Step<string>,
@@ -3191,7 +4866,7 @@ interface DependsOnSim {
 function runFullSccRounds(
   scope: ReadonlySet<Step<string>>,
   sim: DependsOnSim,
-  excludedStep?: Step<string>,
+  excludedSteps?: ReadonlySet<Step<string>>,
   forcedDropped?: ReadonlySet<Step<string>>,
   excludedCondEdges?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
 ): Map<Step<string>, Map<Step<string>, FiredSimTarget>> {
@@ -3201,20 +4876,26 @@ function runFullSccRounds(
   >();
   for (let round = 0; round < scope.size; round++) {
     const toApply: {
+      sender: Step<string>;
       target: Step<string>;
       cond: Condition;
+      senderNeed: Condition;
+      edgeCond?: ConditionLike;
       ref?: StepRef<string>;
     }[] = [];
     for (const step of sim.simEntries.keys()) {
-      if (step === excludedStep) continue;
+      if (excludedSteps?.has(step)) continue;
       const excluded = excludedCondEdges?.get(step);
       for (
         const { source, depContext } of sim.liveStepSourcesWithContext(step)
       ) {
         const srcStep = stepOfSource(source);
         if (!scope.has(srcStep) || excluded?.has(srcStep)) continue;
-        const targetCond = source instanceof StepRef && source.condition != null
-          ? toCondition(combineAndConditions(depContext, source.condition)!)
+        const edgeCond = source instanceof StepRef
+          ? source.condition
+          : undefined;
+        const targetCond = edgeCond != null
+          ? toCondition(combineAndConditions(depContext, edgeCond)!)
           : depContext;
         if (isDeadCondition(targetCond)) continue;
         let byTo = firedCondEdges.get(step);
@@ -3248,21 +4929,24 @@ function runFullSccRounds(
           );
         }
         toApply.push({
+          sender: step,
           target: srcStep,
           cond: targetCond,
+          senderNeed: depContext,
+          edgeCond,
           ref: source instanceof StepRef ? source : undefined,
         });
       }
     }
 
     let changed = false;
-    for (const { target, cond } of toApply) {
-      if (sim.applyBranch(target, cond)) {
+    for (const { sender, target, cond, senderNeed, edgeCond } of toApply) {
+      if (sim.applyBranch(target, cond, sender, senderNeed, edgeCond)) {
         changed = true;
       }
     }
     for (const { target, cond, ref } of toApply) {
-      if (ref && ref.dependencies.length > 0 && target !== excludedStep) {
+      if (ref && ref.dependencies.length > 0 && !excludedSteps?.has(target)) {
         const refDepCtx = combineAndConditions(
           propagatableCondition(cond),
           propagatableConfigIf(target),
@@ -3275,7 +4959,7 @@ function runFullSccRounds(
               sim,
               scope,
               forcedDropped,
-              excludedStep,
+              excludedSteps,
               undefined,
               refDepCtx,
             )
@@ -3298,16 +4982,24 @@ function registerSimDepTree(
   sim: DependsOnSim,
   scope: ReadonlySet<Step<string>>,
   forcedDropped?: ReadonlySet<Step<string>>,
-  excludedStep?: Step<string>,
+  excludedSteps?: ReadonlySet<Step<string>>,
   relativeCond?: ConditionLike,
   directCtx?: ConditionLike,
 ): boolean {
   let changed = false;
+  const toPropagatable = (
+    c: ConditionLike | undefined,
+  ): Condition | undefined => {
+    if (c == null || isDeadCondition(c)) return undefined;
+    const p = propagatableCondition(c);
+    return p != null && !isDeadCondition(p) ? toCondition(p) : undefined;
+  };
   const walk = (
     rawItem: StepLike,
     parent: Step<string>,
     relCond?: ConditionLike,
     ctx?: ConditionLike,
+    parentNeed?: Condition,
   ): Step<string>[] => {
     const item = normalizeStepLike(rawItem);
     if (item instanceof StepRef) {
@@ -3319,7 +5011,9 @@ function registerSimDepTree(
       if (item.step.children.length > 0) {
         const contributed: Step<string>[] = [];
         for (const child of item.step.children) {
-          contributed.push(...walk(child, parent, nextRel, nextCtx));
+          contributed.push(
+            ...walk(child, parent, nextRel, nextCtx, parentNeed),
+          );
         }
         const subCtx = nextCtx != null
           ? propagatableRunCondition(
@@ -3328,10 +5022,11 @@ function registerSimDepTree(
             propagatableCondition(nextCtx),
           )
           : undefined;
+        const subNeed = toPropagatable(subCtx);
         for (const dep of item.dependencies) {
           for (const s of contributed) {
-            if (s === excludedStep) continue;
-            walk(dep, s, undefined, subCtx);
+            if (excludedSteps?.has(s)) continue;
+            walk(dep, s, undefined, subCtx, subNeed);
           }
         }
         return contributed;
@@ -3342,20 +5037,27 @@ function registerSimDepTree(
         if (sim.addSimEdge(parent, target, nextRel)) changed = true;
         if (
           nextCtx != null &&
-          sim.applyBranch(target, toCondition(nextCtx))
+          sim.applyBranch(
+            target,
+            toCondition(nextCtx),
+            parent,
+            parentNeed,
+            nextRel,
+          )
         ) {
           changed = true;
         }
       }
-      if (target !== excludedStep) {
+      if (!excludedSteps?.has(target)) {
         const subCtx = nextCtx != null
           ? combineAndConditions(
             propagatableCondition(nextCtx),
             propagatableConfigIf(target),
           )
           : undefined;
+        const subNeed = toPropagatable(subCtx);
         for (const dep of item.dependencies) {
-          walk(dep, target, undefined, subCtx);
+          walk(dep, target, undefined, subCtx, subNeed);
         }
       }
       return [target];
@@ -3363,21 +5065,24 @@ function registerSimDepTree(
     if (item.children.length > 0) {
       const contributed: Step<string>[] = [];
       for (const child of item.children) {
-        contributed.push(...walk(child, parent, relCond, ctx));
+        contributed.push(...walk(child, parent, relCond, ctx, parentNeed));
       }
       return contributed;
     }
     if (forcedDropped?.has(item) || isDeadCondition(item.config.if)) return [];
     if (scope.has(item)) {
       if (sim.addSimEdge(parent, item, relCond)) changed = true;
-      if (ctx != null && sim.applyBranch(item, toCondition(ctx))) {
+      if (
+        ctx != null &&
+        sim.applyBranch(item, toCondition(ctx), parent, parentNeed, relCond)
+      ) {
         changed = true;
       }
     }
     return [item];
   };
 
-  walk(rawDep, owner, relativeCond, directCtx);
+  walk(rawDep, owner, relativeCond, directCtx, toPropagatable(directCtx));
   return changed;
 }
 
@@ -3409,52 +5114,184 @@ function createDependsOnSim(
   scope: ReadonlySet<Step<string>>,
   graph: Map<Step<string>, GraphEntry>,
   propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
-  excludedStep?: Step<string>,
+  excludedSteps?: ReadonlySet<Step<string>>,
   forcedDropped?: ReadonlySet<Step<string>>,
+  directSeed?: DirectSeedConfig,
 ): DependsOnSim {
   const simEntries = new Map<Step<string>, GraphEntry>();
   const activatedRefDeps = new Map<Step<string>, Set<Step<string>>>();
   const allPropagated = new Map<Step<string>, Condition[]>();
+  const unconditionalDirty = new Set<Step<string>>();
   const dirty = new Set<Step<string>>();
   const seenBranches = new Map<Step<string>, Map<string, Condition>>();
   let preventCycleContextAbsorption = false;
+  let excludedPreserved:
+    | ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>
+    | undefined;
+  const phase1Contexts = new Map<Step<string>, ConditionLike[]>();
   const preservedStepContexts = new Map<
     Step<string>,
-    Map<string, Condition>
+    Map<string, PreservedContextEntry>
   >();
 
-  for (const step of scope) {
-    const entry = graph.get(step);
-    if (!entry) continue;
-    simEntries.set(step, {
-      deps: new Set(entry.deps),
-      depEdgeConditions: cloneDepEdgeConditions(entry.depEdgeConditions),
-      afterDeps: new Set(),
-      contexts: [...entry.contexts],
-      hasUnconditionalContext: entry.hasUnconditionalContext,
-    });
-    const extra = propagatedToNode.get(step);
-    if (extra && extra.length > 0) {
-      allPropagated.set(step, [...extra]);
-      if (step !== excludedStep) dirty.add(step);
+  const filterDepEdges = (
+    entry: GraphEntry,
+    sharedRoots: ReadonlySet<Step<string>>,
+  ): {
+    deps: Set<Step<string>>;
+    depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
+  } => {
+    const deps = new Set<Step<string>>();
+    const depEdgeConditions = new Map<Step<string>, ConditionLike[] | null>();
+    for (const dep of entry.deps) {
+      const rootEntries = entry.depEdgeEntries?.get(dep);
+      if (rootEntries && rootEntries.length > 0) {
+        const kept = rootEntries.filter((re) => {
+          for (const r of re.roots) {
+            if (sharedRoots.has(r)) return false;
+          }
+          return true;
+        });
+        if (kept.length === 0) continue;
+        deps.add(dep);
+        if (kept.some((re) => re.conds === null)) {
+          depEdgeConditions.set(dep, null);
+        } else {
+          const merged: ConditionLike[] = [];
+          const byExpr = new Map<string, number>();
+          for (const re of kept) {
+            for (const c of re.conds!) {
+              const cond = toCondition(c);
+              const expr = cond.toExpression();
+              const idx = byExpr.get(expr);
+              if (idx !== undefined) {
+                merged[idx] = mergeDuplicateSources(
+                  toCondition(merged[idx]),
+                  cond,
+                );
+              } else {
+                byExpr.set(expr, merged.length);
+                merged.push(c);
+              }
+            }
+          }
+          depEdgeConditions.set(dep, merged);
+        }
+        continue;
+      }
+      deps.add(dep);
+      const conds = entry.depEdgeConditions.get(dep);
+      if (conds !== undefined) {
+        depEdgeConditions.set(dep, conds === null ? null : [...conds]);
+      }
+    }
+    return { deps, depEdgeConditions };
+  };
+
+  if (directSeed) {
+    for (const step of scope) {
+      if (step !== directSeed.keepFrom && excludedSteps?.has(step)) continue;
+      const entry = graph.get(step);
+      if (!entry?.directContexts || entry.directContexts.length === 0) continue;
+      const kept = entry.directContexts.filter((dc) => {
+        for (const r of dc.roots) {
+          if (directSeed.sharedRoots.has(r)) return false;
+        }
+        return true;
+      });
+      if (kept.length === 0) continue;
+      const { deps, depEdgeConditions } = filterDepEdges(
+        entry,
+        directSeed.sharedRoots,
+      );
+      const hasUncond = kept.some((dc) => dc.cond == null);
+      if (hasUncond) {
+        simEntries.set(step, {
+          deps,
+          depEdgeConditions,
+          afterDeps: new Set(),
+          contexts: [],
+          hasUnconditionalContext: true,
+        });
+        if (!excludedSteps?.has(step)) {
+          unconditionalDirty.add(step);
+          dirty.add(step);
+        }
+      } else {
+        const ctxs = kept.map((dc) => toCondition(dc.cond!));
+        simEntries.set(step, {
+          deps,
+          depEdgeConditions,
+          afterDeps: new Set(),
+          contexts: [...ctxs],
+        });
+        if (!excludedSteps?.has(step)) {
+          const prop: Condition[] = [];
+          for (const ctx of ctxs) {
+            for (const branch of splitPropagatedOrBranches(ctx)) {
+              prop.push(branch);
+            }
+          }
+          if (prop.length > 0) {
+            allPropagated.set(step, prop);
+            dirty.add(step);
+          }
+        }
+      }
+    }
+  } else {
+    for (const step of scope) {
+      const entry = graph.get(step);
+      if (!entry) continue;
+      simEntries.set(step, {
+        deps: new Set(entry.deps),
+        depEdgeConditions: cloneDepEdgeConditions(entry.depEdgeConditions),
+        afterDeps: new Set(),
+        contexts: [...entry.contexts],
+        hasUnconditionalContext: entry.hasUnconditionalContext,
+      });
+      const extra = propagatedToNode.get(step);
+      if (extra && extra.length > 0) {
+        allPropagated.set(step, [...extra]);
+        if (!excludedSteps?.has(step)) dirty.add(step);
+      }
     }
   }
 
   const ensureSimEntry = (step: Step<string>): GraphEntry => {
     let entry = simEntries.get(step);
     if (!entry) {
-      entry = {
-        deps: new Set(),
-        depEdgeConditions: new Map(),
-        afterDeps: new Set(),
-        contexts: [],
-      };
+      const base = directSeed ? graph.get(step) : undefined;
+      if (base && directSeed) {
+        const { deps, depEdgeConditions } = filterDepEdges(
+          base,
+          directSeed.sharedRoots,
+        );
+        entry = {
+          deps,
+          depEdgeConditions,
+          afterDeps: new Set(),
+          contexts: [],
+        };
+      } else {
+        entry = {
+          deps: new Set(),
+          depEdgeConditions: new Map(),
+          afterDeps: new Set(),
+          contexts: [],
+        };
+      }
       simEntries.set(step, entry);
     }
     return entry;
   };
 
-  const recordPreservedContext = (target: Step<string>, cond: Condition) => {
+  const recordPreservedContext = (
+    target: Step<string>,
+    cond: Condition,
+    sender?: Step<string>,
+    senderNeed?: Condition,
+  ) => {
     if (!hasLiveStepSource(cond, forcedDropped)) return;
     const expr = cond.toExpression();
     let preserved = preservedStepContexts.get(target);
@@ -3462,8 +5299,22 @@ function createDependsOnSim(
       preserved = new Map();
       preservedStepContexts.set(target, preserved);
     }
-    const prev = preserved.get(expr);
-    preserved.set(expr, prev ? mergeDuplicateSources(prev, cond) : cond);
+    let entry = preserved.get(expr);
+    if (entry) {
+      entry.cond = mergeDuplicateSources(entry.cond, cond);
+    } else {
+      entry = { cond, senders: new Map() };
+      preserved.set(expr, entry);
+    }
+    if (sender) {
+      let needs = entry.senders.get(sender);
+      if (!needs) {
+        needs = new Map();
+        entry.senders.set(sender, needs);
+      }
+      const need = senderNeed ?? cond;
+      needs.set(need.toExpression(), need);
+    }
   };
 
   const liveStepSourcesWithContext = (
@@ -3489,12 +5340,14 @@ function createDependsOnSim(
     }
     const preserved = preservedStepContexts.get(step);
     if (preserved && !entry.hasUnconditionalContext) {
-      for (const cond of preserved.values()) {
+      const baseCtxs = phase1Contexts.get(step);
+      const excludedForStep = excludedPreserved?.get(step);
+      for (const { cond } of preserved.values()) {
         const tempEntry: GraphEntry = {
           deps: entry.deps,
           depEdgeConditions: entry.depEdgeConditions,
           afterDeps: entry.afterDeps,
-          contexts: [cond],
+          contexts: baseCtxs ? [...baseCtxs, cond] : [cond],
         };
         const tempEff = effectiveConditionOf(step, tempEntry);
         if (
@@ -3509,7 +5362,8 @@ function createDependsOnSim(
           if (
             !isStepSource(source) ||
             !cond.sources.has(source) ||
-            isDeadStepSource(source, forcedDropped)
+            isDeadStepSource(source, forcedDropped) ||
+            excludedForStep?.has(stepOfSource(source))
           ) {
             continue;
           }
@@ -3571,7 +5425,7 @@ function createDependsOnSim(
     entry.deps.add(dep);
     if (
       edgeChanged &&
-      owner !== excludedStep &&
+      !excludedSteps?.has(owner) &&
       (allPropagated.get(owner)?.length ?? 0) > 0
     ) {
       dirty.add(owner);
@@ -3582,6 +5436,9 @@ function createDependsOnSim(
   const applyBranch = (
     target: Step<string>,
     cond: Condition,
+    sender?: Step<string>,
+    senderNeed?: Condition,
+    edgeCond?: ConditionLike,
   ): boolean => {
     if (!scope.has(target) || isDeadCondition(cond)) return false;
     const entry = ensureSimEntry(target);
@@ -3598,11 +5455,26 @@ function createDependsOnSim(
       const expr = branch.toExpression();
       const prev = seen.get(expr);
       const next = prev ? mergeDuplicateSources(prev, branch) : branch;
-      if (next === prev) continue;
+      if (next === prev) {
+        if (preventCycleContextAbsorption && sender) {
+          recordPreservedContext(
+            target,
+            next,
+            sender,
+            resolveBranchSenderNeed(next, senderNeed, edgeCond),
+          );
+        }
+        continue;
+      }
       seen.set(expr, next);
       applyContextCondition(entry, next);
-      if (preventCycleContextAbsorption && !graph.has(target)) {
-        recordPreservedContext(target, next);
+      if (preventCycleContextAbsorption) {
+        recordPreservedContext(
+          target,
+          next,
+          sender,
+          resolveBranchSenderNeed(next, senderNeed, edgeCond),
+        );
       }
       if (!targetExtra) {
         targetExtra = [];
@@ -3611,23 +5483,65 @@ function createDependsOnSim(
       targetExtra.push(next);
       added = true;
     }
-    if (added && target !== excludedStep) dirty.add(target);
+    if (added && !excludedSteps?.has(target)) dirty.add(target);
     return added;
+  };
+
+  const applyUnconditional = (target: Step<string>): boolean => {
+    if (!scope.has(target)) return false;
+    const entry = ensureSimEntry(target);
+    if (entry.hasUnconditionalContext) return false;
+    entry.hasUnconditionalContext = true;
+    entry.contexts = [];
+    if (!excludedSteps?.has(target)) {
+      unconditionalDirty.add(target);
+      dirty.add(target);
+    }
+    return true;
   };
 
   const forwardStep = (step: Step<string>): boolean => {
     const entry = simEntries.get(step);
+    const hadUncond = unconditionalDirty.delete(step);
     const extra = allPropagated.get(step);
     if (
-      !entry || !extra || extra.length === 0 || entry.deps.size === 0 ||
+      !entry ||
+      (!hadUncond && (!extra || extra.length === 0)) ||
+      entry.deps.size === 0 ||
       isDeadCondition(step.config.if)
     ) {
       return false;
     }
-    const mergedExtra = simplifyOrConditions(extra)!;
-    const branches = splitPropagatedOrBranches(mergedExtra);
     const cfgIf = propagatableConfigIf(step);
     let stepChanged = false;
+    if (hadUncond && entry.hasUnconditionalContext) {
+      for (const dep of entry.deps) {
+        if (!scope.has(dep)) continue;
+        const edgeConds = entry.depEdgeConditions.get(dep);
+        if (edgeConds == null) {
+          if (cfgIf == null) {
+            if (applyUnconditional(dep)) stepChanged = true;
+          } else {
+            const cond = toCondition(cfgIf);
+            if (applyBranch(dep, cond, step, cond)) stepChanged = true;
+          }
+        } else {
+          const baseCond = cfgIf != null ? toCondition(cfgIf) : undefined;
+          for (const edgeCond of edgeConds) {
+            const childCtx = combineAndConditions(cfgIf, edgeCond);
+            if (
+              childCtx != null &&
+              applyBranch(dep, toCondition(childCtx), step, baseCond, edgeCond)
+            ) {
+              stepChanged = true;
+            }
+          }
+        }
+      }
+    }
+    if (!extra || extra.length === 0) return stepChanged;
+    const mergedExtra = simplifyOrConditions(extra)!;
+    const branches = splitPropagatedOrBranches(mergedExtra);
     for (const dep of entry.deps) {
       if (!scope.has(dep)) continue;
       const edgeConds = entry.depEdgeConditions.get(dep);
@@ -3636,8 +5550,9 @@ function createDependsOnSim(
           propagatableCondition(branch),
           cfgIf,
         );
+        const baseCond = baseCtx != null ? toCondition(baseCtx) : undefined;
         if (edgeConds == null) {
-          if (baseCtx != null && applyBranch(dep, toCondition(baseCtx))) {
+          if (baseCond != null && applyBranch(dep, baseCond, step, baseCond)) {
             stepChanged = true;
           }
         } else {
@@ -3645,7 +5560,7 @@ function createDependsOnSim(
             const childCtx = combineAndConditions(baseCtx, edgeCond);
             if (
               childCtx != null &&
-              applyBranch(dep, toCondition(childCtx))
+              applyBranch(dep, toCondition(childCtx), step, baseCond, edgeCond)
             ) {
               stepChanged = true;
             }
@@ -3721,10 +5636,27 @@ function createDependsOnSim(
   return {
     simEntries,
     activatedRefDeps,
-    setPreventCycleContextAbsorption: (enabled: boolean) => {
+    setPreventCycleContextAbsorption: (
+      enabled: boolean,
+      excludedPreservedEdges?: ReadonlyMap<
+        Step<string>,
+        ReadonlySet<Step<string>>
+      >,
+    ) => {
       preventCycleContextAbsorption = enabled;
-      if (enabled) preservedStepContexts.clear();
+      excludedPreserved = enabled ? excludedPreservedEdges : undefined;
+      if (enabled) {
+        preservedStepContexts.clear();
+        phase1Contexts.clear();
+        for (const [step, entry] of simEntries) {
+          phase1Contexts.set(step, [...entry.contexts]);
+        }
+      }
     },
+    preservedEntriesOf: (step: Step<string>) => preservedStepContexts.get(step),
+    phase1ContextsOf: (step: Step<string>) => phase1Contexts.get(step),
+    isPreservedExcluded: (step: Step<string>, target: Step<string>) =>
+      excludedPreserved?.get(step)?.has(target) ?? false,
     liveStepSourcesWithContext,
     liveSourcesOf,
     applyBranch,
@@ -3768,12 +5700,32 @@ function cloneGraph(
 ): Map<Step<string>, GraphEntry> {
   const copy = new Map<Step<string>, GraphEntry>();
   for (const [step, entry] of graph) {
+    let depEdgeEntries: Map<Step<string>, DepEdgeRootEntry[]> | undefined;
+    if (entry.depEdgeEntries) {
+      depEdgeEntries = new Map();
+      for (const [dep, list] of entry.depEdgeEntries) {
+        depEdgeEntries.set(
+          dep,
+          list.map((re) => ({
+            conds: re.conds === null ? null : [...re.conds],
+            roots: new Set(re.roots),
+          })),
+        );
+      }
+    }
     copy.set(step, {
       deps: new Set(entry.deps),
       depEdgeConditions: cloneDepEdgeConditions(entry.depEdgeConditions),
+      depEdgeEntries,
       afterDeps: new Set(entry.afterDeps),
       contexts: [...entry.contexts],
       hasUnconditionalContext: entry.hasUnconditionalContext,
+      directContexts: entry.directContexts
+        ? entry.directContexts.map((dc) => ({
+          cond: dc.cond,
+          roots: new Set(dc.roots),
+        }))
+        : undefined,
     });
   }
   return copy;
