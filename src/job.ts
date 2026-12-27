@@ -18,7 +18,7 @@ import {
   matrixDefOf,
   type MatrixWithExprs,
 } from "./matrix.ts";
-import type { Permissions } from "./permissions.ts";
+import { type Permissions, serializePermissions } from "./permissions.ts";
 import {
   type ConditionLike,
   type ConfigValue,
@@ -897,7 +897,7 @@ export class Job implements ExpressionSource {
     if ("uses" in config) {
       // reusable workflow job
       if (config.permissions != null) {
-        result.permissions = config.permissions;
+        result.permissions = serializePermissions(config.permissions);
       }
 
       if (config.concurrency != null) {
@@ -939,7 +939,7 @@ export class Job implements ExpressionSource {
     }
 
     if (config.permissions != null) {
-      result.permissions = config.permissions;
+      result.permissions = serializePermissions(config.permissions);
     }
 
     if (config.environment != null) {

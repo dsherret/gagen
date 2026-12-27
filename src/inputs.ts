@@ -40,7 +40,7 @@ export class WorkflowDispatchInputs<_K extends string> {
 
   /** Serializes the input definitions to their YAML form. */
   [internal.toYaml](): Record<string, unknown> {
-    return { ...this.#defs };
+    return serializeInputDefs(this.#defs);
   }
 }
 
@@ -59,7 +59,7 @@ export class WorkflowCallInputs<_K extends string> {
 
   /** Serializes the input definitions to their YAML form. */
   [internal.toYaml](): Record<string, unknown> {
-    return { ...this.#defs };
+    return serializeInputDefs(this.#defs);
   }
 }
 
@@ -111,4 +111,18 @@ export function exposeInputExpressions(
       propertyAccess("inputs", name),
     );
   }
+}
+
+function serializeInputDefs(
+  defs: Record<string, object>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [name, def] of Object.entries(defs)) {
+    const serialized: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(def)) {
+      if (value !== undefined) serialized[key] = value;
+    }
+    result[name] = serialized;
+  }
+  return result;
 }
