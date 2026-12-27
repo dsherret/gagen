@@ -298,6 +298,8 @@ Options:
   -h, --help       show this help text`;
 }
 
-if (import.meta.main) {
+// npm invokes src/bin.ts directly; short-circuit before import.meta.main so
+// dnt's Node ponyfill is not called when process.argv[1] is undefined
+if ("Deno" in globalThis && import.meta.main) {
   await runCli();
 }
