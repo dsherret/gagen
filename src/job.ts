@@ -707,14 +707,17 @@ function flattenStepLike(
         contributed.every(({ step: s }) =>
           hooks.shouldSkipWiden!(s, depAncestors)
         );
-      if (!skipCompositeDeps) {
+      if (item.dependencies.length > 0 && !skipCompositeDeps) {
         let childAncestors: Set<Step<string>> | undefined;
         if (hooks?.shouldSkipWiden) {
           childAncestors = new Set(depAncestors);
           for (const { step: s } of contributed) childAncestors.add(s);
         }
-        const compRoots = rootSteps ??
-          new Set(contributed.map(({ step: s }) => s));
+        // for a top-level composite (`rootSteps == null`), flatten each dep
+        // once under `compositeDepsCtx` with an empty root set, then attribute
+        // nested `depEdgeEntries` only to siblings whose own context keeps the
+        // nested dep live (with a conjunctive fallback if no sibling did)
+        const aggregateRoots = rootSteps ?? new Set<Step<string>>();
         for (const dep of item.dependencies) {
           const depSteps = flattenStepLike(
             dep,
@@ -730,15 +733,69 @@ function flattenStepLike(
             undefined,
             hooks,
             childAncestors,
-            compRoots,
+            aggregateRoots,
           );
           for (const { step: s } of contributed) {
             const entry = graph.get(s)!;
-            const ownerRoots = rootSteps ?? new Set([s]);
             for (const { step: ds, relativeCond } of depSteps) {
               recordDepEdge(entry, ds, relativeCond);
-              recordDepEdgeEntry(entry, ds, relativeCond, ownerRoots);
+              if (rootSteps != null) {
+                recordDepEdgeEntry(entry, ds, relativeCond, rootSteps);
+              }
               hooks?.onDepEdge?.(s, ds);
+            }
+          }
+          if (rootSteps == null && contributed.length > 0) {
+            const conjunctiveRoots = new Set<Step<string>>();
+            for (const { step: s, relativeCond } of contributed) {
+              conjunctiveRoots.add(s);
+              const childDepCtx = combineAndConditions(
+                propagatableCondition(relativeCond),
+                propagatableConfigIf(s),
+              );
+              if (isContradictoryCondition(childDepCtx)) continue;
+              const sRoots = new Set<Step<string>>([s]);
+              const sEntry = graph.get(s)!;
+              const childDepContribs = recordDepTreeRootEntries(
+                dep,
+                childDepCtx,
+                undefined,
+                sRoots,
+                graph,
+                forcedDropped,
+              );
+              for (
+                const { step: ds, relativeCond: depRelCond } of childDepContribs
+              ) {
+                if (sEntry.deps.has(ds)) {
+                  recordDepEdgeEntry(sEntry, ds, depRelCond, sRoots);
+                }
+              }
+            }
+            recordDepTreeRootEntries(
+              dep,
+              compositeDepsCtx,
+              undefined,
+              conjunctiveRoots,
+              graph,
+              forcedDropped,
+              true,
+            );
+            for (const { step: s } of contributed) {
+              const sEntry = graph.get(s)!;
+              for (const { step: ds, relativeCond } of depSteps) {
+                if (
+                  sEntry.deps.has(ds) &&
+                  !(sEntry.depEdgeEntries?.get(ds)?.length)
+                ) {
+                  recordDepEdgeEntry(
+                    sEntry,
+                    ds,
+                    relativeCond,
+                    conjunctiveRoots,
+                  );
+                }
+              }
             }
           }
         }
@@ -903,6 +960,148 @@ function flattenDep(
     recordDepEdgeEntry(ownerEntry, step, relativeCond, rootSteps);
     hooks?.onDepEdge?.(ownerStep, step);
   }
+}
+
+/**
+ * Walks a dependency subtree under `ctx` without mutating `contexts` or `deps`,
+ * recording `depEdgeEntries` under `roots` for every live nested edge already
+ * present in `graph`. When `onlyIfMissing` is true, records only on edges that
+ * currently have no `depEdgeEntries`.
+ */
+function recordDepTreeRootEntries(
+  rawItem: StepLike,
+  ctx: ConditionLike | undefined,
+  relCond: ConditionLike | undefined,
+  roots: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+  onlyIfMissing = false,
+): FlattenedContribution[] {
+  const isSkipped = onlyIfMissing ? isDeadCondition : isContradictoryCondition;
+  const recordIfLive = (
+    ownerEntry: GraphEntry,
+    dep: Step<string>,
+    relativeCond: ConditionLike | undefined,
+  ) => {
+    if (
+      ownerEntry.deps.has(dep) &&
+      (!onlyIfMissing || !(ownerEntry.depEdgeEntries?.get(dep)?.length))
+    ) {
+      recordDepEdgeEntry(ownerEntry, dep, relativeCond, roots);
+    }
+  };
+  const item = normalizeStepLike(rawItem);
+  if (item instanceof StepRef) {
+    const nextCtx = combineAndConditions(ctx, item.condition);
+    const nextRel = combineAndConditions(relCond, item.condition);
+    if (item.step.children.length > 0) {
+      const contributed: FlattenedContribution[] = [];
+      for (const child of item.step.children) {
+        contributed.push(
+          ...recordDepTreeRootEntries(
+            child,
+            nextCtx,
+            nextRel,
+            roots,
+            graph,
+            forcedDropped,
+            onlyIfMissing,
+          ),
+        );
+      }
+      if (contributed.length > 0 && item.dependencies.length > 0) {
+        const depBaseCtx = propagatableCondition(nextCtx);
+        const compCtx = propagatableRunCondition(
+          item.step,
+          forcedDropped,
+          depBaseCtx,
+        );
+        if (!isSkipped(compCtx)) {
+          for (const dep of item.dependencies) {
+            const depContribs = recordDepTreeRootEntries(
+              dep,
+              compCtx,
+              undefined,
+              roots,
+              graph,
+              forcedDropped,
+              onlyIfMissing,
+            );
+            for (const { step: s } of contributed) {
+              const sEntry = graph.get(s);
+              if (!sEntry) continue;
+              for (const { step: ds, relativeCond } of depContribs) {
+                recordIfLive(sEntry, ds, relativeCond);
+              }
+            }
+          }
+        }
+      }
+      return contributed;
+    }
+    const effCtx = forcedDropped?.has(item.step)
+      ? conditions.isFalse()
+      : nextCtx;
+    if (
+      isSkipped(effCtx) ||
+      isSkipped(item.step.config.if) ||
+      isSkipped(
+        combineAndConditions(effCtx, item.step.config.if),
+      )
+    ) {
+      return [];
+    }
+    const targetEntry = graph.get(item.step);
+    if (targetEntry && item.dependencies.length > 0) {
+      const depCtx = combineAndConditions(
+        propagatableCondition(effCtx),
+        propagatableConfigIf(item.step),
+      );
+      if (!isSkipped(depCtx)) {
+        for (const dep of item.dependencies) {
+          const depContribs = recordDepTreeRootEntries(
+            dep,
+            depCtx,
+            undefined,
+            roots,
+            graph,
+            forcedDropped,
+            onlyIfMissing,
+          );
+          for (const { step: ds, relativeCond } of depContribs) {
+            recordIfLive(targetEntry, ds, relativeCond);
+          }
+        }
+      }
+    }
+    return [{ step: item.step, relativeCond: nextRel }];
+  }
+  if (item.children.length > 0) {
+    const contributed: FlattenedContribution[] = [];
+    for (const child of item.children) {
+      contributed.push(
+        ...recordDepTreeRootEntries(
+          child,
+          ctx,
+          relCond,
+          roots,
+          graph,
+          forcedDropped,
+          onlyIfMissing,
+        ),
+      );
+    }
+    return contributed;
+  }
+  const effCtx = forcedDropped?.has(item) ? conditions.isFalse() : ctx;
+  if (
+    isSkipped(effCtx) ||
+    isSkipped(item.config.if) ||
+    isSkipped(combineAndConditions(effCtx, item.config.if))
+  ) {
+    return [];
+  }
+  return [{ step: item, relativeCond: relCond }];
 }
 
 interface StepEdge {
@@ -1776,111 +1975,6 @@ function runConditionSourceDeps(
                 }
               }
             }
-            const recordDepTreeRootEntries = (
-              rawItem: StepLike,
-              ctx: ConditionLike | undefined,
-              relCond: ConditionLike | undefined,
-              roots: ReadonlySet<Step<string>>,
-            ): FlattenedContribution[] => {
-              const item = normalizeStepLike(rawItem);
-              if (item instanceof StepRef) {
-                const nextCtx = combineAndConditions(ctx, item.condition);
-                const nextRel = combineAndConditions(relCond, item.condition);
-                if (item.step.children.length > 0) {
-                  const contributed: FlattenedContribution[] = [];
-                  for (const child of item.step.children) {
-                    contributed.push(
-                      ...recordDepTreeRootEntries(
-                        child,
-                        nextCtx,
-                        nextRel,
-                        roots,
-                      ),
-                    );
-                  }
-                  const depBaseCtx = contributed.length === 0
-                    ? conditions.isFalse()
-                    : propagatableCondition(nextCtx);
-                  const compCtx =
-                    contributed.length > 0 && item.dependencies.length > 0
-                      ? propagatableRunCondition(
-                        item.step,
-                        forcedDropped,
-                        depBaseCtx,
-                      )
-                      : depBaseCtx;
-                  for (const dep of item.dependencies) {
-                    const depContribs = recordDepTreeRootEntries(
-                      dep,
-                      compCtx,
-                      undefined,
-                      roots,
-                    );
-                    for (const { step: s } of contributed) {
-                      const sEntry = graph.get(s);
-                      if (!sEntry) continue;
-                      for (const { step: ds, relativeCond } of depContribs) {
-                        if (sEntry.deps.has(ds)) {
-                          recordDepEdgeEntry(sEntry, ds, relativeCond, roots);
-                        }
-                      }
-                    }
-                  }
-                  return contributed;
-                }
-                const effCtx = forcedDropped?.has(item.step)
-                  ? conditions.isFalse()
-                  : nextCtx;
-                if (
-                  isDeadCondition(effCtx) ||
-                  isDeadCondition(item.step.config.if)
-                ) {
-                  return [];
-                }
-                const targetEntry = graph.get(item.step);
-                if (targetEntry && item.dependencies.length > 0) {
-                  const depCtx = combineAndConditions(
-                    propagatableCondition(effCtx),
-                    propagatableConfigIf(item.step),
-                  );
-                  for (const dep of item.dependencies) {
-                    const depContribs = recordDepTreeRootEntries(
-                      dep,
-                      depCtx,
-                      undefined,
-                      roots,
-                    );
-                    for (const { step: ds, relativeCond } of depContribs) {
-                      if (targetEntry.deps.has(ds)) {
-                        recordDepEdgeEntry(
-                          targetEntry,
-                          ds,
-                          relativeCond,
-                          roots,
-                        );
-                      }
-                    }
-                  }
-                }
-                return [{ step: item.step, relativeCond: nextRel }];
-              }
-              if (item.children.length > 0) {
-                const contributed: FlattenedContribution[] = [];
-                for (const child of item.children) {
-                  contributed.push(
-                    ...recordDepTreeRootEntries(child, ctx, relCond, roots),
-                  );
-                }
-                return contributed;
-              }
-              const effCtx = forcedDropped?.has(item)
-                ? conditions.isFalse()
-                : ctx;
-              if (isDeadCondition(effCtx) || isDeadCondition(item.config.if)) {
-                return [];
-              }
-              return [{ step: item, relativeCond: relCond }];
-            };
             for (const sub of singles) {
               const subEff = effectiveConditionOf(step, sub.entry);
               if (
@@ -1919,21 +2013,25 @@ function runConditionSourceDeps(
                     propagatableCondition(subTargetCtx),
                     propagatableConfigIf(srcStep),
                   );
-                  for (const dep of source.dependencies) {
-                    const depContribs = recordDepTreeRootEntries(
-                      dep,
-                      subRefDepCtx,
-                      undefined,
-                      sub.roots,
-                    );
-                    for (const { step: ds, relativeCond } of depContribs) {
-                      if (srcEntry.deps.has(ds)) {
-                        recordDepEdgeEntry(
-                          srcEntry,
-                          ds,
-                          relativeCond,
-                          sub.roots,
-                        );
+                  if (!isContradictoryCondition(subRefDepCtx)) {
+                    for (const dep of source.dependencies) {
+                      const depContribs = recordDepTreeRootEntries(
+                        dep,
+                        subRefDepCtx,
+                        undefined,
+                        sub.roots,
+                        graph,
+                        forcedDropped,
+                      );
+                      for (const { step: ds, relativeCond } of depContribs) {
+                        if (srcEntry.deps.has(ds)) {
+                          recordDepEdgeEntry(
+                            srcEntry,
+                            ds,
+                            relativeCond,
+                            sub.roots,
+                          );
+                        }
                       }
                     }
                   }
@@ -6740,6 +6838,52 @@ function effectiveConditionOf(
 
 function isDeadCondition(condition?: ConditionLike): boolean {
   return condition != null && isAlwaysFalse(toCondition(condition));
+}
+
+/**
+ * Checks whether a condition is always false or a boolean contradiction
+ * (e.g. `A && !A`, or an OR whose branches are all contradictions).
+ */
+function isContradictoryCondition(condition?: ConditionLike): boolean {
+  if (condition == null) return false;
+  const cond = toCondition(condition);
+  if (isAlwaysFalse(cond)) return true;
+  const orBranches = cond[internal.flattenOr]();
+  if (orBranches.length > 1) {
+    return orBranches.every((b) => isContradictoryCondition(b));
+  }
+  return hasContradictoryAndTerms(cond[internal.flattenAnd](), { steps: 64 });
+}
+
+function hasContradictoryAndTerms(
+  terms: readonly Condition[],
+  budget: { steps: number },
+): boolean {
+  for (let i = 0; i < terms.length; i++) {
+    if (isAlwaysFalse(terms[i])) return true;
+    for (let j = i + 1; j < terms.length; j++) {
+      if (areComplements(terms[i], terms[j])) return true;
+    }
+  }
+  if (budget.steps <= 0) return false;
+  for (let i = 0; i < terms.length; i++) {
+    const orBranches = terms[i][internal.flattenOr]();
+    if (orBranches.length <= 1 || orBranches.length > 16) continue;
+    budget.steps--;
+    const rest = terms.filter((_, idx) => idx !== i);
+    if (
+      orBranches.every((branch) =>
+        hasContradictoryAndTerms(
+          [...rest, ...branch[internal.flattenAnd]()],
+          budget,
+        )
+      )
+    ) {
+      return true;
+    }
+    if (budget.steps <= 0) return false;
+  }
+  return false;
 }
 
 function isDroppedStep(
