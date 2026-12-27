@@ -5738,3 +5738,529 @@ jobs:
     assertStringIncludes(keepWrapperOut, "- name: Check\n        id: check");
   }
 });
+
+Deno.test("auto-pulled condition-source steps absorb back-edges under propagated context", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+
+  // 1. 2-step: u pulls in un-entered v under x; v's `x || u.u == '1'` absorbs u
+  {
+    const u = step({ id: "u", name: "U", run: "u", outputs: ["u"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: x.or(u.outputs.u.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+
+    assertEquals(
+      stepsYaml([step.if(x.and(v.outputs.v.equals("1")))(u)]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: V
+        id: v
+        if: matrix.x == '1'
+        run: v
+      - name: U
+        id: u
+        if: matrix.x == '1' && steps.v.outputs.v == '1'
+        run: u
+`,
+    );
+  }
+
+  // 2. multi-hop 3-step: u -> w -> v -> u where w and v are both un-entered
+  {
+    const u = step({ id: "u", name: "U", run: "u", outputs: ["u"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: x.or(u.outputs.u.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+    const w = step({
+      id: "w",
+      name: "W",
+      if: v.outputs.v.equals("1"),
+      run: "w",
+      outputs: ["w"],
+    });
+
+    assertEquals(
+      stepsYaml([step.if(x.and(w.outputs.w.equals("1")))(u)]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: V
+        id: v
+        if: matrix.x == '1'
+        run: v
+      - name: W
+        id: w
+        if: matrix.x == '1' && steps.v.outputs.v == '1'
+        run: w
+      - name: U
+        id: u
+        if: matrix.x == '1' && steps.w.outputs.w == '1'
+        run: u
+`,
+    );
+  }
+
+  // 3. genuine un-entered cycle where propagated x does NOT absorb y || u.u still throws
+  {
+    const u = step({ id: "u", name: "U", run: "u", outputs: ["u"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: y.or(u.outputs.u.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+
+    assertThrows(
+      () => stepsYaml([step.if(x.and(v.outputs.v.equals("1")))(u)]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 4. un-entered SCC with two callers (x and y): y breaks absorption of u1 -> real cycle
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: x.or(u1.outputs.u1.equals("1")).or(u2.outputs.u2.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x.and(v.outputs.v.equals("1")))(u1),
+          step.if(y.and(v.outputs.v.equals("1")))(u2),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 5. multi-caller un-entered SCC where all callers imply x resolves cleanly
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: x.or(u1.outputs.u1.equals("1")).or(u2.outputs.u2.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+
+    assertEquals(
+      stepsYaml([
+        step.if(x.and(v.outputs.v.equals("1")))(u1),
+        step.if(x.and(y).and(v.outputs.v.equals("1")))(u2),
+      ]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: V
+        id: v
+        if: matrix.x == '1'
+        run: v
+      - name: U1
+        id: u1
+        if: matrix.x == '1' && steps.v.outputs.v == '1'
+        run: u1
+      - name: U2
+        id: u2
+        if: matrix.x == '1' && matrix.y == '1' && steps.v.outputs.v == '1'
+        run: u2
+`,
+    );
+  }
+
+  // 6. genuine un-entered cycle with always() still throws
+  {
+    const u = step({ id: "u", name: "U", run: "u", outputs: ["u"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: conditions.status.always().or(u.outputs.u.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+    assertThrows(
+      () => stepsYaml([step.if(v.outputs.v.equals("1"))(u)]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 7. upstream widening forwarded down dependsOn inside the SCC keeps a real cycle
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: x.or(u1.outputs.u1.equals("1")),
+      run: "v",
+      outputs: ["v"],
+    });
+    const u1WithDep = u1.dependsOn(step.if(v.outputs.v.equals("1"))(u2));
+    const consumer = step.if(y)({
+      name: "Consumer",
+      if: u1.outputs.u1.equals("1"),
+      run: "c",
+    });
+
+    assertThrows(
+      () => stepsYaml([step.if(x)(u1WithDep), consumer]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 8. pending propagatedToNode (dependsOn) and in-graph SCC edges deliver status checks
+  //    needed to absorb an un-entered back-edge
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: x.or(conditions.status.failure().and(u1.outputs.u1.equals("1"))),
+      run: "v",
+      outputs: ["v"],
+    });
+    const consumer = step.if(conditions.status.always().and(x))({
+      name: "Consumer",
+      if: u1.outputs.u1.equals("1"),
+      run: "c",
+    });
+
+    const outDep = stepsYaml([
+      step.if(x.and(y))(u1.dependsOn(step.if(v.outputs.v.equals("1"))(u2))),
+      consumer,
+    ]);
+    assertStringIncludes(outDep, "- name: V\n        id: v");
+    assertEquals(
+      outDep.indexOf("- name: V\n") < outDep.indexOf("- name: U2\n") &&
+        outDep.indexOf("- name: U2\n") < outDep.indexOf("- name: U1\n") &&
+        outDep.indexOf("- name: U1\n") < outDep.indexOf("- name: Consumer\n"),
+      true,
+    );
+
+    // in-graph-to-in-graph condition-source edge inside the SCC (both orders)
+    for (
+      const list of [
+        [
+          step.if(
+            conditions.status.always().and(x).and(u2.outputs.u2.equals("1")),
+          )(
+            u1,
+          ),
+          step.if(x.and(y).and(v.outputs.v.equals("1")))(u2),
+        ],
+        [
+          step.if(x.and(y).and(v.outputs.v.equals("1")))(u2),
+          step.if(
+            conditions.status.always().and(x).and(u2.outputs.u2.equals("1")),
+          )(
+            u1,
+          ),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: V\n        id: v");
+      assertEquals(
+        out.indexOf("- name: V\n") < out.indexOf("- name: U2\n") &&
+          out.indexOf("- name: U2\n") < out.indexOf("- name: U1\n"),
+        true,
+      );
+    }
+  }
+
+  // 9. pinned resurrected edge + un-entered back-edge: acyclic resolves cleanly,
+  //    genuine cycle throws (both dependsOn and in-graph variants)
+  {
+    const z = expr("matrix.z").equals("1");
+
+    // acyclic dependsOn variant
+    {
+      const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+      const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+      const v = step({
+        id: "v",
+        name: "V",
+        if: y.or(u1.outputs.u1.equals("1")),
+        run: "v",
+        outputs: ["v"],
+      });
+      const w = step({
+        id: "w",
+        name: "W",
+        if: y.and(v.outputs.v.equals("1")),
+        run: "w",
+        outputs: ["w"],
+      });
+      const consumer = step.if(y)({
+        name: "Consumer",
+        if: u1.outputs.u1.equals("1"),
+        run: "c",
+      });
+
+      const out = stepsYaml([
+        step.if(x)(u1.dependsOn(step.if(x.or(w.outputs.w.equals("1")))(u2))),
+        consumer,
+      ]);
+      assertStringIncludes(
+        out,
+        "- name: V\n        id: v\n        if: matrix.y == '1'",
+      );
+      assertEquals(
+        out.indexOf("- name: V\n") < out.indexOf("- name: W\n") &&
+          out.indexOf("- name: W\n") < out.indexOf("- name: U2\n") &&
+          out.indexOf("- name: U2\n") < out.indexOf("- name: U1\n") &&
+          out.indexOf("- name: U1\n") < out.indexOf("- name: Consumer\n"),
+        true,
+      );
+    }
+
+    // genuine-cycle dependsOn variant (v has z instead of y)
+    {
+      const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+      const u2 = step({ id: "u2", name: "U2", run: "u2", outputs: ["u2"] });
+      const v = step({
+        id: "v",
+        name: "V",
+        if: z.or(u1.outputs.u1.equals("1")),
+        run: "v",
+        outputs: ["v"],
+      });
+      const w = step({
+        id: "w",
+        name: "W",
+        if: y.and(v.outputs.v.equals("1")),
+        run: "w",
+        outputs: ["w"],
+      });
+      const consumer = step.if(y)({
+        name: "Consumer",
+        if: u1.outputs.u1.equals("1"),
+        run: "c",
+      });
+
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x)(
+              u1.dependsOn(step.if(x.or(w.outputs.w.equals("1")))(u2)),
+            ),
+            consumer,
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // acyclic in-graph condition-source variant
+    {
+      const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+      const v = step({
+        id: "v",
+        name: "V",
+        if: y.or(u1.outputs.u1.equals("1")),
+        run: "v",
+        outputs: ["v"],
+      });
+      const w = step({
+        id: "w",
+        name: "W",
+        if: y.and(v.outputs.v.equals("1")),
+        run: "w",
+        outputs: ["w"],
+      });
+      const u2 = step({
+        id: "u2",
+        name: "U2",
+        if: x.or(w.outputs.w.equals("1")),
+        run: "u2",
+        outputs: ["u2"],
+      });
+
+      const out = stepsYaml([
+        step.if(x)(u2),
+        step.if(y.and(u2.outputs.u2.equals("1")))(u1),
+      ]);
+      assertStringIncludes(
+        out,
+        "- name: V\n        id: v\n        if: matrix.y == '1'",
+      );
+      assertEquals(
+        out.indexOf("- name: V\n") < out.indexOf("- name: W\n") &&
+          out.indexOf("- name: W\n") < out.indexOf("- name: U2\n") &&
+          out.indexOf("- name: U2\n") < out.indexOf("- name: U1\n"),
+        true,
+      );
+    }
+
+    // genuine-cycle in-graph condition-source variant (v has z instead of y)
+    {
+      const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+      const v = step({
+        id: "v",
+        name: "V",
+        if: z.or(u1.outputs.u1.equals("1")),
+        run: "v",
+        outputs: ["v"],
+      });
+      const w = step({
+        id: "w",
+        name: "W",
+        if: y.and(v.outputs.v.equals("1")),
+        run: "w",
+        outputs: ["w"],
+      });
+      const u2 = step({
+        id: "u2",
+        name: "U2",
+        if: x.or(w.outputs.w.equals("1")),
+        run: "u2",
+        outputs: ["u2"],
+      });
+
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x)(u2),
+            step.if(y.and(u2.outputs.u2.equals("1")))(u1),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 10. multi-hop alternating in-graph/un-entered SCC resolves in both step orders
+  {
+    const b = expr("matrix.b").equals("1");
+
+    // 4-step: u1 -> w1 -> u4 -> v -> u1
+    {
+      const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+      const u4 = step({ id: "u4", name: "U4", run: "u4", outputs: ["u4"] });
+      const v = step({
+        id: "v",
+        name: "V",
+        if: x.or(conditions.status.failure().and(u1.outputs.u1.equals("1"))),
+        run: "v",
+        outputs: ["v"],
+      });
+      const w1 = step({
+        id: "w1",
+        name: "W1",
+        if: u4.outputs.u4.equals("1"),
+        run: "w1",
+        outputs: ["w1"],
+      });
+
+      for (
+        const list of [
+          [
+            step.if(
+              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+            )(u1),
+            step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
+          ],
+          [
+            step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
+            step.if(
+              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+            )(u1),
+          ],
+        ]
+      ) {
+        const out = stepsYaml(list);
+        assertEquals(
+          out.indexOf("- name: V\n") < out.indexOf("- name: U4\n") &&
+            out.indexOf("- name: U4\n") < out.indexOf("- name: W1\n") &&
+            out.indexOf("- name: W1\n") < out.indexOf("- name: U1\n"),
+          true,
+        );
+      }
+    }
+
+    // 5-step: u1 -> w1 -> w2 -> u4 -> v -> u1 (forward path longer than back-edge path)
+    {
+      const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+      const u4 = step({ id: "u4", name: "U4", run: "u4", outputs: ["u4"] });
+      const v = step({
+        id: "v",
+        name: "V",
+        if: x.or(conditions.status.failure().and(u1.outputs.u1.equals("1"))),
+        run: "v",
+        outputs: ["v"],
+      });
+      const w2 = step({
+        id: "w2",
+        name: "W2",
+        if: u4.outputs.u4.equals("1"),
+        run: "w2",
+        outputs: ["w2"],
+      });
+      const w1 = step({
+        id: "w1",
+        name: "W1",
+        if: w2.outputs.w2.equals("1"),
+        run: "w1",
+        outputs: ["w1"],
+      });
+
+      for (
+        const list of [
+          [
+            step.if(
+              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+            )(u1),
+            step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
+          ],
+          [
+            step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
+            step.if(
+              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+            )(u1),
+          ],
+        ]
+      ) {
+        const out = stepsYaml(list);
+        assertEquals(
+          out.indexOf("- name: V\n") < out.indexOf("- name: U4\n") &&
+            out.indexOf("- name: U4\n") < out.indexOf("- name: W2\n") &&
+            out.indexOf("- name: W2\n") < out.indexOf("- name: W1\n") &&
+            out.indexOf("- name: W1\n") < out.indexOf("- name: U1\n"),
+          true,
+        );
+      }
+    }
+  }
+});
