@@ -8,7 +8,7 @@ import {
   resolveJobId,
   serializeDefaults,
 } from "./job.ts";
-import type { Permissions } from "./permissions.ts";
+import { type Permissions, serializePermissions } from "./permissions.ts";
 import { type ConfigValue, serializeConfigValues, type Step } from "./step.ts";
 import { type WriteOrLintOptions, writeOrLintYaml } from "./write.ts";
 import { ActionInputs } from "./action.ts";
@@ -139,7 +139,7 @@ export class Workflow {
       : serializeTriggers(this.#config.on);
 
     if (this.#config.permissions != null) {
-      obj.permissions = this.#config.permissions;
+      obj.permissions = serializePermissions(this.#config.permissions);
     }
 
     if (this.#config.concurrency != null) {
@@ -273,7 +273,7 @@ function serializeTriggers(
         value as Record<string, unknown>,
       );
     } else {
-      result[event] = value;
+      result[event] = omitUndefined(value);
     }
   }
   return result;
@@ -307,7 +307,7 @@ function serializeTriggerObject(
     if (value == null) continue;
     result[camelToKebab(key)] = key === "inputs"
       ? serializeTriggerInputs(event, value)
-      : value;
+      : omitUndefined(value);
   }
   return result;
 }
@@ -332,7 +332,19 @@ function serializeTriggerInputs(event: string, inputs: unknown): unknown {
   } else if (inputs instanceof ActionInputs) {
     throw wrongInputsError(event, "composite action");
   }
-  return inputs;
+  return omitUndefined(inputs);
+}
+
+function omitUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitUndefined);
+  if (typeof value === "object" && value !== null) {
+    const result: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) result[k] = omitUndefined(v);
+    }
+    return result;
+  }
+  return value;
 }
 
 function wrongInputsError(event: string, definedFor: string): Error {

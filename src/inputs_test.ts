@@ -177,3 +177,96 @@ Deno.test("inputs with non-identifier names use bracket index notation", () => {
   assertEquals(inputs["it's"].expression, "inputs['it''s']");
   assertEquals(inputs["dprint-version"].expression, "inputs.dprint-version");
 });
+
+Deno.test("workflow_dispatch and workflow_call omit explicitly undefined optional fields", () => {
+  resetStepCounter();
+  const dispatchInputs = workflow.defineDispatchInputs({
+    env: {
+      type: "string",
+      description: undefined,
+      required: undefined,
+      default: undefined,
+    },
+  });
+  const callInputs = workflow.defineCallInputs({
+    version: {
+      type: "string",
+      description: undefined,
+      required: true,
+      default: undefined,
+    },
+  });
+
+  const wf = workflow({
+    name: "reusable",
+    on: {
+      workflow_dispatch: { inputs: dispatchInputs },
+      workflow_call: {
+        inputs: callInputs,
+        outputs: {
+          out: { description: undefined, value: "${{ jobs.a.outputs.x }}" },
+        },
+        secrets: {
+          token: { description: undefined, required: true },
+        },
+      },
+    },
+    jobs: [{ id: "a", runsOn: "ubuntu-latest", steps: [step({ run: "hi" })] }],
+  });
+
+  assertEquals(
+    wf.toYamlString(),
+    `name: reusable
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+    outputs:
+      out:
+        value: '\${{ jobs.a.outputs.x }}'
+    secrets:
+      token:
+        required: true
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: hi
+`,
+  );
+
+  // plain object inputs also omit undefined fields
+  const plainWf = workflow({
+    name: "plain",
+    on: {
+      workflow_dispatch: {
+        inputs: {
+          flag: { type: "boolean", description: undefined, default: true },
+        },
+      },
+    },
+    jobs: [{ id: "a", runsOn: "ubuntu-latest", steps: [step({ run: "hi" })] }],
+  });
+  assertEquals(
+    plainWf.toYamlString(),
+    `name: plain
+on:
+  workflow_dispatch:
+    inputs:
+      flag:
+        type: boolean
+        default: true
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: hi
+`,
+  );
+});

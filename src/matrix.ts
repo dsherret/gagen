@@ -19,6 +19,7 @@ function serializeValue(value: unknown): unknown {
   if (typeof value === "object" && value !== null) {
     const result: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
       result[k] = serializeValue(v);
     }
     return result;

@@ -1180,3 +1180,79 @@ jobs:
 `,
   );
 });
+
+Deno.test("permissions and strategy.matrix omit explicitly undefined properties", () => {
+  setup();
+  const matrix = job.defineMatrix({
+    os: ["ubuntu-latest", "macos-latest"],
+    exclude: undefined,
+    include: [{ os: "ubuntu-latest", extra: undefined, tag: "linux" }],
+  });
+  const wf = workflow({
+    name: "ci",
+    on: ["push"],
+    permissions: { contents: "read", "id-token": undefined },
+    jobs: [
+      job("build", {
+        runsOn: matrix.os,
+        permissions: { packages: "write", checks: undefined },
+        strategy: { matrix },
+        steps: [step({ run: "echo hi" })],
+      }),
+      job("plain_matrix", {
+        runsOn: "ubuntu-latest",
+        permissions: { contents: undefined },
+        strategy: {
+          matrix: {
+            node: [20, 22],
+            include: undefined,
+          },
+        },
+        steps: [step({ run: "echo ok" })],
+      }),
+      job("reusable", {
+        uses: "./.github/workflows/r.yml",
+        permissions: { contents: "read", actions: undefined },
+      }),
+    ],
+  });
+
+  assertEquals(
+    wf.toYamlString(),
+    `name: ci
+on:
+  - push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: '\${{ matrix.os }}'
+    permissions:
+      packages: write
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+        include:
+          - os: ubuntu-latest
+            tag: linux
+    steps:
+      - run: echo hi
+  plain_matrix:
+    runs-on: ubuntu-latest
+    permissions: {}
+    strategy:
+      matrix:
+        node:
+          - 20
+          - 22
+    steps:
+      - run: echo ok
+  reusable:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/r.yml
+`,
+  );
+});
