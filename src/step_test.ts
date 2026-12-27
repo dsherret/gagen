@@ -5223,3 +5223,518 @@ Deno.test("Step.outputs handles __proto__ without mutating its prototype", () =>
   assertEquals(Object.prototype.toString.call(s.outputs), "[object Object]");
   assertEquals(s.outputs.toString(), "[object Object]");
 });
+
+Deno.test("condition-source propagation preserves StepRef conditions on dependsOn targets", () => {
+  setup();
+  const linux = expr("runner.os").equals("Linux");
+  const arm64 = expr("runner.arch").equals("ARM64");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+
+  // 1. unconditional consumer widens build, but conditional dep keeps linux guard
+  {
+    const setupLinux = step({ name: "SetupLinux", run: "setup-linux" });
+    const build = step.dependsOn(step.if(linux)(setupLinux))({
+      id: "build",
+      name: "Build",
+      run: "build",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: build.outputs.ok.equals("true"),
+      run: "deploy",
+    });
+
+    assertEquals(
+      stepsYaml([step.if(isTag())(build), deploy]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SetupLinux
+        if: runner.os == 'Linux'
+        run: setup-linux
+      - name: Build
+        id: build
+        run: build
+      - name: Deploy
+        if: steps.build.outputs.ok == 'true'
+        run: deploy
+`,
+    );
+
+    // 2. conditional consumer widens build to (isTag || isMain), dep gets (isTag || isMain) && linux
+    assertEquals(
+      stepsYaml([step.if(isTag())(build), step.if(isBranch("main"))(deploy)]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SetupLinux
+        if: 'runner.os == ''Linux'' && (startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'')'
+        run: setup-linux
+      - name: Build
+        id: build
+        if: 'startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''
+        run: build
+      - name: Deploy
+        if: github.ref == 'refs/heads/main' && steps.build.outputs.ok == 'true'
+        run: deploy
+`,
+    );
+  }
+
+  // 3. composite and parallel group conditional deps keep each member's relative condition
+  {
+    const a = step({ name: "A", run: "a" });
+    const b = step({ name: "B", run: "b" });
+    const p1 = step({ name: "P1", run: "p1" });
+    const p2 = step({ name: "P2", run: "p2" });
+    const groupDep = step.if(linux)(step.if(arm64)(a), b);
+    const parDep = step.if(linux).parallel(p1, p2);
+    const build = step.dependsOn(groupDep, parDep)({
+      id: "build",
+      name: "Build",
+      run: "build",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: build.outputs.ok.equals("true"),
+      run: "deploy",
+    });
+
+    assertEquals(
+      stepsYaml([step.if(isTag())(build), deploy]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: A
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: a
+      - name: B
+        if: runner.os == 'Linux'
+        run: b
+      - parallel:
+          - name: P1
+            if: runner.os == 'Linux'
+            run: p1
+          - name: P2
+            if: runner.os == 'Linux'
+            run: p2
+      - name: Build
+        id: build
+        run: build
+      - name: Deploy
+        if: steps.build.outputs.ok == 'true'
+        run: deploy
+`,
+    );
+  }
+
+  // 4. mixed conditional and unconditional edges to the same dep: unconditional dominates
+  {
+    const shared = step({ name: "Shared", run: "s" });
+    const build = step.dependsOn(step.if(linux)(shared), shared)({
+      id: "build",
+      name: "Build",
+      run: "build",
+      outputs: ["ok"],
+    });
+    const deploy = step.if(isBranch("main"))({
+      name: "Deploy",
+      if: build.outputs.ok.equals("true"),
+      run: "deploy",
+    });
+
+    assertEquals(
+      stepsYaml([step.if(isTag())(build), deploy]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: 'startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''
+        run: s
+      - name: Build
+        id: build
+        if: 'startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''
+        run: build
+      - name: Deploy
+        if: github.ref == 'refs/heads/main' && steps.build.outputs.ok == 'true'
+        run: deploy
+`,
+    );
+  }
+
+  // 5. chained conditional deps preserve each hop's relative condition
+  {
+    const inner = step({ name: "Inner", run: "inner" });
+    const mid = step.dependsOn(step.if(arm64)(inner))({
+      name: "Mid",
+      run: "mid",
+    });
+    const build = step.dependsOn(step.if(linux)(mid))({
+      id: "build",
+      name: "Build",
+      run: "build",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: build.outputs.ok.equals("true"),
+      run: "deploy",
+    });
+
+    assertEquals(
+      stepsYaml([step.if(isTag())(build), deploy]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inner
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: inner
+      - name: Mid
+        if: runner.os == 'Linux'
+        run: mid
+      - name: Build
+        id: build
+        run: build
+      - name: Deploy
+        if: steps.build.outputs.ok == 'true'
+        run: deploy
+`,
+    );
+  }
+
+  // 6. step-output edge condition keeps check on target without leaking onto target's own dep
+  {
+    const check = step({
+      id: "check",
+      name: "Check",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const subDep = step({ name: "SubDep", run: "sub" });
+    const mid = step.dependsOn(subDep)({ name: "Mid", run: "mid" });
+    const build = step.dependsOn(step.if(check.outputs.ok.equals("true"))(mid))(
+      {
+        id: "build",
+        name: "Build",
+        run: "build",
+        outputs: ["v"],
+      },
+    );
+    const deploy = step.if(isBranch("main"))({
+      name: "Deploy",
+      if: build.outputs.v.equals("1"),
+      run: "deploy",
+    });
+
+    assertEquals(
+      stepsYaml([step.if(isTag())(build), deploy]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SubDep
+        if: 'startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''
+        run: sub
+      - name: Check
+        id: check
+        if: 'startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Mid
+        if: 'steps.check.outputs.ok == ''true'' && (startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'')'
+        run: mid
+      - name: Build
+        id: build
+        if: 'startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''
+        run: build
+      - name: Deploy
+        if: github.ref == 'refs/heads/main' && steps.build.outputs.v == '1'
+        run: deploy
+`,
+    );
+  }
+
+  // 7. absorbed step-output edge condition is discovered when widening resurrects it
+  {
+    const check = step({
+      id: "check",
+      name: "Check",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const helper = step({ name: "Helper", run: "helper" });
+    const build = step.dependsOn(
+      step.if(x.or(check.outputs.ok.equals("true")))(helper),
+    )({
+      id: "build",
+      name: "Build",
+      run: "build",
+      outputs: ["v"],
+    });
+    const deploy = step.if(y)({
+      name: "Deploy",
+      if: build.outputs.v.equals("1"),
+      run: "deploy",
+    });
+
+    const out = stepsYaml([step.if(x)(build), deploy]);
+    assertStringIncludes(out, "- name: Check\n        id: check");
+    assertEquals(
+      out.indexOf("- name: Check\n") < out.indexOf("- name: Helper\n"),
+      true,
+    );
+    assertStringIncludes(
+      out,
+      `      - name: Check
+        id: check
+        if: matrix.x == '1' || matrix.y == '1'`,
+    );
+    assertStringIncludes(
+      out,
+      `      - name: Helper
+        if: matrix.x == '1' || (matrix.y == '1' && (matrix.x == '1' || steps.check.outputs.ok == 'true'))`,
+    );
+  }
+
+  // 8. status-check edge condition on a dep that is also a live condition source
+  {
+    const check = step({
+      id: "check",
+      name: "Check",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const build = step.dependsOn(step.if(conditions.status.failure())(check))({
+      id: "build",
+      name: "Build",
+      if: check.outputs.ok.equals("true"),
+      run: "build",
+      outputs: ["v"],
+    });
+    const deploy = step.if(isBranch("main"))({
+      name: "Deploy",
+      if: build.outputs.v.equals("1"),
+      run: "deploy",
+    });
+
+    const out = stepsYaml([step.if(isTag())(build), deploy]);
+    assertStringIncludes(
+      out,
+      `      - name: Check
+        id: check
+        if: '(startsWith(github.ref, ''refs/tags/'') && failure()) || startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'' || (github.ref == ''refs/heads/main'' && failure())'`,
+    );
+  }
+
+  // 9. unconditional widening across an OR dep edge absorbs the initial outer && (A || B)
+  //    branch (1-hop, 2-hop, composite dep) without leaking dead job/step sources
+  {
+    const setupStep = step({ name: "Setup", run: "setup" });
+    const build = step.dependsOn(step.if(linux.or(arm64))(setupStep))({
+      id: "build",
+      name: "Build",
+      run: "build",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: build.outputs.ok.equals("true"),
+      run: "deploy",
+    });
+
+    assertEquals(
+      stepsYaml([step.if(isTag())(build), deploy]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup
+        if: runner.os == 'Linux' || runner.arch == 'ARM64'
+        run: setup
+      - name: Build
+        id: build
+        run: build
+      - name: Deploy
+        if: steps.build.outputs.ok == 'true'
+        run: deploy
+`,
+    );
+
+    // 2-hop chain across OR edge
+    const subDep = step({ name: "SubDep", run: "sub" });
+    const mid = step.dependsOn(subDep)({ name: "Mid", run: "mid" });
+    const build2 = step.dependsOn(step.if(linux.or(arm64))(mid))({
+      id: "build2",
+      name: "Build2",
+      run: "build2",
+      outputs: ["ok"],
+    });
+    const deploy2 = step({
+      name: "Deploy2",
+      if: build2.outputs.ok.equals("true"),
+      run: "deploy2",
+    });
+    assertEquals(
+      stepsYaml([step.if(isTag())(build2), deploy2]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SubDep
+        if: runner.os == 'Linux' || runner.arch == 'ARM64'
+        run: sub
+      - name: Mid
+        if: runner.os == 'Linux' || runner.arch == 'ARM64'
+        run: mid
+      - name: Build2
+        id: build2
+        run: build2
+      - name: Deploy2
+        if: steps.build2.outputs.ok == 'true'
+        run: deploy2
+`,
+    );
+
+    // composite dep with conditional children
+    const compSetup = step({ name: "CompSetup", run: "cs" });
+    const c1 = step.if(linux)({ name: "C1", run: "c1" });
+    const c2 = step.if(arm64)({ name: "C2", run: "c2" });
+    const comp = step.dependsOn(compSetup)(c1, c2);
+    const build3 = step.dependsOn(comp)({
+      id: "build3",
+      name: "Build3",
+      run: "build3",
+      outputs: ["ok"],
+    });
+    const deploy3 = step({
+      name: "Deploy3",
+      if: build3.outputs.ok.equals("true"),
+      run: "deploy3",
+    });
+    assertEquals(
+      stepsYaml([step.if(isTag())(build3), deploy3]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: CompSetup
+        if: runner.os == 'Linux' || runner.arch == 'ARM64'
+        run: cs
+      - name: C1
+        if: runner.os == 'Linux'
+        run: c1
+      - name: C2
+        if: runner.arch == 'ARM64'
+        run: c2
+      - name: Build3
+        id: build3
+        run: build3
+      - name: Deploy3
+        if: steps.build3.outputs.ok == 'true'
+        run: deploy3
+`,
+    );
+
+    // no spurious needs: job dependency when outer guard comes from another job
+    const prevJob = job("prev", {
+      runsOn: "ubuntu-latest",
+      steps: [
+        step({
+          id: "out",
+          run: "echo flag=true >> $GITHUB_OUTPUT",
+          outputs: ["flag"],
+        }),
+      ],
+      outputs: { flag: expr("steps.out.outputs.flag") },
+    });
+    const wfYaml = workflow({
+      name: "test",
+      on: {},
+      jobs: [
+        prevJob,
+        job("consumer", {
+          runsOn: "ubuntu-latest",
+          steps: [step.if(prevJob.outputs.flag.equals("true"))(build), deploy],
+        }),
+      ],
+    }).toYamlString();
+    assertEquals(wfYaml.includes("needs:"), false);
+
+    // no spurious dead step pulled in when an absorbed branch references it
+    const unused = step({
+      id: "unused",
+      name: "Unused",
+      run: "echo flag=true >> $GITHUB_OUTPUT",
+      outputs: ["flag"],
+    });
+    const noUnusedYaml = stepsYaml([
+      step.if(unused.outputs.flag.equals("true"))(
+        step.if(linux.or(arm64))(setupStep),
+      ),
+      step.if(isTag())(build),
+      deploy,
+    ]);
+    assertEquals(noUnusedYaml.includes("Unused"), false);
+
+    // OR-cover carries sources from matching disjunct branches onto surviving covers
+    const check = step({
+      id: "check",
+      name: "Check",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedCheck = expr("steps.check.outputs.ok").equals("true");
+    const target = step({ name: "Target", run: "t" });
+    const carryOut = stepsYaml([
+      step.if(isTag().and(check.outputs.ok.equals("true").or(arm64)))(target),
+      step.if(untypedCheck)(target),
+      step.if(arm64)(target),
+    ]);
+    assertStringIncludes(carryOut, "- name: Check\n        id: check");
+    assertEquals(
+      carryOut.indexOf("- name: Check\n") <
+        carryOut.indexOf("- name: Target\n"),
+      true,
+    );
+    assertStringIncludes(
+      carryOut,
+      "if: steps.check.outputs.ok == 'true' || runner.arch == 'ARM64'",
+    );
+
+    // OR-cover refuses to absorb when the disjunct carries wrapper-only sources
+    const wrappedDisjunct = untypedCheck.or(arm64).not().and(
+      new ExpressionValue(untypedCheck.or(arm64).toExpression(), check).not(),
+    ).not();
+    const keepWrapperOut = stepsYaml([
+      step.if(isTag().and(wrappedDisjunct))(target),
+      step.if(untypedCheck)(target),
+      step.if(arm64)(target),
+    ]);
+    assertStringIncludes(keepWrapperOut, "- name: Check\n        id: check");
+  }
+});
