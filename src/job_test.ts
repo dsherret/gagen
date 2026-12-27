@@ -1254,3 +1254,28 @@ jobs:
 `,
   );
 });
+
+Deno.test("job if: expr('true') omits if consistently with step if", () => {
+  setup();
+  const wf = workflow({
+    name: "ci",
+    on: {},
+    jobs: [{
+      id: "a",
+      if: expr("true"),
+      runsOn: "ubuntu-latest",
+      steps: [step({ if: expr("true"), run: "echo hi" })],
+    }],
+  });
+  assertEquals(
+    wf.toYamlString(),
+    `name: ci
+on: {}
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+`,
+  );
+});

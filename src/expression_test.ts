@@ -1726,6 +1726,10 @@ Deno.test("isAlwaysTrue/isAlwaysFalse with strings", () => {
 Deno.test("isAlwaysTrue/isAlwaysFalse with an ExpressionValue", () => {
   assertEquals(isAlwaysTrue(expr("github.ref")), false);
   assertEquals(isAlwaysFalse(expr("github.ref")), false);
+  assertEquals(isAlwaysTrue(expr("true")), true);
+  assertEquals(isAlwaysFalse(expr("true")), false);
+  assertEquals(isAlwaysFalse(expr("false")), true);
+  assertEquals(isAlwaysTrue(expr("false")), false);
 });
 
 Deno.test("isAlwaysTrue with a negated always-false condition", () => {
