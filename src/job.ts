@@ -11,6 +11,7 @@ import {
   mergeDuplicateSources,
   mergeMatchingAndChildSources,
   propertyAccess,
+  wrapperSourcesOf,
 } from "./expression.ts";
 import {
   defineMatrix,
@@ -255,7 +256,7 @@ function propagatableCondition(
   if (terms.length === 1) {
     const orTerms = cond[internal.flattenOr]();
     if (orTerms.length > 1) {
-      const orWrapperSources = collectWrapperOnlyNonStepSources(cond, orTerms);
+      const orWrapperSources = collectWrapperOnlyNonStepSources(cond, "||");
       if (orWrapperSources === "step") {
         return containsStatusCheck(cond)
           ? conditions.status.always()
@@ -279,7 +280,7 @@ function propagatableCondition(
       : conditions.isTrue();
   }
 
-  const wrapperSources = collectWrapperOnlyNonStepSources(cond, terms);
+  const wrapperSources = collectWrapperOnlyNonStepSources(cond, "&&");
   if (wrapperSources === "step") {
     // a Step source on the outer wrapper cannot be attributed to a specific
     // AND-term, so fall back to widening the whole condition
@@ -334,11 +335,10 @@ function propagatableCondition(
 
 function collectWrapperOnlyNonStepSources(
   parent: Condition,
-  children: readonly Condition[],
+  op: "&&" | "||",
 ): Set<ExpressionSource> | "step" {
   const nonStepSources = new Set<ExpressionSource>();
-  for (const source of parent.sources) {
-    if (children.some((c) => c.sources.has(source))) continue;
+  for (const source of wrapperSourcesOf(parent, op)) {
     if (source instanceof Step) return "step";
     nonStepSources.add(source);
   }
@@ -1121,7 +1121,7 @@ function liveCondSources(
 
 function splitPropagatedOrBranches(cond: Condition): Condition[] {
   const branches = cond[internal.flattenOr]();
-  if (branches.length > 1 && !hasWrapperOnlySources(cond, branches)) {
+  if (branches.length > 1 && !hasWrapperOnlySources(cond, "||")) {
     return branches;
   }
   return [cond];
@@ -2226,7 +2226,8 @@ function deduplicateAndTerms(c: Condition): Condition {
   for (let i = 1; i < unique.length; i++) {
     result = result.and(unique[i]);
   }
-  return result[internal.withSources](c.sources);
+  const wrapper = wrapperSourcesOf(c, "&&");
+  return wrapper.size > 0 ? result[internal.withSources](wrapper) : result;
 }
 
 /**
@@ -2257,7 +2258,7 @@ function complementEliminate(terms: Condition[]): Condition[] {
           // wrapper carries sources that aren't tracked on any individual child
           const flattened = terms[i][internal.flattenOr]();
           if (
-            flattened.length > 1 && !hasWrapperOnlySources(terms[i], flattened)
+            flattened.length > 1 && !hasWrapperOnlySources(terms[i], "||")
           ) {
             terms.splice(i, 1, ...flattened);
           }
@@ -2314,7 +2315,7 @@ function tryComplementMerge(
   // wrapper-only sources cannot be attributed between the cancelled complement
   // and the surviving common terms, so skip merging to avoid losing or leaking them
   if (
-    hasWrapperOnlySources(a, aChildren) || hasWrapperOnlySources(b, bChildren)
+    hasWrapperOnlySources(a, "&&") || hasWrapperOnlySources(b, "&&")
   ) {
     return undefined;
   }
@@ -2370,10 +2371,14 @@ function applyAbsorption(terms: Condition[]): Condition[] {
         isSubsetOf(initialTermSets[i].terms, initialTermSets[j].terms)
       ) {
         merged.add(j);
-        initialTermSets[i].condition = mergeMatchingAndChildSources(
+        const jWrapper = wrapperSourcesOf(initialTermSets[j].condition, "&&");
+        const updated = mergeMatchingAndChildSources(
           initialTermSets[i].condition,
           initialTermSets[j].condition,
-        )[internal.withSources](initialTermSets[j].condition.sources);
+        );
+        initialTermSets[i].condition = jWrapper.size > 0
+          ? updated[internal.withSources](jWrapper)
+          : updated;
       }
     }
   }
@@ -2387,10 +2392,7 @@ function applyAbsorption(terms: Condition[]): Condition[] {
       if (
         termSets[i].terms.size < termSets[j].terms.size &&
         isSubsetOf(termSets[i].terms, termSets[j].terms) &&
-        !hasWrapperOnlySources(
-          termSets[j].condition,
-          termSets[j].condition[internal.flattenAnd](),
-        )
+        !hasWrapperOnlySources(termSets[j].condition, "&&")
       ) {
         absorbed.add(j);
       }
@@ -2458,17 +2460,13 @@ function findOrCover(
 ): { branch: Condition; coverIndices: number[] }[] | undefined {
   const jCond = termSets[j].condition;
   const jChildren = jCond[internal.flattenAnd]();
-  if (hasWrapperOnlySources(jCond, jChildren)) return undefined;
+  if (hasWrapperOnlySources(jCond, "&&")) return undefined;
 
   for (const disjunct of jChildren) {
     const disjunctBranches = disjunct[internal.flattenOr]();
     if (disjunctBranches.length <= 1) continue;
-    if (hasWrapperOnlySources(disjunct, disjunctBranches)) continue;
-    if (
-      disjunctBranches.some((o) =>
-        hasWrapperOnlySources(o, o[internal.flattenAnd]())
-      )
-    ) {
+    if (hasWrapperOnlySources(disjunct, "||")) continue;
+    if (disjunctBranches.some((o) => hasWrapperOnlySources(o, "&&"))) {
       continue;
     }
 
@@ -2547,12 +2545,9 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
   const allWrapperSources = new Set<ExpressionSource>();
   for (const term of terms) {
     const children = term[internal.flattenAnd]();
-    const beforeSize = allWrapperSources.size;
-    collectWrapperOnlySources(term, children, allWrapperSources);
-    branchHasWrapper.push(
-      allWrapperSources.size > beforeSize ||
-        hasWrapperOnlySources(term, children),
-    );
+    const wrapper = wrapperSourcesOf(term, "&&");
+    for (const s of wrapper) allWrapperSources.add(s);
+    branchHasWrapper.push(wrapper.size > 0);
     const filtered = children.filter((c) => !common.has(c.toExpression()));
     if (filtered.length === 0) {
       if (
@@ -2566,9 +2561,10 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
       const commonWrapperSources = new Set<ExpressionSource>();
       for (const t of terms) {
         const tChildren = t[internal.flattenAnd]();
+        const tWrapper = wrapperSourcesOf(t, "&&");
         if (tChildren.every((c) => common.has(c.toExpression()))) {
-          collectWrapperOnlySources(t, tChildren, commonWrapperSources);
-        } else if (hasWrapperOnlySources(t, tChildren)) {
+          for (const s of tWrapper) commonWrapperSources.add(s);
+        } else if (tWrapper.size > 0) {
           return undefined;
         }
       }
@@ -2584,6 +2580,17 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
     let remainder = filtered[0];
     for (let i = 1; i < filtered.length; i++) {
       remainder = remainder.and(filtered[i]);
+    }
+    if (wrapper.size > 0) {
+      if (isAlwaysFalse(remainder) || isAlwaysTrue(remainder)) {
+        return undefined;
+      }
+      const remAndExprs = new Set(
+        remainder[internal.flattenAnd]().map((c) => c.toExpression()),
+      );
+      if (filtered.some((c) => !remAndExprs.has(c.toExpression()))) {
+        return undefined;
+      }
     }
     remainders.push(remainder);
   }
@@ -2631,18 +2638,6 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
     result = result[internal.withSources](allWrapperSources);
   }
   return result;
-}
-
-function collectWrapperOnlySources(
-  parent: Condition,
-  children: readonly Condition[],
-  out: Set<ExpressionSource>,
-): void {
-  for (const source of parent.sources) {
-    if (!children.some((c) => c.sources.has(source))) {
-      out.add(source);
-    }
-  }
 }
 
 // --- topological sort ---

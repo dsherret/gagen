@@ -6264,3 +6264,197 @@ jobs:
     }
   }
 });
+
+Deno.test("raw condition before structured equivalent preserves dependency guards and avoids false cycles", () => {
+  setup();
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const x = expr("matrix.x").equals("1");
+  const target = step({ name: "Target", run: "target" });
+
+  // Case 1: Check keeps its `if: matrix.x == '1'` guard regardless of encounter order
+  const expectedGuard = `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: matrix.x == '1'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: matrix.x == '1' && steps.check.outputs.ok == 'true'
+        run: target
+`;
+  assertEquals(
+    stepsYaml([
+      step.if("matrix.x == '1' && steps.check.outputs.ok == 'true'")(target),
+      step.if(x.and(check.outputs.ok.equals("true")))(target),
+    ]),
+    expectedGuard,
+  );
+  assertEquals(
+    stepsYaml([
+      step.if(x.and(check.outputs.ok.equals("true")))(target),
+      step.if("matrix.x == '1' && steps.check.outputs.ok == 'true'")(target),
+    ]),
+    expectedGuard,
+  );
+
+  // Case 2: absorption still drops absorbed check dependency instead of throwing a false cycle
+  const expectedAbsorbed = `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Target
+        if: matrix.x == '1'
+        run: target
+      - name: Check
+        id: check
+        if: matrix.x == '1'
+        run: echo ok=true >> $GITHUB_OUTPUT
+`;
+  assertEquals(
+    stepsYaml([
+      step.if("matrix.x == '1' && steps.check.outputs.ok == 'true'")(target),
+      step.if(x.and(check.outputs.ok.equals("true")))(target),
+      step.if(x)(target),
+      step.if(x).dependsOn(target)(check),
+    ]),
+    expectedAbsorbed,
+  );
+
+  // Case 3: workflow-level transitive absorption preserves job needs (Expressions M2)
+  const setupJob = job("setup", {
+    runsOn: "ubuntu-latest",
+    outputs: { a: expr("'1'"), b: expr("'2'") },
+    steps: [step({ run: "echo setup" })],
+  });
+  const a = expr("needs.setup.outputs.a").equals("1");
+  const b = expr("needs.setup.outputs.b").equals("2");
+  const d = expr("github.ref").equals("refs/heads/main");
+  const rawAB = new ExpressionValue(
+    "needs.setup.outputs.a == '1' || needs.setup.outputs.b == '2'",
+    setupJob,
+  );
+  const deployStep = step({ if: a.or(b), run: "echo deploy" });
+  const m2Yaml = workflow({
+    name: "ci",
+    on: ["push"],
+    jobs: [
+      setupJob,
+      job("deploy", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step.if(b).if(rawAB)(deployStep),
+          step.if(b).if(d)(deployStep),
+        ],
+      }),
+    ],
+  }).toYamlString();
+  assertStringIncludes(m2Yaml, "needs:\n      - setup");
+
+  // Case 4: workflow-level wrapper source masking preserves job needs (Expressions M1)
+  const c = expr("needs.setup.outputs.a").equals("1");
+  const f = expr("github.ref").equals("refs/heads/main");
+  const cf = c.and(f);
+  const cfWithSetup = cf.not()
+    .and(new ExpressionValue(cf.toExpression(), setupJob).not())
+    .not();
+  const dWithSetup = setupJob.outputs.b.equals("2");
+  const e = expr("github.event_name").equals("push");
+  const m1Yaml = workflow({
+    name: "ci",
+    on: ["push"],
+    jobs: [
+      setupJob,
+      job("deploy", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step({
+            if: cfWithSetup.and(dWithSetup.or(e)).and(e),
+            run: "echo hi",
+          }),
+        ],
+      }),
+    ],
+  }).toYamlString();
+  assertStringIncludes(m1Yaml, "needs:\n      - setup");
+
+  // Case 5: extractCommonFactors declines factoring when rebuilding a remainder
+  // from a branch with wrapper-only sources absorbs a term (avoids phantom Step/Job leaks)
+  {
+    const a = isTag();
+    const b = expr("matrix.b").equals("1");
+    const d = expr("matrix.d").equals("2");
+
+    // 5a: wrapper-only Step source on untyped expression (must not leak phantom step or false cycle)
+    const other = step({
+      id: "other",
+      name: "Other",
+      run: "echo v=1 >> $GITHUB_OUTPUT",
+      outputs: ["v"],
+    });
+    const untypedOther = expr("steps.other.outputs.v").equals("1");
+    const base = a.and(b.or(untypedOther));
+    const wrappedBase = base.not().and(
+      new ExpressionValue(base.toExpression(), other).not(),
+    ).not();
+    const t = step({ name: "T", run: "t" });
+    const out5a = stepsYaml([
+      step.if(wrappedBase.and(b))(t),
+      step.if(a.and(d))(t),
+    ]);
+    assertStringIncludes(out5a, "steps.other.outputs.v == ''1''");
+    assertStringIncludes(out5a, "- name: Other\n        id: other");
+
+    // 5b: wrapper-only Step source also present on absorbed child term
+    const s = step({
+      id: "s",
+      name: "S",
+      run: "echo x=1 >> $GITHUB_OUTPUT",
+      outputs: ["x"],
+    });
+    const c = expr("matrix.c").equals("3");
+    const baseS = a.and(s.outputs.x.equals("1").or(c));
+    const wrappedBaseS = baseS.not().and(
+      new ExpressionValue(baseS.toExpression(), s).not(),
+    ).not();
+    const out5b = stepsYaml([
+      step.if(wrappedBaseS.and(c))(t),
+      step.if(a.and(d))(t),
+    ]);
+    assertStringIncludes(out5b, "steps.s.outputs.x == ''1''");
+    assertStringIncludes(out5b, "- name: S\n        id: s");
+
+    // 5c: wrapper-only Job source (emitted if: stays consistent with needs: setup)
+    const untypedJobOut = expr("needs.setup.outputs.a").equals("1");
+    const baseJob = a.and(b.or(untypedJobOut));
+    const wrappedBaseJob = baseJob.not().and(
+      new ExpressionValue(baseJob.toExpression(), setupJob).not(),
+    ).not();
+    const out5c = workflow({
+      name: "ci",
+      on: {},
+      jobs: [
+        setupJob,
+        job("consumer", {
+          runsOn: "ubuntu-latest",
+          steps: [
+            step.if(wrappedBaseJob.and(b))(t),
+            step.if(a.and(d))(t),
+          ],
+        }),
+      ],
+    }).toYamlString();
+    assertStringIncludes(out5c, "needs.setup.outputs.a == ''1''");
+    assertStringIncludes(out5c, "needs:\n      - setup");
+  }
+});

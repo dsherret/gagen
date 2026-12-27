@@ -2251,3 +2251,99 @@ Deno.test("expr.defineObj handles __proto__ keys without mutating prototype", ()
   assertEquals(obj.ok.toExpression(), "true");
   assertEquals(obj.toString(), "[object Object]");
 });
+
+Deno.test("explicit wrapper sources are preserved when the same source also appears on another child", () => {
+  const setup: ExpressionSource = { id: "setup" };
+  const c = expr("needs.setup.outputs.c").equals("3");
+  const f = expr("github.ref").equals("refs/heads/main");
+  const dWithSetup = new ExpressionValue("needs.setup.outputs.d", setup).equals(
+    "4",
+  );
+  const e = expr("github.event_name").equals("push");
+
+  // 1. && flattening + absorption masking
+  const cf = c.and(f);
+  const cfWithSetup = cf.not()
+    .and(new ExpressionValue(cf.toExpression(), setup).not())
+    .not();
+  const andCond = cfWithSetup.and(dWithSetup.or(e)).and(e);
+  assertEquals(andCond.sources.has(setup), true);
+
+  // 2. symmetric || flattening + absorption masking
+  const cfOr = c.or(f);
+  const cfOrWithSetup = cfOr.not()
+    .and(new ExpressionValue(cfOr.toExpression(), setup).not())
+    .not();
+  const orCond = cfOrWithSetup.or(dWithSetup.and(e)).or(e);
+  assertEquals(orCond.sources.has(setup), true);
+
+  // 3. duplicate-term merge masking in mergeDuplicateSources
+  const sW: ExpressionSource = { id: "w" };
+  const a = expr("a").equals("1");
+  const b = expr("b").equals("2");
+  const ab = a.or(b);
+  const abWithW = ab.not()
+    .and(new ExpressionValue(ab.toExpression(), sW).not())
+    .not();
+  const right = abWithW.and(b);
+  const left = new ExpressionValue("a", sW).equals("1").or(b);
+  const merged = left.and(right);
+  assertEquals(merged.sources.has(sW), true);
+
+  // 4. NotCondition.not() without wrapper sources does not turn child sources into wrapper sources
+  const childSourced = new ExpressionValue("a", sW).equals("1").or(b);
+  const doubleNegated = childSourced.not().not();
+  const simplified = doubleNegated.and(b);
+  assertEquals(simplified.toExpression(), "b == '2'");
+  assertEquals(simplified.sources.has(sW), false);
+});
+
+Deno.test("deduplicatedLogical preserves sources across transitive absorption chains", () => {
+  const setup: ExpressionSource = { id: "setup" };
+  const a = expr("needs.setup.outputs.a").equals("1");
+  const b = expr("needs.setup.outputs.b").equals("2");
+  const d = expr("github.ref").equals("refs/heads/main");
+  const rawAB = new RawCondition(
+    "needs.setup.outputs.a == '1' || needs.setup.outputs.b == '2'",
+    new Set([setup]),
+  );
+
+  const cond = b.and(rawAB.or(d)).and(a.or(b));
+  assertEquals(cond.sources.has(setup), true);
+
+  // symmetric || case
+  const rawAndAB = new RawCondition(
+    "needs.setup.outputs.a == '1' && needs.setup.outputs.b == '2'",
+    new Set([setup]),
+  );
+  const orCond = b.or(rawAndAB.and(d)).or(a.and(b));
+  assertEquals(orCond.sources.has(setup), true);
+});
+
+Deno.test("mergeDuplicateSources prefers structured AST over identically-rendered RawCondition", () => {
+  const s1: ExpressionSource = { id: "s1" };
+  const s2: ExpressionSource = { id: "s2" };
+  const x = expr("matrix.x").equals("1");
+  const y = new ExpressionValue("steps.check.outputs.ok", s1).equals("true");
+  const structured = x.and(y);
+  const rawEmpty = new RawCondition(structured.toExpression(), new Set());
+  const rawSourced = new RawCondition(structured.toExpression(), new Set([s2]));
+
+  // merging RawCondition first with structured LogicalCondition keeps AST
+  const merged1 = rawEmpty.or(structured);
+  assertEquals(merged1[internal.flattenAnd]().length, 2);
+  assertEquals(merged1.sources.has(s1), true);
+
+  // merging sourced RawCondition first keeps both AST and wrapper source
+  const merged2 = rawSourced.or(structured);
+  assertEquals(merged2[internal.flattenAnd]().length, 2);
+  assertEquals(merged2.sources.has(s1), true);
+  assertEquals(merged2.sources.has(s2), true);
+
+  // nested RawCondition inside NotCondition upgrades when merged with structured
+  const notRaw = new RawCondition(structured.toExpression(), new Set()).not();
+  const notStruct = structured.not();
+  const mergedNot = notRaw.and(notStruct).not();
+  assertEquals(mergedNot[internal.flattenAnd]().length, 2);
+  assertEquals(mergedNot.sources.has(s1), true);
+});
