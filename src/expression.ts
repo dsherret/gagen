@@ -173,7 +173,7 @@ export abstract class Condition {
     if (this.isAlwaysFalse() || right.isAlwaysFalse()) {
       return new RawCondition("false", EMPTY_SOURCES);
     }
-    return deduplicatedLogical("&&", this, right);
+    return deduplicatedLogical("&&", [this, right]);
   }
 
   /** `this || other`, simplifying always-true/always-false operands */
@@ -189,7 +189,7 @@ export abstract class Condition {
       }
       return new RawCondition("true", EMPTY_SOURCES);
     }
-    return deduplicatedLogical("||", this, right);
+    return deduplicatedLogical("||", [this, right]);
   }
 
   /** `!this`, simplifying where the negation can be expressed directly */
@@ -884,52 +884,56 @@ export function containsStatusCheck(condition: Condition): boolean {
 }
 
 /**
- * Builds a logical condition (&&/||), deduplicating terms that appear on both
- * sides. For example, `(A && B).and(B && C)` produces `A && B && C` instead
- * of `A && B && B && C`.
+ * Combines conditions with `||` in a single pass so absorption and status-check
+ * preservation see all branches together without order-dependent prefix drops.
+ */
+export function orConditions(conditions: readonly Condition[]): Condition {
+  const nonFalse = conditions.filter((c) => !c.isAlwaysFalse());
+  const active = nonFalse.length > 0 ? nonFalse : [conditions[0]];
+  if (active.length === 1) return active[0];
+  if (active.some((c) => c.isAlwaysTrue())) {
+    if (active.some(containsStatusCheck)) {
+      return new FunctionCallCondition("always", [], EMPTY_SOURCES);
+    }
+    return new RawCondition("true", EMPTY_SOURCES);
+  }
+  return deduplicatedLogical("||", active);
+}
+
+/**
+ * Builds a logical condition (&&/||), deduplicating terms across all operands.
+ * For example, `(A && B).and(B && C)` produces `A && B && C` instead of
+ * `A && B && B && C`.
  */
 function deduplicatedLogical(
   op: "&&" | "||",
-  left: Condition,
-  right: Condition,
+  operands: readonly Condition[],
 ): Condition {
-  const leftTerms = op === "&&"
-    ? left[internal.flattenAnd]()
-    : left[internal.flattenOr]();
-  const rightTerms = op === "&&"
-    ? right[internal.flattenAnd]()
-    : right[internal.flattenOr]();
+  const operandTerms = operands.map((operand) =>
+    op === "&&" ? operand[internal.flattenAnd]() : operand[internal.flattenOr]()
+  );
+  const operandWrappers = operands.map((operand) =>
+    wrapperSourcesOf(operand, op)
+  );
 
   const termIndexByExpr = new Map<string, number>();
   const allTerms: Condition[] = [];
-  const fromLeft: boolean[] = [];
-  const fromRight: boolean[] = [];
-  for (const term of leftTerms) {
-    const expr = term.toExpression();
-    const existing = termIndexByExpr.get(expr);
-    if (existing !== undefined) {
-      allTerms[existing] = mergeDuplicateSources(allTerms[existing], term);
-      fromLeft[existing] = true;
-    } else {
-      termIndexByExpr.set(expr, allTerms.length);
-      allTerms.push(term);
-      fromLeft.push(true);
-      fromRight.push(false);
-    }
-  }
-  let uniqueCount = 0;
-  for (const term of rightTerms) {
-    const expr = term.toExpression();
-    const existing = termIndexByExpr.get(expr);
-    if (existing !== undefined) {
-      allTerms[existing] = mergeDuplicateSources(allTerms[existing], term);
-      fromRight[existing] = true;
-    } else {
-      termIndexByExpr.set(expr, allTerms.length);
-      allTerms.push(term);
-      fromLeft.push(false);
-      fromRight.push(true);
-      uniqueCount++;
+  const fromOperandWithWrapper: boolean[] = [];
+  let uniqueCountAfterFirst = 0;
+  for (let k = 0; k < operandTerms.length; k++) {
+    const hasWrapper = operandWrappers[k].size > 0;
+    for (const term of operandTerms[k]) {
+      const expr = term.toExpression();
+      const existing = termIndexByExpr.get(expr);
+      if (existing !== undefined) {
+        allTerms[existing] = mergeDuplicateSources(allTerms[existing], term);
+        if (hasWrapper) fromOperandWithWrapper[existing] = true;
+      } else {
+        termIndexByExpr.set(expr, allTerms.length);
+        allTerms.push(term);
+        fromOperandWithWrapper.push(hasWrapper);
+        if (k > 0) uniqueCountAfterFirst++;
+      }
     }
   }
 
@@ -939,10 +943,6 @@ function deduplicatedLogical(
   // enclosing operand cannot be attributed between surviving and dropped
   // children.
   const oppOp: "&&" | "||" = op === "&&" ? "||" : "&&";
-  const leftWrapper = wrapperSourcesOf(left, op);
-  const rightWrapper = wrapperSourcesOf(right, op);
-  const leftHasWrapperOnly = leftWrapper.size > 0;
-  const rightHasWrapperOnly = rightWrapper.size > 0;
   const childLists = allTerms.map((term) =>
     op === "&&" ? term[internal.flattenOr]() : term[internal.flattenAnd]()
   );
@@ -950,8 +950,7 @@ function deduplicatedLogical(
     children.length > 1 &&
     children.some((c) => termIndexByExpr.has(c.toExpression())) &&
     !hasWrapperOnlySources(allTerms[i], oppOp) &&
-    !(leftHasWrapperOnly && fromLeft[i]) &&
-    !(rightHasWrapperOnly && fromRight[i])
+    !fromOperandWithWrapper[i]
   );
   // iterate to a fixed point so a term is only absorbed when at least one
   // matching sibling survives rather than also being absorbed in the same pass
@@ -978,16 +977,65 @@ function deduplicatedLogical(
       !isAbsorbed[i] ||
       (!survivingHasStatusCheck && containsStatusCheck(term)),
   );
+  const restoredStatusIndices: number[] = [];
+  let restoredChildSets: Map<number, Set<string>> | undefined;
+  if (!survivingHasStatusCheck) {
+    for (let i = 0; i < allTerms.length; i++) {
+      if (isAbsorbed[i] && containsStatusCheck(allTerms[i])) {
+        restoredStatusIndices.push(i);
+      }
+    }
+    if (restoredStatusIndices.length > 1) {
+      // when restoring status-check compounds, drop any restored compound
+      // covered by a narrower-child-set restored status-check compound
+      restoredChildSets = new Map();
+      for (const idx of restoredStatusIndices) {
+        restoredChildSets.set(
+          idx,
+          new Set(childLists[idx].map((c) => c.toExpression())),
+        );
+      }
+      for (const j of restoredStatusIndices) {
+        const jSet = restoredChildSets.get(j)!;
+        for (const i of restoredStatusIndices) {
+          if (i === j) continue;
+          const iSet = restoredChildSets.get(i)!;
+          if (
+            (iSet.size < jSet.size || (iSet.size === jSet.size && i < j)) &&
+            isExprSubset(iSet, jSet)
+          ) {
+            kept[j] = false;
+            break;
+          }
+        }
+      }
+    }
+  }
   const hasAnyKept = kept.some(Boolean);
   if (hasAnyKept) {
-    // if an absorbed compound contains a child matching a surviving sibling,
-    // carry that matching child's sources onto the surviving sibling
+    // if an absorbed compound contains a child matching a surviving sibling
+    // (or surviving covering restored status-check compound), carry those
+    // matching child sources onto the surviving terms
     for (let i = 0; i < allTerms.length; i++) {
       if (kept[i]) continue;
       for (const child of childLists[i]) {
         const idx = termIndexByExpr.get(child.toExpression());
         if (idx !== undefined && kept[idx]) {
           allTerms[idx] = mergeDuplicateSources(allTerms[idx], child);
+        }
+      }
+      const jSet = restoredChildSets?.get(i);
+      if (jSet) {
+        for (const coverIdx of restoredStatusIndices) {
+          if (!kept[coverIdx]) continue;
+          const coverSet = restoredChildSets!.get(coverIdx)!;
+          if (isExprSubset(coverSet, jSet)) {
+            allTerms[coverIdx] = mergeMatchingChildSources(
+              allTerms[coverIdx],
+              allTerms[i],
+              oppOp,
+            );
+          }
         }
       }
     }
@@ -999,28 +1047,30 @@ function deduplicatedLogical(
   // left, keep the left shape while preserving any merged per-term or wrapper
   // sources
   if (
-    uniqueCount === 0 && !absorbedAny && allTerms.length === leftTerms.length
+    operands.length === 2 &&
+    uniqueCountAfterFirst === 0 && !absorbedAny &&
+    allTerms.length === operandTerms[0].length
   ) {
-    const termsUnchanged = allTerms.every((t, i) => t === leftTerms[i]);
+    const termsUnchanged = allTerms.every((t, i) => t === operandTerms[0][i]);
     if (termsUnchanged) {
-      return rightWrapper.size > 0
-        ? left[internal.withSources](rightWrapper)
-        : left;
+      return operandWrappers[1].size > 0
+        ? operands[0][internal.withSources](operandWrappers[1])
+        : operands[0];
     }
   }
 
   let result = terms.reduce((acc, term) =>
     new LogicalCondition(op, acc, term, sourcesFrom(acc, term))
   );
-  const leftHasAbsorbed = hasAnyKept &&
-    leftTerms.some((t) => !kept[termIndexByExpr.get(t.toExpression())!]);
-  const rightHasAbsorbed = hasAnyKept &&
-    rightTerms.some((t) => !kept[termIndexByExpr.get(t.toExpression())!]);
-  if (!leftHasAbsorbed && leftWrapper.size > 0) {
-    result = result[internal.withSources](leftWrapper);
-  }
-  if (!rightHasAbsorbed && rightWrapper.size > 0) {
-    result = result[internal.withSources](rightWrapper);
+  for (let k = 0; k < operandTerms.length; k++) {
+    if (operandWrappers[k].size === 0) continue;
+    const operandHasAbsorbed = hasAnyKept &&
+      operandTerms[k].some((t) =>
+        !kept[termIndexByExpr.get(t.toExpression())!]
+      );
+    if (!operandHasAbsorbed) {
+      result = result[internal.withSources](operandWrappers[k]);
+    }
   }
   return result;
 }
@@ -1113,13 +1163,26 @@ export function mergeMatchingAndChildSources(
   target: Condition,
   donor: Condition,
 ): Condition {
+  return mergeMatchingChildSources(target, donor, "&&");
+}
+
+function mergeMatchingChildSources(
+  target: Condition,
+  donor: Condition,
+  op: "&&" | "||",
+): Condition {
+  const donorChildren = op === "&&"
+    ? donor[internal.flattenAnd]()
+    : donor[internal.flattenOr]();
   const donorByExpr = new Map<string, Condition>();
-  for (const dc of donor[internal.flattenAnd]()) {
+  for (const dc of donorChildren) {
     const expr = dc.toExpression();
     const prev = donorByExpr.get(expr);
     donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
   }
-  const targetChildren = target[internal.flattenAnd]();
+  const targetChildren = op === "&&"
+    ? target[internal.flattenAnd]()
+    : target[internal.flattenOr]();
   let anyChanged = false;
   const mergedChildren = targetChildren.map((tc) => {
     const dc = donorByExpr.get(tc.toExpression());
@@ -1129,7 +1192,17 @@ export function mergeMatchingAndChildSources(
     return updated;
   });
   if (!anyChanged) return target;
-  return rebuildLogical("&&", mergedChildren, wrapperSourcesOf(target, "&&"));
+  return rebuildLogical(op, mergedChildren, wrapperSourcesOf(target, op));
+}
+
+function isExprSubset(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): boolean {
+  for (const expr of a) {
+    if (!b.has(expr)) return false;
+  }
+  return true;
 }
 
 /**

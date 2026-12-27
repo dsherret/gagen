@@ -10,6 +10,7 @@ import {
   isAlwaysTrue,
   mergeDuplicateSources,
   mergeMatchingAndChildSources,
+  orConditions,
   propertyAccess,
   wrapperSourcesOf,
 } from "./expression.ts";
@@ -4276,12 +4277,8 @@ function simplifyOrConditions(
   const factored = extractCommonFactors(terms);
   if (factored != null) return factored;
 
-  // OR the remaining conditions
-  let result = terms[0];
-  for (let i = 1; i < terms.length; i++) {
-    result = result.or(terms[i]);
-  }
-  return result;
+  // OR the remaining conditions together so absorption sees every branch
+  return orConditions(terms);
 }
 
 function deduplicateConditions(terms: Condition[]): Condition[] {
@@ -4482,11 +4479,40 @@ function applyAbsorption(terms: Condition[]): Condition[] {
   }
   const termSets = initialTermSets.filter((_, i) => !merged.has(i));
 
+  const pass1 = runAbsorptionPass(termSets, false);
+  if (
+    termSets.some(({ condition }) => containsStatusCheck(condition)) &&
+    !pass1.some(containsStatusCheck)
+  ) {
+    // rerun with status-check branches protected from non-status-check covers
+    // so status-check branches still absorb narrower status-check branches
+    return runAbsorptionPass(termSets, true);
+  }
+  return pass1;
+}
+
+function runAbsorptionPass(
+  baseTermSets: readonly { condition: Condition; terms: Set<string> }[],
+  preserveStatusChecks: boolean,
+): Condition[] {
+  const termSets = baseTermSets.map(({ condition, terms }) => ({
+    condition,
+    terms,
+  }));
+
   const absorbed = new Set<number>();
   for (let i = 0; i < termSets.length; i++) {
     if (absorbed.has(i)) continue;
+    const iHasStatusCheck = containsStatusCheck(termSets[i].condition);
     for (let j = 0; j < termSets.length; j++) {
       if (i === j || absorbed.has(j)) continue;
+      if (
+        preserveStatusChecks &&
+        !iHasStatusCheck &&
+        containsStatusCheck(termSets[j].condition)
+      ) {
+        continue;
+      }
       if (
         termSets[i].terms.size < termSets[j].terms.size &&
         isSubsetOf(termSets[i].terms, termSets[j].terms) &&
@@ -4521,7 +4547,7 @@ function applyAbsorption(terms: Condition[]): Condition[] {
   // `outer && (A || B)` when `A` and `B` are both present)
   for (let j = 0; j < termSets.length; j++) {
     if (absorbed.has(j)) continue;
-    const cover = findOrCover(j, termSets, absorbed);
+    const cover = findOrCover(j, termSets, absorbed, preserveStatusChecks);
     if (!cover) continue;
     absorbed.add(j);
     for (const { branch, coverIndices } of cover) {
@@ -4537,17 +4563,8 @@ function applyAbsorption(terms: Condition[]): Condition[] {
     }
   }
 
-  const survivingHasStatusCheck = termSets.some(
-    ({ condition }, i) => !absorbed.has(i) && containsStatusCheck(condition),
-  );
-  const kept = termSets.map(
-    ({ condition }, i) =>
-      !absorbed.has(i) ||
-      (!survivingHasStatusCheck && containsStatusCheck(condition)),
-  );
-
   return termSets
-    .filter((_, i) => kept[i])
+    .filter((_, i) => !absorbed.has(i))
     .map(({ condition }) => condition);
 }
 
@@ -4555,10 +4572,13 @@ function findOrCover(
   j: number,
   termSets: readonly { condition: Condition; terms: Set<string> }[],
   absorbed: ReadonlySet<number>,
+  preserveStatusChecks: boolean,
 ): { branch: Condition; coverIndices: number[] }[] | undefined {
   const jCond = termSets[j].condition;
   const jChildren = jCond[internal.flattenAnd]();
   if (hasWrapperOnlySources(jCond, "&&")) return undefined;
+  const requireStatusCheckCover = preserveStatusChecks &&
+    containsStatusCheck(jCond);
 
   for (const disjunct of jChildren) {
     const disjunctBranches = disjunct[internal.flattenOr]();
@@ -4571,6 +4591,7 @@ function findOrCover(
     const disjunctExpr = disjunct.toExpression();
     const cover: { branch: Condition; coverIndices: number[] }[] = [];
     let allCovered = true;
+    let anyStatusCheckCover = false;
     for (const branch of disjunctBranches) {
       const expanded = new Set<string>();
       for (const t of termSets[j].terms) {
@@ -4584,6 +4605,9 @@ function findOrCover(
         if (i === j || absorbed.has(i)) continue;
         if (isSubsetOf(termSets[i].terms, expanded)) {
           coverIndices.push(i);
+          if (containsStatusCheck(termSets[i].condition)) {
+            anyStatusCheckCover = true;
+          }
         }
       }
       if (coverIndices.length === 0) {
@@ -4592,7 +4616,9 @@ function findOrCover(
       }
       cover.push({ branch, coverIndices });
     }
-    if (allCovered) return cover;
+    if (allCovered && (!requireStatusCheckCover || anyStatusCheckCover)) {
+      return cover;
+    }
   }
   return undefined;
 }
@@ -4699,10 +4725,7 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
     result = result.and(commonConditions[i]);
   }
 
-  let orPart = remainders[0];
-  for (let i = 1; i < remainders.length; i++) {
-    orPart = orPart.or(remainders[i]);
-  }
+  const orPart = orConditions(remainders);
 
   if (allWrapperSources.size > 0) {
     // if .or() absorbed or simplified away any remainder from a branch with

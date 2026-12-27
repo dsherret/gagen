@@ -5731,7 +5731,7 @@ jobs:
       outRef,
       `      - name: Check
         id: check
-        if: '(github.ref == ''refs/heads/main'' && failure()) || startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''`,
+        if: '(startsWith(github.ref, ''refs/tags/'') && failure()) || (github.ref == ''refs/heads/main'' && failure()) || startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''`,
     );
   }
 
@@ -8457,5 +8457,386 @@ jobs:
         "Cycle detected in step ordering",
       );
     }
+  }
+});
+
+Deno.test("status-check preservation in absorption drops strictly narrower status-check branches", () => {
+  const x = expr("matrix.x").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const failure = conditions.status.failure();
+
+  // cyclic variant: x && failure() absorbs x && failure() && s.ok even when
+  // plain x forces status-check preservation
+  {
+    const deploy = step({
+      id: "d",
+      name: "Deploy",
+      run: "d",
+      outputs: ["d"],
+    });
+    const s = step({
+      id: "s",
+      name: "S",
+      if: deploy.outputs.d.equals("1"),
+      run: "s",
+      outputs: ["ok"],
+    });
+    const items = [
+      step.if(x.and(failure))(deploy),
+      step.if(x.and(failure).and(s.outputs.ok.equals("1")))(deploy),
+      step.if(x)(deploy),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: S\n"), false);
+      assertEquals(out.includes("steps.s.outputs.ok"), false);
+      assertStringIncludes(out, "failure()");
+      assertStringIncludes(out, "matrix.x == '1'");
+    }
+  }
+
+  // acyclic variant: strictly narrower status-check branch does not pull in S
+  {
+    const deploy = step({ id: "d2", name: "Deploy2", run: "d2" });
+    const s = step({ id: "s2", name: "S2", run: "s2", outputs: ["ok"] });
+    const out = stepsYaml([
+      step.if(x.and(failure))(deploy),
+      step.if(x.and(failure).and(s.outputs.ok.equals("1")))(deploy),
+      step.if(x)(deploy),
+    ]);
+    assertEquals(out.includes("- name: S2\n"), false);
+    assertEquals(out.includes("steps.s2.outputs.ok"), false);
+    assertStringIncludes(
+      out,
+      `      - name: Deploy2\n        id: d2\n        if: (matrix.x == '1' && failure()) || matrix.x == '1'`,
+    );
+  }
+
+  // OR-cover with status-check preservation:
+  // 1. a && failure() and b && failure() OR-cover (a || b) && failure() && s.ok
+  //    in both orders, keeping the same 4 surviving branches
+  {
+    const deploy = step({
+      id: "d3",
+      name: "Deploy3",
+      run: "d3",
+      outputs: ["d"],
+    });
+    const s = step({
+      id: "s3",
+      name: "S3",
+      if: deploy.outputs.d.equals("1"),
+      run: "s3",
+      outputs: ["ok"],
+    });
+    const items = [
+      step.if(a)(deploy),
+      step.if(b)(deploy),
+      step.if(a.and(failure))(deploy),
+      step.if(b.and(failure))(deploy),
+      step.if(a.or(b).and(failure).and(s.outputs.ok.equals("1")))(deploy),
+    ];
+    const outFwd = stepsYaml(items);
+    assertEquals(outFwd.includes("- name: S3\n"), false);
+    assertEquals(outFwd.includes("steps.s3.outputs.ok"), false);
+    assertStringIncludes(
+      outFwd,
+      `      - name: Deploy3\n        id: d3\n        if: matrix.a == '1' || matrix.b == '1' || (matrix.a == '1' && failure()) || (matrix.b == '1' && failure())`,
+    );
+    const outRev = stepsYaml([...items].reverse());
+    assertEquals(outRev.includes("- name: S3\n"), false);
+    assertEquals(outRev.includes("steps.s3.outputs.ok"), false);
+    assertStringIncludes(
+      outRev,
+      `      - name: Deploy3\n        id: d3\n        if: (matrix.b == '1' && failure()) || (matrix.a == '1' && failure()) || matrix.b == '1' || matrix.a == '1'`,
+    );
+  }
+
+  // 2. non-status-check a and b do not OR-cover the only status-check branch,
+  //    while (a || b) && failure() still strictly absorbs the narrower s.ok branch
+  {
+    const deploy = step({
+      id: "d4",
+      name: "Deploy4",
+      run: "d4",
+      outputs: ["d"],
+    });
+    const s = step({
+      id: "s4",
+      name: "S4",
+      if: deploy.outputs.d.equals("1"),
+      run: "s4",
+      outputs: ["ok"],
+    });
+    const items = [
+      step.if(a)(deploy),
+      step.if(b)(deploy),
+      step.if(a.or(b).and(failure))(deploy),
+      step.if(a.or(b).and(failure).and(s.outputs.ok.equals("1")))(deploy),
+    ];
+    const outFwd = stepsYaml(items);
+    assertEquals(outFwd.includes("- name: S4\n"), false);
+    assertEquals(outFwd.includes("steps.s4.outputs.ok"), false);
+    assertStringIncludes(
+      outFwd,
+      `      - name: Deploy4\n        id: d4\n        if: matrix.a == '1' || matrix.b == '1' || ((matrix.a == '1' || matrix.b == '1') && failure())`,
+    );
+    const outRev = stepsYaml([...items].reverse());
+    assertEquals(outRev.includes("- name: S4\n"), false);
+    assertEquals(outRev.includes("steps.s4.outputs.ok"), false);
+    assertStringIncludes(
+      outRev,
+      `      - name: Deploy4\n        id: d4\n        if: ((matrix.a == '1' || matrix.b == '1') && failure()) || matrix.b == '1' || matrix.a == '1'`,
+    );
+  }
+
+  // 3. status check inside one disjunct branch: [b, failure() && b,
+  //    (failure() || a) && b && s.ok] absorbs the s.ok branch in both orders
+  {
+    const deploy = step({
+      id: "d5",
+      name: "Deploy5",
+      run: "d5",
+      outputs: ["d"],
+    });
+    const s = step({
+      id: "s5",
+      name: "S5",
+      if: deploy.outputs.d.equals("1"),
+      run: "s5",
+      outputs: ["ok"],
+    });
+    const items = [
+      step.if(b)(deploy),
+      step.if(failure.and(b))(deploy),
+      step.if(failure.or(a).and(b).and(s.outputs.ok.equals("1")))(deploy),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: S5\n"), false);
+      assertEquals(out.includes("steps.s5.outputs.ok"), false);
+      assertStringIncludes(out, "failure()");
+      assertStringIncludes(out, "matrix.b == '1'");
+    }
+  }
+
+  // 4. partial status-check OR-cover: [a, b, a && failure(),
+  //    (a || b) && failure() && s.ok] absorbs the s.ok branch in both orders
+  {
+    const deploy = step({
+      id: "d6",
+      name: "Deploy6",
+      run: "d6",
+      outputs: ["d"],
+    });
+    const s = step({
+      id: "s6",
+      name: "S6",
+      if: deploy.outputs.d.equals("1"),
+      run: "s6",
+      outputs: ["ok"],
+    });
+    const items = [
+      step.if(a)(deploy),
+      step.if(b)(deploy),
+      step.if(a.and(failure))(deploy),
+      step.if(a.or(b).and(failure).and(s.outputs.ok.equals("1")))(deploy),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: S6\n"), false);
+      assertEquals(out.includes("steps.s6.outputs.ok"), false);
+      assertStringIncludes(out, "matrix.a == '1' && failure()");
+    }
+  }
+
+  // 5. multiple incomparable status-check branches are order-independent both
+  //    at top level and after common-factor extraction
+  {
+    const y = expr("matrix.y").equals("1");
+    const c = expr("matrix.c").equals("1");
+    const deploy = step({ id: "d7", name: "Deploy7", run: "d7" });
+    const s = step({ id: "s7", name: "S7", run: "s7", outputs: ["ok"] });
+    const orders = [
+      [
+        step.if(y.and(failure).and(s.outputs.ok.equals("1")))(deploy),
+        step.if(x.and(failure))(deploy),
+        step.if(y)(deploy),
+        step.if(x)(deploy),
+      ],
+      [
+        step.if(x.and(failure))(deploy),
+        step.if(y.and(failure).and(s.outputs.ok.equals("1")))(deploy),
+        step.if(x)(deploy),
+        step.if(y)(deploy),
+      ],
+      [
+        step.if(x)(deploy),
+        step.if(y)(deploy),
+        step.if(x.and(failure))(deploy),
+        step.if(y.and(failure).and(s.outputs.ok.equals("1")))(deploy),
+      ],
+    ];
+    for (const list of orders) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: S7\n");
+      assertStringIncludes(out, "matrix.x == '1' && failure()");
+      assertStringIncludes(
+        out,
+        "matrix.y == '1' && failure() && steps.s7.outputs.ok == '1'",
+      );
+    }
+
+    const deployFactored = step({ id: "d8", name: "Deploy8", run: "d8" });
+    const sFactored = step({
+      id: "s8",
+      name: "S8",
+      run: "s8",
+      outputs: ["ok"],
+    });
+    const factoredOrders = [
+      [
+        step.if(c.and(y).and(failure).and(sFactored.outputs.ok.equals("1")))(
+          deployFactored,
+        ),
+        step.if(c.and(x).and(failure))(deployFactored),
+        step.if(c.and(y))(deployFactored),
+        step.if(c.and(x))(deployFactored),
+      ],
+      [
+        step.if(c.and(x).and(failure))(deployFactored),
+        step.if(c.and(y).and(failure).and(sFactored.outputs.ok.equals("1")))(
+          deployFactored,
+        ),
+        step.if(c.and(x))(deployFactored),
+        step.if(c.and(y))(deployFactored),
+      ],
+    ];
+    for (const list of factoredOrders) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: S8\n");
+      assertStringIncludes(out, "matrix.x == '1' && failure()");
+      assertStringIncludes(
+        out,
+        "matrix.y == '1' && failure() && steps.s8.outputs.ok == '1'",
+      );
+    }
+  }
+
+  // 6. matching AND-child sources survive Pass 2 strict-subset and OR-cover
+  //    absorption while dropped branch sources do not leak
+  {
+    const chk = step({
+      id: "chk_src",
+      name: "ChkSrc",
+      run: "chk",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      id: "d9",
+      name: "Deploy9",
+      run: "d9",
+      outputs: ["d"],
+    });
+    const s = step({
+      id: "s9",
+      name: "S9",
+      if: deploy.outputs.d.equals("1"),
+      run: "s9",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.chk_src.outputs.ok").equals("1");
+    const outStrict = stepsYaml([
+      step.if(untypedChk)(deploy),
+      step.if(untypedChk.and(failure))(deploy),
+      step.if(
+        chk.outputs.ok.equals("1").and(failure).and(s.outputs.ok.equals("1")),
+      )(deploy),
+    ]);
+    assertStringIncludes(outStrict, "- name: ChkSrc\n");
+    assertEquals(outStrict.includes("- name: S9\n"), false);
+    assertEquals(
+      outStrict.indexOf("- name: ChkSrc\n") <
+        outStrict.indexOf("- name: Deploy9\n"),
+      true,
+    );
+
+    const chkOr = step({
+      id: "chk_or",
+      name: "ChkOr",
+      run: "chk",
+      outputs: ["ok"],
+    });
+    const deployOr = step({
+      id: "d10",
+      name: "Deploy10",
+      run: "d10",
+      outputs: ["d"],
+    });
+    const sOr = step({
+      id: "s10",
+      name: "S10",
+      if: deployOr.outputs.d.equals("1"),
+      run: "s10",
+      outputs: ["ok"],
+    });
+    const untypedChkOr = expr("steps.chk_or.outputs.ok").equals("1");
+    const outOr = stepsYaml([
+      step.if(untypedChkOr)(deployOr),
+      step.if(b)(deployOr),
+      step.if(untypedChkOr.and(failure))(deployOr),
+      step.if(
+        chkOr.outputs.ok.equals("1").or(b).and(failure).and(
+          sOr.outputs.ok.equals("1"),
+        ),
+      )(deployOr),
+    ]);
+    assertStringIncludes(outOr, "- name: ChkOr\n");
+    assertEquals(outOr.includes("- name: S10\n"), false);
+    assertEquals(
+      outOr.indexOf("- name: ChkOr\n") <
+        outOr.indexOf("- name: Deploy10\n"),
+      true,
+    );
+  }
+
+  // 7. direct chained .or() / .and() passed as a single step.if() drops
+  //    strictly narrower restored status-check branches
+  {
+    const deploy = step({
+      id: "d11",
+      name: "Deploy11",
+      run: "d11",
+      outputs: ["d"],
+    });
+    const s = step({
+      id: "s11",
+      name: "S11",
+      if: deploy.outputs.d.equals("1"),
+      run: "s11",
+      outputs: ["ok"],
+    });
+    const chainedOr = x
+      .or(x.and(failure))
+      .or(x.and(failure).and(s.outputs.ok.equals("1")));
+    const outOr = stepsYaml([step.if(chainedOr)(deploy)]);
+    assertEquals(outOr.includes("- name: S11\n"), false);
+    assertEquals(outOr.includes("steps.s11.outputs.ok"), false);
+    assertStringIncludes(
+      outOr,
+      `      - name: Deploy11\n        id: d11\n        if: matrix.x == '1' || (matrix.x == '1' && failure())`,
+    );
+
+    const chainedAnd = x
+      .and(x.or(failure))
+      .and(x.or(failure).or(s.outputs.ok.equals("1")));
+    const outAnd = stepsYaml([step.if(chainedAnd)(deploy)]);
+    assertEquals(outAnd.includes("- name: S11\n"), false);
+    assertEquals(outAnd.includes("steps.s11.outputs.ok"), false);
+    assertStringIncludes(
+      outAnd,
+      `      - name: Deploy11\n        id: d11\n        if: matrix.x == '1' && (matrix.x == '1' || failure())`,
+    );
   }
 });

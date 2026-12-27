@@ -2362,3 +2362,58 @@ Deno.test("mergeDuplicateSources prefers structured AST over identically-rendere
     notWithWrapper,
   );
 });
+
+Deno.test("deduplicatedLogical drops narrower restored status-check compounds and preserves matching sources", () => {
+  const sKeep: ExpressionSource = { id: "keep" };
+  const sDrop: ExpressionSource = { id: "drop" };
+  const x = expr("matrix.x").equals("1");
+  const failure = conditions.status.failure();
+  const dropped = new ExpressionValue("steps.drop.outputs.ok", sDrop).equals(
+    "1",
+  );
+
+  // all permutations of chained .or() drop the strictly narrower status-check term
+  const orPerms = [
+    x.or(x.and(failure)).or(x.and(failure).and(dropped)),
+    x.or(x.and(failure).and(dropped)).or(x.and(failure)),
+    x.and(failure).or(x).or(x.and(failure).and(dropped)),
+    x.and(failure).or(x.and(failure).and(dropped)).or(x),
+    x.and(failure).and(dropped).or(x).or(x.and(failure)),
+    x.and(failure).and(dropped).or(x.and(failure)).or(x),
+  ];
+  for (const cond of orPerms) {
+    assertEquals(cond.sources.has(sDrop), false);
+    assertEquals(cond.toExpression().includes("steps.drop"), false);
+    assertEquals(cond.toExpression().includes("failure()"), true);
+  }
+
+  // symmetric chained .and() drops the strictly narrower restored status-check term
+  const andPerms = [
+    x.and(x.or(failure)).and(x.or(failure).or(dropped)),
+    x.and(x.or(failure).or(dropped)).and(x.or(failure)),
+    x.or(failure).and(x.or(failure).or(dropped)).and(x),
+    x.or(failure).or(dropped).and(x.or(failure)).and(x),
+  ];
+  for (const cond of andPerms) {
+    assertEquals(cond.sources.has(sDrop), false);
+    assertEquals(cond.toExpression().includes("steps.drop"), false);
+    assertEquals(cond.toExpression().includes("failure()"), true);
+  }
+
+  // matching child sources transfer onto surviving restored status-check compound
+  const rawKeep = new RawCondition("steps.keep.outputs.ok == '1'", new Set());
+  const typedKeep = new ExpressionValue("steps.keep.outputs.ok", sKeep).equals(
+    "1",
+  );
+  const mergedOr = rawKeep
+    .or(rawKeep.and(failure))
+    .or(typedKeep.and(failure).and(dropped));
+  assertEquals(mergedOr.sources.has(sKeep), true);
+  assertEquals(mergedOr.sources.has(sDrop), false);
+
+  const mergedAnd = rawKeep
+    .and(rawKeep.or(failure))
+    .and(typedKeep.or(failure).or(dropped));
+  assertEquals(mergedAnd.sources.has(sKeep), true);
+  assertEquals(mergedAnd.sources.has(sDrop), false);
+});
