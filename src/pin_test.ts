@@ -1784,6 +1784,63 @@ Deno.test("cli does not walk past the closest .github or .git boundary into a pa
   }
 });
 
+Deno.test("cli ignores node_modules and TypeScript declaration files", async () => {
+  const dtsContent =
+    'export interface Helper { writeOrLint(): void; ref: "actions/checkout@v5"; }\n';
+  const dir = createTempDir({
+    ".github/workflows/ci.mjs": generateScript,
+    ".github/workflows/types.d.ts": dtsContent,
+    ".github/workflows/extra.d.mts": dtsContent,
+    ".github/workflows/common.d.cts": dtsContent,
+    ".github/workflows/node_modules/gagen/esm/write.js":
+      '// writeOrLint\nthrow new Error("node_modules script should not run");\n',
+    ".github/workflows/node_modules/gagen/esm/write.d.ts":
+      "export function writeOrLint(): void;\n",
+    ".github/actions/my-action/node_modules/pkg/ci.yml":
+      `jobs:\n  a:\n    steps:\n      - uses: actions/checkout@${OTHER_HASH} # v9\n`,
+    ".github/actions/my-action/node_modules/pkg/index.js":
+      'const ref = "actions/checkout@v5";\n',
+    ".github/workflows/existing.yml":
+      `jobs:\n  a:\n    steps:\n      - uses: actions/checkout@${HASH} # v6\n`,
+    ".github/workflows/pull.ts": 'const checkout = "actions/checkout@v5";\n',
+  });
+  try {
+    // default run executes only the user script, not node_modules or .d.*ts files
+    const gen = await runCliIn(dir, []);
+    assertEquals(gen.exitCode, undefined);
+    assertEquals(gen.output.split("\n").length, 1);
+    assertStringIncludes(gen.output, "Generating");
+    assertStringIncludes(gen.output, "ci.mjs");
+    assertEquals(
+      fs.existsSync(join(dir, ".github/workflows/ci.generated.yml")),
+      true,
+    );
+
+    // --pull-versions ignores yaml and scripts inside node_modules and .d.*ts files
+    const pull = await runCliIn(dir, ["--pull-versions"]);
+    assertEquals(pull.exitCode, undefined);
+    assertEquals(
+      fs.readFileSync(join(dir, ".github/workflows/pull.ts"), "utf8"),
+      'const checkout = "actions/checkout@v6";\n',
+    );
+    for (const file of ["types.d.ts", "extra.d.mts", "common.d.cts"]) {
+      assertEquals(
+        fs.readFileSync(join(dir, `.github/workflows/${file}`), "utf8"),
+        dtsContent,
+      );
+    }
+    assertEquals(
+      fs.readFileSync(
+        join(dir, ".github/actions/my-action/node_modules/pkg/index.js"),
+        "utf8",
+      ),
+      'const ref = "actions/checkout@v5";\n',
+    );
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
 // --- helpers ---
 
 function roundTrip(original: string): string {

@@ -230,20 +230,24 @@ function repoRootOf(dirs: string[]): string {
   return dirname(dirname(dirs[0]));
 }
 
+const DECLARATION_FILE_RE = /\.d\.[cm]?ts$/;
+
 function findScriptFiles(dir: string): string[] {
-  return findFiles(dir, SCRIPT_EXTENSIONS);
+  return findFiles(dir, SCRIPT_EXTENSIONS).filter(
+    (file) => !DECLARATION_FILE_RE.test(file),
+  );
 }
 
 function findFiles(dir: string, extensions: readonly string[]): string[] {
   const results: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = resolve(dir, entry.name);
-    const files = entry.isDirectory()
-      ? findFiles(fullPath, extensions)
-      : extensions.some((ext) => entry.name.endsWith(ext))
-      ? [fullPath]
-      : [];
-    results.push(...files);
+    if (entry.isDirectory()) {
+      if (entry.name === "node_modules") continue;
+      results.push(...findFiles(fullPath, extensions));
+    } else if (extensions.some((ext) => entry.name.endsWith(ext))) {
+      results.push(fullPath);
+    }
   }
   return results;
 }
