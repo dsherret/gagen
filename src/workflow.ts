@@ -175,7 +175,7 @@ export class Workflow {
     }
 
     // jobs
-    const jobs: Record<string, unknown> = {};
+    const jobs: Record<string, unknown> = Object.create(null);
     for (const [id, job] of this.#jobs) {
       this.#assertNeedsAreInWorkflow(id, job, stepOwners);
       jobs[id] = job[internal.toYaml](stepOwners);
@@ -264,7 +264,7 @@ export const workflow: WorkflowFunction = Object.assign(
 function serializeTriggers(
   triggers: WorkflowTriggers,
 ): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
+  const result: Record<string, unknown> = Object.create(null);
   for (const [event, value] of Object.entries(triggers)) {
     if (value == null) continue;
     if (typeof value === "object" && !Array.isArray(value)) {
@@ -302,7 +302,7 @@ function serializeTriggerObject(
     }
   }
 
-  const result: Record<string, unknown> = {};
+  const result: Record<string, unknown> = Object.create(null);
   for (const [key, value] of Object.entries(obj)) {
     if (value == null) continue;
     result[camelToKebab(key)] = key === "inputs"
@@ -338,7 +338,7 @@ function serializeTriggerInputs(event: string, inputs: unknown): unknown {
 function omitUndefined(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(omitUndefined);
   if (typeof value === "object" && value !== null) {
-    const result: Record<string, unknown> = {};
+    const result: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(value)) {
       if (v !== undefined) result[k] = omitUndefined(v);
     }
@@ -348,7 +348,9 @@ function omitUndefined(value: unknown): unknown {
 }
 
 function wrongInputsError(event: string, definedFor: string): Error {
-  const helper = INPUTS_HELPERS[event];
+  const helper = Object.hasOwn(INPUTS_HELPERS, event)
+    ? INPUTS_HELPERS[event]
+    : undefined;
   return new Error(
     `on.${event}.inputs received ${definedFor} inputs. ` +
       (helper == null

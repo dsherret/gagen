@@ -1348,3 +1348,110 @@ jobs:
     'Job "bad" output "__proto__" references step "missing", which is not one of the job\'s steps.',
   );
 });
+
+Deno.test("workflow, triggers, env, services, and matrix serialize __proto__ keys safely", () => {
+  setup();
+  const matrix = job.defineMatrix({
+    include: [{
+      os: "ubuntu-latest",
+      meta: { ["__proto__"]: { tag: "nested" } },
+    }],
+  });
+  const protoJob = job("__proto__", {
+    runsOn: "ubuntu-latest",
+    permissions: { ["__proto__"]: "read" } as unknown as Record<string, "read">,
+    env: { ["__proto__"]: "job-env" },
+    services: { ["__proto__"]: { image: "redis:7" } },
+    strategy: { matrix },
+    steps: [step({ run: "echo first", env: { ["__proto__"]: "step-env" } })],
+  });
+  const plainMatrixJob = job("plain_matrix", {
+    runsOn: "ubuntu-latest",
+    strategy: { matrix: { ["__proto__"]: ["a"] } },
+    steps: [step({ run: "echo plain" })],
+  });
+  const after = job("after", {
+    runsOn: "ubuntu-latest",
+    needs: [protoJob],
+    steps: [step({ run: "echo after" })],
+  });
+
+  const yaml = workflow({
+    name: "ci",
+    env: { ["__proto__"]: "wf-env", OTHER: "2" },
+    on: {
+      workflow_dispatch: {
+        inputs: { ["__proto__"]: { type: "string", default: "x" } },
+      },
+      workflow_call: {
+        inputs: { ["__proto__"]: { type: "string" } },
+        outputs: { ["__proto__"]: { value: "${{ jobs.after.outputs.x }}" } },
+        secrets: { ["__proto__"]: { required: true } },
+      },
+      ["__proto__"]: { ["__proto__"]: "custom" },
+    },
+    jobs: [protoJob, plainMatrixJob, after],
+  }).toYamlString();
+
+  assertEquals(
+    yaml,
+    `name: ci
+on:
+  workflow_dispatch:
+    inputs:
+      __proto__:
+        type: string
+        default: x
+  workflow_call:
+    inputs:
+      __proto__:
+        type: string
+    outputs:
+      __proto__:
+        value: '\${{ jobs.after.outputs.x }}'
+    secrets:
+      __proto__:
+        required: true
+  __proto__:
+    __proto__: custom
+env:
+  __proto__: wf-env
+  OTHER: '2'
+jobs:
+  __proto__:
+    runs-on: ubuntu-latest
+    permissions:
+      __proto__: read
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            meta:
+              __proto__:
+                tag: nested
+    env:
+      __proto__: job-env
+    services:
+      __proto__:
+        image: 'redis:7'
+    steps:
+      - env:
+          __proto__: step-env
+        run: echo first
+  plain_matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        __proto__:
+          - a
+    steps:
+      - run: echo plain
+  after:
+    needs:
+      - __proto__
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo after
+`,
+  );
+});

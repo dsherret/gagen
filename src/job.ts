@@ -1595,7 +1595,7 @@ export class Job implements ExpressionSource {
     }
 
     if (config.services != null) {
-      const services: Record<string, unknown> = {};
+      const services: Record<string, unknown> = Object.create(null);
       for (const [name, svc] of Object.entries(config.services)) {
         services[name] = serializeService(svc);
       }

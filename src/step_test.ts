@@ -5205,3 +5205,21 @@ jobs:
 `,
   );
 });
+
+Deno.test("Step.outputs handles __proto__ without mutating its prototype", () => {
+  setup();
+  const s = step({
+    id: "s",
+    run: "echo __proto__=1 >> $GITHUB_OUTPUT",
+    outputs: ["__proto__"] as const,
+  });
+
+  assertEquals(Object.hasOwn(s.outputs, "__proto__"), true);
+  assertEquals(Object.keys(s.outputs), ["__proto__"]);
+  assertEquals(
+    s.outputs["__proto__"].expression,
+    "steps.s.outputs.__proto__",
+  );
+  assertEquals(Object.prototype.toString.call(s.outputs), "[object Object]");
+  assertEquals(s.outputs.toString(), "[object Object]");
+});

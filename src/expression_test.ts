@@ -2243,3 +2243,11 @@ Deno.test("literal accepts union values spanning boolean and string | number", (
   assertEquals(unionResult instanceof ExpressionValue, true);
   assertEquals(strOrBoolResult instanceof Condition, true);
 });
+
+Deno.test("expr.defineObj handles __proto__ keys without mutating prototype", () => {
+  const obj = expr.defineObj({ ["__proto__"]: "val", ok: true });
+  assertEquals(Object.hasOwn(obj, "__proto__"), true);
+  assertEquals(obj["__proto__"].expression, "'val'");
+  assertEquals(obj.ok.toExpression(), "true");
+  assertEquals(obj.toString(), "[object Object]");
+});

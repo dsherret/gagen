@@ -116,9 +116,9 @@ export function exposeInputExpressions(
 function serializeInputDefs(
   defs: Record<string, object>,
 ): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
+  const result: Record<string, unknown> = Object.create(null);
   for (const [name, def] of Object.entries(defs)) {
-    const serialized: Record<string, unknown> = {};
+    const serialized: Record<string, unknown> = Object.create(null);
     for (const [key, value] of Object.entries(def)) {
       if (value !== undefined) serialized[key] = value;
     }
