@@ -23,6 +23,7 @@ import {
   type ConditionLike,
   type ConfigValue,
   crossJobDepsOf,
+  isDeadWaitCancelRef,
   normalizeStepLike,
   serializeConditionLike,
   serializeConfigValues,
@@ -1044,10 +1045,12 @@ export class Job implements ExpressionSource {
     }
     const isEmitted = (s: Step<string>): boolean => {
       if (!visibleSteps.has(s)) return false;
-      const targets = waitCancelTargets(s);
-      if (targets == null) return true;
+      const refs = waitCancelTargetRefs(s);
+      if (refs == null) return true;
       const kind = s.config.cancel != null ? "cancel" : "wait";
-      for (const target of targets) {
+      for (const ref of refs) {
+        if (isDeadWaitCancelRef(ref)) continue;
+        const target = unwrapStep(ref);
         if (!graph.has(target) && !droppedSteps.has(target)) {
           throw new Error(
             `${owner} ${kind} step references step "${
@@ -1056,7 +1059,9 @@ export class Job implements ExpressionSource {
           );
         }
       }
-      return targets.some((target) => visibleSteps.has(target));
+      return refs.some((ref) =>
+        !isDeadWaitCancelRef(ref) && visibleSteps.has(unwrapStep(ref))
+      );
     };
     const serialize = (s: Step<string>) =>
       s[internal.toYaml](effectiveConditions.get(s), visibleSteps);
@@ -1203,20 +1208,23 @@ function hasOnlyDroppedWaitCancelTargets(
   graph: Map<Step<string>, GraphEntry>,
   droppedSteps: ReadonlySet<Step<string>>,
 ): boolean {
-  const targets = waitCancelTargets(step);
-  if (targets == null) return false;
-  return targets.every((t) =>
-    graph.has(t) ? isDroppedStep(t, graph) : droppedSteps.has(t)
-  );
+  const refs = waitCancelTargetRefs(step);
+  if (refs == null) return false;
+  return refs.every((ref) => {
+    if (isDeadWaitCancelRef(ref)) return true;
+    const t = unwrapStep(ref);
+    return graph.has(t) ? isDroppedStep(t, graph) : droppedSteps.has(t);
+  });
 }
 
-function waitCancelTargets(step: Step<string>): Step<string>[] | undefined {
-  if (step.config.cancel != null) return [unwrapStep(step.config.cancel)];
+function waitCancelTargetRefs(
+  step: Step<string>,
+): readonly StepLike[] | undefined {
+  if (step.config.cancel != null) return [step.config.cancel];
   if (step.config.wait != null) {
-    const refs = Array.isArray(step.config.wait)
+    return Array.isArray(step.config.wait)
       ? step.config.wait
-      : [step.config.wait];
-    return refs.map(unwrapStep);
+      : [step.config.wait as StepLike];
   }
   return undefined;
 }
