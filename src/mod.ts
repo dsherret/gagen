@@ -104,7 +104,9 @@ export const defineMatrix: typeof job_.defineMatrix = job_.defineMatrix;
 /** @deprecated Use `expr.defineObj` instead. */
 export const defineExprObj: typeof expr_.defineObj = expr_.defineObj;
 
-// run the cli
-if (import.meta.main) {
+// run the cli when invoked directly under Deno (short-circuit before
+// import.meta.main so dnt's Node ponyfill is not called when process.argv[1]
+// is undefined under `node -e`, stdin, or REPL)
+if ("Deno" in globalThis && import.meta.main) {
   import("./cli.ts").then((mod) => mod.runCli());
 }

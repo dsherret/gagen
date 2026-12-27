@@ -43,3 +43,18 @@ await build({
     );
   },
 });
+
+// verify the emitted modules import cleanly when process.argv[1] is undefined
+// (e.g. `node -e`, stdin, or REPL)
+const check = new Deno.Command("node", {
+  args: [
+    "--input-type=module",
+    "-e",
+    "import './npm/esm/mod.js'; import './npm/esm/cli.js';",
+  ],
+  stdout: "inherit",
+  stderr: "inherit",
+}).outputSync();
+if (!check.success) {
+  throw new Error("Node eval smoke check failed for built npm package.");
+}
