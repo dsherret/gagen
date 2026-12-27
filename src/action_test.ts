@@ -379,3 +379,91 @@ Deno.test("action serializes expressions in env and run", () => {
     run: "dprint check ${{ inputs.args }}",
   });
 });
+
+Deno.test("action serializes Object.prototype-named string outputs alongside expression outputs", () => {
+  setup();
+  const s = step({
+    id: "s",
+    shell: "bash",
+    run: "echo a=1 >> $GITHUB_OUTPUT",
+    outputs: ["a"] as const,
+  });
+
+  const yaml = action({
+    name: "my-action",
+    description: "Example",
+    outputs: {
+      a: { description: "First", value: s.outputs.a },
+      toString: {
+        description: "Stringified",
+        value: "${{ steps.s.outputs.raw }}",
+      },
+      valueOf: { description: "Value", value: "plain" },
+      constructor: { description: "Ctor", value: "ctor" },
+      hasOwnProperty: { description: "Own", value: s.outputs.a },
+    },
+    steps: [s],
+  }).toYamlString();
+
+  const parsed = parse(yaml) as {
+    outputs: Record<string, { description: string; value: string }>;
+  };
+  assertEquals(parsed.outputs, {
+    a: { description: "First", value: "${{ steps.s.outputs.a }}" },
+    toString: {
+      description: "Stringified",
+      value: "${{ steps.s.outputs.raw }}",
+    },
+    valueOf: { description: "Value", value: "plain" },
+    constructor: { description: "Ctor", value: "ctor" },
+    hasOwnProperty: { description: "Own", value: "${{ steps.s.outputs.a }}" },
+  });
+
+  // computed ["__proto__"] output works as both a string and an ExpressionValue
+  const protoStrYaml = action({
+    name: "proto-str",
+    description: "Example",
+    outputs: {
+      a: { description: "First", value: s.outputs.a },
+      ["__proto__"]: { description: "Proto str", value: "raw-proto" },
+    },
+    steps: [s],
+  }).toYamlString();
+  assertStringIncludes(
+    protoStrYaml,
+    `  __proto__:\n    description: Proto str\n    value: raw-proto\n`,
+  );
+
+  const protoExprYaml = action({
+    name: "proto-expr",
+    description: "Example",
+    outputs: {
+      ["__proto__"]: { description: "Proto expr", value: s.outputs.a },
+    },
+    steps: [s],
+  }).toYamlString();
+  assertStringIncludes(
+    protoExprYaml,
+    `  __proto__:\n    description: Proto expr\n    value: '\${{ steps.s.outputs.a }}'\n`,
+  );
+
+  const other = step({
+    id: "other",
+    shell: "bash",
+    run: "echo x=1 >> $GITHUB_OUTPUT",
+    outputs: ["x"] as const,
+  });
+  assertThrows(
+    () =>
+      action({
+        name: "proto-invalid",
+        description: "Example",
+        outputs: {
+          ["__proto__"]: { description: "Bad", value: other.outputs.x },
+        },
+        steps: [s],
+      }).toYamlString(),
+    Error,
+    'Action "proto-invalid" output "__proto__" references step "other", which is not one of the action\'s steps.',
+  );
+});

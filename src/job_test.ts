@@ -1279,3 +1279,72 @@ jobs:
 `,
   );
 });
+
+Deno.test("job outputs handle __proto__ keys for serialization, access, validation, and needs", () => {
+  setup();
+  const s = step({
+    id: "s",
+    run: "echo a=1 >> $GITHUB_OUTPUT",
+    outputs: ["a"] as const,
+  });
+  const first = job("first", {
+    runsOn: "ubuntu-latest",
+    steps: [s],
+    outputs: { ["__proto__"]: s.outputs.a },
+  });
+  assertEquals(Object.hasOwn(first.outputs, "__proto__"), true);
+  assertEquals(
+    first.outputs["__proto__"].expression,
+    "needs.first.outputs.__proto__",
+  );
+
+  const second = job("second", {
+    runsOn: "ubuntu-latest",
+    steps: [step({ run: "echo ok" })],
+    outputs: { ["__proto__"]: first.outputs["__proto__"] },
+  });
+  assertEquals(
+    workflow({ name: "ci", on: {}, jobs: [first, second] }).toYamlString(),
+    `name: ci
+on: {}
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    outputs:
+      __proto__: '\${{ steps.s.outputs.a }}'
+    steps:
+      - id: s
+        run: echo a=1 >> $GITHUB_OUTPUT
+  second:
+    needs:
+      - first
+    runs-on: ubuntu-latest
+    outputs:
+      __proto__: '\${{ needs.first.outputs.__proto__ }}'
+    steps:
+      - run: echo ok
+`,
+  );
+
+  const missing = step({
+    id: "missing",
+    run: "echo m=1 >> $GITHUB_OUTPUT",
+    outputs: ["m"] as const,
+  });
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: {},
+        jobs: [
+          job("bad", {
+            runsOn: "ubuntu-latest",
+            steps: [step({ run: "echo hi" })],
+            outputs: { ["__proto__"]: missing.outputs.m },
+          }),
+        ],
+      }).toYamlString(),
+    Error,
+    'Job "bad" output "__proto__" references step "missing", which is not one of the job\'s steps.',
+  );
+});

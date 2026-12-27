@@ -114,7 +114,7 @@ export class Action {
 
     // step resolution, condition propagation and output validation are the
     // same as for a job, so run them through one
-    const stepOutputs: Record<string, ExpressionValue> = {};
+    const stepOutputs: Record<string, ExpressionValue> = Object.create(null);
     for (const [name, def] of Object.entries(config.outputs ?? {})) {
       if (def.value instanceof ExpressionValue) {
         stepOutputs[name] = def.value;
@@ -130,11 +130,13 @@ export class Action {
     );
 
     if (config.outputs != null && Object.keys(config.outputs).length > 0) {
-      const result: Record<string, unknown> = {};
+      const result: Record<string, unknown> = Object.create(null);
       for (const [name, def] of Object.entries(config.outputs)) {
         result[name] = {
           description: def.description,
-          value: outputs?.[name] ?? def.value,
+          value: outputs != null && Object.hasOwn(outputs, name)
+            ? outputs[name]
+            : def.value,
         };
       }
       obj.outputs = result;
