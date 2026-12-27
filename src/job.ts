@@ -1209,7 +1209,6 @@ export class Job implements ExpressionSource {
   #resolveUnits(): ResolvedUnit[] {
     const { graph, leafSteps, membership } = this.#buildGraph();
     const { memberToGroup, groupMembers } = membership;
-    const priority = computePriorities(graph, leafSteps);
 
     // representative node of a step: its parallel group, or the step itself
     const repOf = (s: Step<string>): Step<string> => memberToGroup.get(s) ?? s;
@@ -1267,15 +1266,12 @@ export class Job implements ExpressionSource {
       }
     }
 
-    // contracted priority = best (minimum) priority among the node's members
-    const contractedPriority = new Map<Step<string>, number>();
-    for (const [s, p] of priority) {
-      const node = repOf(s);
-      const current = contractedPriority.get(node);
-      if (current === undefined || p < current) {
-        contractedPriority.set(node, p);
-      }
-    }
+    // compute priorities on the contracted graph so a parallel group's minimum
+    // priority propagates through all of its members' dependencies
+    const contractedPriority = computePriorities(
+      contracted,
+      leafSteps.map(repOf),
+    );
 
     return topoSort(nodes, contractedPriority, contracted).map((node) => {
       const members = groupMembers.get(node);

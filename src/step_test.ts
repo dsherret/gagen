@@ -3156,6 +3156,164 @@ jobs:
   );
 });
 
+Deno.test("parallel group priority propagates to dependencies of all members", () => {
+  setup();
+  const dep = step({ name: "Dep", run: "dep" });
+  const a = step({ name: "A", run: "a" });
+  const b = step.dependsOn(dep)({ name: "B", run: "b" });
+  const useA = step.dependsOn(a)({ name: "UseA", run: "use-a" });
+  const unrelated = step({ name: "Unrelated", run: "unrelated" });
+
+  // UseA (leaf 0) pulls in parallel(A, B), which pulls in Dep ahead of Unrelated (leaf 1)
+  assertEquals(
+    stepsYaml([useA, unrelated, step.parallel(a, b)]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        run: dep
+      - parallel:
+          - name: A
+            run: a
+          - name: B
+            run: b
+      - name: UseA
+        run: use-a
+      - name: Unrelated
+        run: unrelated
+`,
+  );
+
+  // listing member A directly before Unrelated also prioritizes B's dep
+  assertEquals(
+    stepsYaml([a, unrelated, step.parallel(a, b)]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        run: dep
+      - parallel:
+          - name: A
+            run: a
+          - name: B
+            run: b
+      - name: Unrelated
+        run: unrelated
+`,
+  );
+
+  // priority propagates transitively across chained parallel groups
+  const dep2 = step({ name: "Dep2", run: "dep2" });
+  const other = step.dependsOn(dep2)({ name: "Other", run: "other" });
+  const g1 = step.parallel(dep, other);
+  const g2 = step.parallel(a, b);
+  assertEquals(
+    stepsYaml([useA, unrelated, g2, g1]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep2
+        run: dep2
+      - parallel:
+          - name: Dep
+            run: dep
+          - name: Other
+            run: other
+      - parallel:
+          - name: A
+            run: a
+          - name: B
+            run: b
+      - name: UseA
+        run: use-a
+      - name: Unrelated
+        run: unrelated
+`,
+  );
+
+  // condition-source dependency on member B also inherits the group's priority
+  const condDep = step({
+    id: "cond_dep",
+    name: "CondDep",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const bCond = step({
+    name: "BCond",
+    if: condDep.outputs.ok.equals("true"),
+    run: "b-cond",
+  });
+  assertEquals(
+    stepsYaml([useA, unrelated, step.parallel(a, bCond)]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: CondDep
+        id: cond_dep
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - parallel:
+          - name: A
+            run: a
+          - name: BCond
+            if: steps.cond_dep.outputs.ok == 'true'
+            run: b-cond
+      - name: UseA
+        run: use-a
+      - name: Unrelated
+        run: unrelated
+`,
+  );
+
+  // non-leaf parallel group pulled in via dependsOn still prioritizes member deps
+  const useG = step.dependsOn(g2)({ name: "UseG", run: "use-g" });
+  assertEquals(
+    stepsYaml([useA, unrelated, useG]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        run: dep
+      - parallel:
+          - name: A
+            run: a
+          - name: B
+            run: b
+      - name: UseA
+        run: use-a
+      - name: Unrelated
+        run: unrelated
+      - name: UseG
+        run: use-g
+`,
+  );
+
+  // cross-group cycle in contracted graph terminates priority calculation and throws
+  const c1 = step({ name: "C1", run: "c1" });
+  const c2 = step({ name: "C2", run: "c2" });
+  const c3 = step.dependsOn(c1)({ name: "C3", run: "c3" });
+  const c4 = step.dependsOn(c2)({ name: "C4", run: "c4" });
+  assertThrows(
+    () => stepsYaml([step.parallel(c1, c4), step.parallel(c3, c2)]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+});
+
 // --- background / wait / cancel ---
 
 Deno.test("waitFor and cancel on the same background step keep declaration order", () => {
