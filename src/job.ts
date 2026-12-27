@@ -352,6 +352,19 @@ function stepOfSource(source: StepSource): Step<string> {
   return source instanceof StepRef ? source.step : source;
 }
 
+function isDeadStepSource(
+  source: StepSource,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): boolean {
+  if (source instanceof StepRef) {
+    return isDeadStepRef(source, forcedDropped);
+  }
+  return (
+    forcedDropped?.has(source) === true ||
+    isDeadCondition(source.config.if)
+  );
+}
+
 function isDeadStepRef(
   ref: StepRef<string>,
   forcedDropped?: ReadonlySet<Step<string>>,
@@ -380,8 +393,7 @@ function hasLiveStepSource(
   forcedDropped?: ReadonlySet<Step<string>>,
 ): boolean {
   for (const source of condition.sources) {
-    if (!isStepSource(source)) continue;
-    if (source instanceof StepRef && isDeadStepRef(source, forcedDropped)) {
+    if (!isStepSource(source) || isDeadStepSource(source, forcedDropped)) {
       continue;
     }
     return true;
@@ -939,7 +951,7 @@ function addConditionSourceDeps(
     const hasActionable = nonCycleResurrected.length > 0 ||
       droppedCycleResurrected.length > 0;
     if (!hasActionable) {
-      flushLiveCondSourceDeps(graph, forcedDropped);
+      flushLiveCondSourceDeps(graph, forcedDropped, passDroppedSteps);
       saveFallback();
       continue;
     }
@@ -963,7 +975,7 @@ function addConditionSourceDeps(
           !reachableFromActionable.has(s)
         );
       if (hasUnreachableBlocker) {
-        flushLiveCondSourceDeps(graph, forcedDropped);
+        flushLiveCondSourceDeps(graph, forcedDropped, passDroppedSteps);
         saveFallback();
         continue;
       }
@@ -1075,7 +1087,7 @@ function addConditionSourceDeps(
         hardCycleResurrected.length > 0 ||
         stalledSteps.length > 0
       ) {
-        flushLiveCondSourceDeps(graph, forcedDropped);
+        flushLiveCondSourceDeps(graph, forcedDropped, passDroppedSteps);
         saveFallback();
       }
     }
@@ -1175,8 +1187,7 @@ function runConditionSourceDeps(
         const cond = toCondition(edgeCond);
         if (isAlwaysFalse(cond) || isAlwaysTrue(cond)) continue;
         for (const s of cond.sources) {
-          if (!isStepSource(s)) continue;
-          if (s instanceof StepRef && isDeadStepRef(s, forcedDropped)) continue;
+          if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
           let set = incomingEdgeSources.get(dep);
           if (!set) {
             set = new Set<StepSource>();
@@ -1197,16 +1208,11 @@ function runConditionSourceDeps(
     const cond = toCondition(condLike);
     if (isAlwaysFalse(cond) || isAlwaysTrue(cond)) return;
     for (const s of cond.sources) {
-      if (!isStepSource(s)) continue;
-      if (s instanceof StepRef) {
-        if (isDeadStepRef(s, forcedDropped)) continue;
-        addCandCondTarget(owner, s.step);
-        ensureCandidate(s.step);
-        expandStepRef(s);
-      } else {
-        addCandCondTarget(owner, s);
-        ensureCandidate(s);
-      }
+      if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
+      const target = stepOfSource(s);
+      addCandCondTarget(owner, target);
+      ensureCandidate(target);
+      if (s instanceof StepRef) expandStepRef(s);
     }
   };
 
@@ -1404,10 +1410,8 @@ function runConditionSourceDeps(
           const liveSources: StepSource[] = [];
           for (const source of effective.sources) {
             if (!isStepSource(source)) continue;
-            if (
-              source instanceof StepRef && isDeadStepRef(source, forcedDropped)
-            ) {
-              markStepRefDropped(source, droppedSteps);
+            if (isDeadStepSource(source, forcedDropped)) {
+              markStepLikeDropped(source, droppedSteps);
               continue;
             }
             liveSources.push(source);
@@ -1755,7 +1759,12 @@ function runConditionSourceDeps(
     const entry = graph.get(step)!;
     const evalEntry = cycleForwarded?.get(step) ?? entry;
     const effective = effectiveConditionOf(step, evalEntry);
-    const liveSources = liveCondStepSources(step, evalEntry, forcedDropped);
+    const liveSources = liveCondStepSources(
+      step,
+      evalEntry,
+      forcedDropped,
+      droppedSteps,
+    );
     const depContext = liveSources.length > 0 && effective != null
       ? toCondition(propagatableCondition(effective)!)
       : undefined;
@@ -1768,6 +1777,7 @@ function runConditionSourceDeps(
         visitedCycleRefs,
         forcedDropped,
         enqueueCycleStep,
+        droppedSteps,
       );
     }
     const pinned = activePins.get(step);
@@ -1823,8 +1833,7 @@ function potentialCondStepSources(
 ): Set<StepSource> {
   const result = new Set<StepSource>();
   const addSource = (s: ExpressionSource) => {
-    if (!isStepSource(s)) return;
-    if (s instanceof StepRef && isDeadStepRef(s, forcedDropped)) return;
+    if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) return;
     result.add(s);
   };
   if (entry && !entry.hasUnconditionalContext) {
@@ -1852,6 +1861,7 @@ function liveCondStepSources(
   step: Step<string>,
   entry: GraphEntry,
   forcedDropped?: ReadonlySet<Step<string>>,
+  droppedSteps?: Set<Step<string>>,
 ): StepSource[] {
   const result: StepSource[] = [];
   const effective = effectiveConditionOf(step, entry);
@@ -1862,7 +1872,10 @@ function liveCondStepSources(
   }
   for (const s of effective.sources) {
     if (!isStepSource(s)) continue;
-    if (s instanceof StepRef && isDeadStepRef(s, forcedDropped)) continue;
+    if (isDeadStepSource(s, forcedDropped)) {
+      if (droppedSteps) markStepLikeDropped(s, droppedSteps);
+      continue;
+    }
     result.push(s);
   }
   return result;
@@ -1880,12 +1893,11 @@ function liveCondSources(
   return result;
 }
 
-function markStepRefDropped(
-  ref: StepRef<string>,
+function markStepLikeDropped(
+  raw: StepLike,
   droppedSteps: Set<Step<string>>,
 ): void {
-  droppedSteps.add(ref.step);
-  const queue: StepLike[] = [...ref.dependencies];
+  const queue: StepLike[] = [raw];
   for (let i = 0; i < queue.length; i++) {
     const item = normalizeStepLike(queue[i]);
     if (item instanceof StepRef) {
@@ -1911,6 +1923,7 @@ function flushStepSourceForCycle(
   visitedRefs: Map<StepRef<string>, Set<string>>,
   forcedDropped?: ReadonlySet<Step<string>>,
   onStep?: (step: Step<string>) => void,
+  droppedSteps?: Set<Step<string>>,
 ): void {
   const activeRefs = new Set<StepRef<string>>();
   const markVisited = (
@@ -1959,7 +1972,8 @@ function flushStepSourceForCycle(
     let childDepCtx: Condition | undefined;
     for (const condSrc of effective.sources) {
       if (!isStepSource(condSrc)) continue;
-      if (condSrc instanceof StepRef && isDeadStepRef(condSrc, forcedDropped)) {
+      if (isDeadStepSource(condSrc, forcedDropped)) {
+        if (droppedSteps) markStepLikeDropped(condSrc, droppedSteps);
         continue;
       }
       childDepCtx ??= toCondition(propagatableCondition(effective)!);
@@ -1975,7 +1989,10 @@ function flushStepSourceForCycle(
     const item = normalizeStepLike(rawItem);
     if (item instanceof StepRef) {
       const nextCtx = combineAndConditions(relCtx, item.condition);
-      if (isDeadCondition(nextCtx)) return [];
+      if (isDeadCondition(nextCtx)) {
+        if (droppedSteps) markStepLikeDropped(item, droppedSteps);
+        return [];
+      }
       if (item.step.children.length > 0) {
         const contributed: Step<string>[] = [];
         for (const child of item.step.children) {
@@ -1991,7 +2008,10 @@ function flushStepSourceForCycle(
         }
         return contributed;
       }
-      if (isDeadStepRef(item, forcedDropped)) return [];
+      if (isDeadStepRef(item, forcedDropped)) {
+        if (droppedSteps) markStepLikeDropped(item, droppedSteps);
+        return [];
+      }
       const target = item.step;
       ensureEntry(graph, target);
       graph.get(parent)!.deps.add(target);
@@ -2018,7 +2038,10 @@ function flushStepSourceForCycle(
       }
       return contributed;
     }
-    if (forcedDropped?.has(item) || isDeadCondition(item.config.if)) return [];
+    if (forcedDropped?.has(item) || isDeadCondition(item.config.if)) {
+      if (droppedSteps) markStepLikeDropped(item, droppedSteps);
+      return [];
+    }
     ensureEntry(graph, item);
     graph.get(parent)!.deps.add(item);
     onStep?.(item);
@@ -2037,7 +2060,9 @@ function flushStepSourceForCycle(
     onStep?.(srcStep);
     if (curSrc instanceof StepRef) {
       const refCtx = combineAndConditions(curDepContext, curSrc.condition);
-      if (!isDeadCondition(refCtx) && markVisited(curSrc, refCtx)) {
+      if (isDeadCondition(refCtx)) {
+        if (droppedSteps) markStepLikeDropped(curSrc, droppedSteps);
+      } else if (markVisited(curSrc, refCtx)) {
         activeRefs.add(curSrc);
         try {
           flushCondSources(srcStep, refCtx);
@@ -2582,8 +2607,7 @@ function createDependsOnSim(
     ) {
       let depContext: Condition | undefined;
       for (const source of effective.sources) {
-        if (!isStepSource(source)) continue;
-        if (source instanceof StepRef && isDeadStepRef(source, forcedDropped)) {
+        if (!isStepSource(source) || isDeadStepSource(source, forcedDropped)) {
           continue;
         }
         depContext ??= toCondition(propagatableCondition(effective)!);
@@ -2610,9 +2634,10 @@ function createDependsOnSim(
         }
         let tempDepCtx: Condition | undefined;
         for (const source of tempEff.sources) {
-          if (!isStepSource(source) || !cond.sources.has(source)) continue;
           if (
-            source instanceof StepRef && isDeadStepRef(source, forcedDropped)
+            !isStepSource(source) ||
+            !cond.sources.has(source) ||
+            isDeadStepSource(source, forcedDropped)
           ) {
             continue;
           }
@@ -3075,6 +3100,7 @@ function canReachViaLiveDeps(
 function flushLiveCondSourceDeps(
   graph: Map<Step<string>, GraphEntry>,
   forcedDropped?: ReadonlySet<Step<string>>,
+  droppedSteps?: Set<Step<string>>,
 ): void {
   const queue = [...graph.keys()];
   const queued = new Set<Step<string>>(queue);
@@ -3089,7 +3115,12 @@ function flushLiveCondSourceDeps(
     const step = queue[i];
     const entry = graph.get(step)!;
     const effective = effectiveConditionOf(step, entry);
-    const liveSources = liveCondStepSources(step, entry, forcedDropped);
+    const liveSources = liveCondStepSources(
+      step,
+      entry,
+      forcedDropped,
+      droppedSteps,
+    );
     const depContext = liveSources.length > 0 && effective != null
       ? toCondition(propagatableCondition(effective)!)
       : undefined;
@@ -3102,6 +3133,7 @@ function flushLiveCondSourceDeps(
         visitedRefs,
         forcedDropped,
         enqueue,
+        droppedSteps,
       );
     }
   }
