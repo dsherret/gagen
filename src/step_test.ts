@@ -6458,3 +6458,230 @@ jobs:
     assertStringIncludes(out5c, "needs:\n      - setup");
   }
 });
+
+Deno.test("external widening forwarded down in-SCC dependsOn edges absorbs in-graph back-edges", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const linux = expr("runner.os").equals("Linux");
+
+  // 1. unconditional consumer widens u1, forwarding true down u1.dependsOn(v) to absorb v -> u1
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const v = step({ id: "v", name: "V", run: "v" });
+    const consumer = step({
+      name: "Consumer",
+      if: u1.outputs.u1.equals("1"),
+      run: "c",
+    });
+
+    assertEquals(
+      stepsYaml([
+        step.if(x)(u1.dependsOn(v)),
+        step.if(u1.outputs.u1.equals("1"))(v),
+        consumer,
+      ]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: V
+        id: v
+        run: v
+      - name: U1
+        id: u1
+        run: u1
+      - name: Consumer
+        if: steps.u1.outputs.u1 == '1'
+        run: c
+`,
+    );
+  }
+
+  // 2. status-check consumer forwards always() && x down u1.dependsOn(u2), absorbing u2.config.if
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({
+      id: "u2",
+      name: "U2",
+      if: x.or(conditions.status.failure().and(u1.outputs.u1.equals("1"))),
+      run: "u2",
+    });
+    const consumer = step.if(conditions.status.always().and(x))({
+      name: "Consumer",
+      if: u1.outputs.u1.equals("1"),
+      run: "c",
+    });
+
+    assertEquals(
+      stepsYaml([
+        step.if(x.and(y))(u1.dependsOn(u2)),
+        consumer,
+      ]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: U2
+        id: u2
+        if: matrix.x == '1' && (matrix.y == '1' || always())
+        run: u2
+      - name: U1
+        id: u1
+        if: matrix.x == '1' && (matrix.y == '1' || always())
+        run: u1
+      - name: Consumer
+        if: always() && matrix.x == '1' && steps.u1.outputs.u1 == '1'
+        run: c
+`,
+    );
+  }
+
+  // 3. multi-hop dependsOn chain inside the SCC forwards external widening transitively
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({ id: "u2", name: "U2", run: "u2" });
+    const v = step({ id: "v", name: "V", run: "v" });
+    const consumer = step({
+      name: "Consumer",
+      if: u1.outputs.u1.equals("1"),
+      run: "c",
+    });
+
+    assertEquals(
+      stepsYaml([
+        step.if(x)(u1.dependsOn(u2.dependsOn(v))),
+        step.if(u1.outputs.u1.equals("1"))(v),
+        consumer,
+      ]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: V
+        id: v
+        run: v
+      - name: U2
+        id: u2
+        run: u2
+      - name: U1
+        id: u1
+        run: u1
+      - name: Consumer
+        if: steps.u1.outputs.u1 == '1'
+        run: c
+`,
+    );
+  }
+
+  // 4. conditional depEdgeCondition respects edge guard: absorbs matching linux guard,
+  //    keeps genuine cycle when v is not guarded by linux
+  {
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const v = step({ id: "v", name: "V", run: "v" });
+    const consumer = step({
+      name: "Consumer",
+      if: u1.outputs.u1.equals("1"),
+      run: "c",
+    });
+
+    assertEquals(
+      stepsYaml([
+        step.if(x)(u1.dependsOn(step.if(linux)(v))),
+        step.if(linux.and(u1.outputs.u1.equals("1")))(v),
+        consumer,
+      ]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: V
+        id: v
+        if: runner.os == 'Linux'
+        run: v
+      - name: U1
+        id: u1
+        run: u1
+      - name: Consumer
+        if: steps.u1.outputs.u1 == '1'
+        run: c
+`,
+    );
+
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x)(u1.dependsOn(step.if(linux)(v))),
+          step.if(u1.outputs.u1.equals("1"))(v),
+          consumer,
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 5. multi-consumer dependsOn chain merges cumulative propagated contexts in topological order
+  {
+    const z = expr("matrix.z").equals("1");
+    const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
+    const u2 = step({
+      id: "u2",
+      name: "U2",
+      if: y,
+      run: "u2",
+      outputs: ["u2"],
+    });
+    const v = step({
+      id: "v",
+      name: "V",
+      if: y.or(conditions.status.failure().and(u1.outputs.u1.equals("1"))),
+      run: "v",
+    });
+    const c1 = step({ name: "C1", if: u1.outputs.u1.equals("1"), run: "c1" });
+    const c2 = step.if(conditions.status.always().and(x))({
+      name: "C2",
+      if: u2.outputs.u2.equals("1"),
+      run: "c2",
+    });
+
+    assertEquals(
+      stepsYaml([
+        step.if(z)(u1.dependsOn(u2.dependsOn(v))),
+        c1,
+        c2,
+      ]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: V
+        id: v
+        if: matrix.y == '1' && (matrix.z == '1' || always())
+        run: v
+      - name: U2
+        id: u2
+        if: always() && matrix.y == '1'
+        run: u2
+      - name: U1
+        id: u1
+        run: u1
+      - name: C1
+        if: steps.u1.outputs.u1 == '1'
+        run: c1
+      - name: C2
+        if: always() && matrix.x == '1' && steps.u2.outputs.u2 == '1'
+        run: c2
+`,
+    );
+  }
+});
