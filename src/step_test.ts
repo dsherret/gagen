@@ -5523,7 +5523,7 @@ jobs:
       run: "echo ok=true >> $GITHUB_OUTPUT",
       outputs: ["ok"],
     });
-    const build = step.dependsOn(step.if(conditions.status.failure())(check))({
+    const buildBase = step({
       id: "build",
       name: "Build",
       if: check.outputs.ok.equals("true"),
@@ -5532,16 +5532,43 @@ jobs:
     });
     const deploy = step.if(isBranch("main"))({
       name: "Deploy",
-      if: build.outputs.v.equals("1"),
+      if: buildBase.outputs.v.equals("1"),
       run: "deploy",
     });
 
-    const out = stepsYaml([step.if(isTag())(build), deploy]);
+    const out = stepsYaml([
+      step.if(isTag()).dependsOn(step.if(conditions.status.failure())(check))(
+        buildBase,
+      ),
+      deploy,
+    ]);
     assertStringIncludes(
       out,
       `      - name: Check
         id: check
         if: '(startsWith(github.ref, ''refs/tags/'') && failure()) || startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'' || (github.ref == ''refs/heads/main'' && failure())'`,
+    );
+
+    const buildRef = step.dependsOn(
+      step.if(conditions.status.failure())(check),
+    )({
+      id: "build_ref",
+      name: "BuildRef",
+      if: check.outputs.ok.equals("true"),
+      run: "build",
+      outputs: ["v"],
+    });
+    const deployRef = step.if(isBranch("main"))({
+      name: "DeployRef",
+      if: buildRef.outputs.v.equals("1"),
+      run: "deploy",
+    });
+    const outRef = stepsYaml([step.if(isTag())(buildRef), deployRef]);
+    assertStringIncludes(
+      outRef,
+      `      - name: Check
+        id: check
+        if: '(github.ref == ''refs/heads/main'' && failure()) || startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''`,
     );
   }
 
@@ -7239,5 +7266,704 @@ Deno.test("SCC simulation upgrades raw branches to structured equivalents regard
         true,
       );
     }
+  }
+});
+
+Deno.test("auto-pulled StepRef outputs preserve dependsOn, comesAfter, and if modifiers", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+
+  // 1. dependsOn is pulled in and ordered before the source step (even if also
+  //    listed under an always-false branch)
+  {
+    const checkout = step({ name: "Checkout", uses: "actions/checkout@v7" });
+    const check = step.dependsOn(checkout)({
+      id: "check",
+      name: "Check",
+      run: "./check.sh >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: check.outputs.ok.equals("true"),
+      run: "./deploy.sh",
+    });
+
+    for (
+      const items of [
+        [deploy],
+        [step.if(conditions.isFalse())(check), deploy],
+      ]
+    ) {
+      const out = stepsYaml(items);
+      assertEquals(
+        out,
+        `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Check
+        id: check
+        run: ./check.sh >> $GITHUB_OUTPUT
+      - name: Deploy
+        if: steps.check.outputs.ok == 'true'
+        run: ./deploy.sh
+`,
+      );
+    }
+  }
+
+  // 2. step.if(...) guard is preserved (both when auto-pulled and when also
+  //    explicitly depended on), and step.if(isFalse()) omits the step and its deps
+  {
+    const check = step.if(isBranch("main"))({
+      id: "check",
+      name: "Check",
+      run: "./check.sh >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: check.outputs.ok.equals("true"),
+      run: "./deploy.sh",
+    });
+    assertEquals(
+      stepsYaml([deploy]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: github.ref == 'refs/heads/main'
+        run: ./check.sh >> $GITHUB_OUTPUT
+      - name: Deploy
+        if: steps.check.outputs.ok == 'true'
+        run: ./deploy.sh
+`,
+    );
+    assertEquals(
+      stepsYaml([step.dependsOn(check)(deploy)]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: github.ref == 'refs/heads/main'
+        run: ./check.sh >> $GITHUB_OUTPUT
+      - name: Deploy
+        if: steps.check.outputs.ok == 'true'
+        run: ./deploy.sh
+`,
+    );
+
+    const deadDep = step({ name: "Never", run: "never" });
+    const deadCheck = step.if(conditions.isFalse()).dependsOn(deadDep)({
+      id: "dead_check",
+      name: "DeadCheck",
+      run: "dead",
+      outputs: ["ok"],
+    });
+    const consumer = step({
+      name: "Consumer",
+      if: deadCheck.outputs.ok.equals("true"),
+      run: "consume",
+    });
+    assertEquals(
+      stepsYaml([consumer]),
+      `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Consumer
+        if: steps.dead_check.outputs.ok == 'true'
+        run: consume
+`,
+    );
+  }
+
+  // 3. step.comesAfter(...) orders after steps present in the job without
+  //    pulling in absent steps
+  {
+    const setupStep = step({ name: "Setup", run: "setup" });
+    const check = step.comesAfter(setupStep)({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: check.outputs.ok.equals("true"),
+      run: "deploy",
+    });
+
+    const withSetup = stepsYaml([deploy, setupStep]);
+    assertEquals(
+      withSetup.indexOf("- name: Setup\n") <
+          withSetup.indexOf("- name: Check\n") &&
+        withSetup.indexOf("- name: Check\n") <
+          withSetup.indexOf("- name: Deploy\n"),
+      true,
+    );
+    const withoutSetup = stepsYaml([deploy]);
+    assertEquals(withoutSetup.includes("- name: Setup\n"), false);
+    assertEquals(
+      withoutSetup.indexOf("- name: Check\n") <
+        withoutSetup.indexOf("- name: Deploy\n"),
+      true,
+    );
+  }
+
+  // 4. condition propagation flows through StepRef.if and StepRef.dependsOn
+  //    into transitive pre-existing deps and StepRef.if condition sources
+  {
+    const pre = step({ name: "Pre", run: "pre" });
+    const checkout = step({ name: "Checkout", uses: "actions/checkout@v7" });
+    const auth = step({
+      id: "auth",
+      name: "Auth",
+      run: "auth",
+      outputs: ["ok"],
+    });
+    const check = step.dependsOn(checkout).if(
+      x.and(auth.outputs.ok.equals("true")),
+    )({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: y.and(check.outputs.ok.equals("true")),
+      run: "deploy",
+    });
+
+    const out = stepsYaml([step.if(isTag())(checkout.dependsOn(pre)), deploy]);
+    assertStringIncludes(
+      out,
+      `- name: Pre\n        if: 'startsWith(github.ref, ''refs/tags/'') || (matrix.y == ''1'' && matrix.x == ''1'')'`,
+    );
+    assertStringIncludes(
+      out,
+      `- name: Checkout\n        uses: actions/checkout@v7\n        if: 'startsWith(github.ref, ''refs/tags/'') || (matrix.y == ''1'' && matrix.x == ''1'')'`,
+    );
+    assertStringIncludes(
+      out,
+      `- name: Auth\n        id: auth\n        if: matrix.y == '1' && matrix.x == '1'`,
+    );
+    assertStringIncludes(
+      out,
+      `- name: Check\n        id: check\n        if: matrix.y == '1' && matrix.x == '1' && steps.auth.outputs.ok == 'true'`,
+    );
+    assertEquals(
+      out.indexOf("- name: Pre\n") < out.indexOf("- name: Checkout\n") &&
+        out.indexOf("- name: Checkout\n") < out.indexOf("- name: Check\n") &&
+        out.indexOf("- name: Auth\n") < out.indexOf("- name: Check\n") &&
+        out.indexOf("- name: Check\n") < out.indexOf("- name: Deploy\n"),
+      true,
+    );
+  }
+
+  // 5. StepRef.dependsOn targeting a parallel group preserves the parallel block
+  {
+    const p1 = step({ name: "P1", run: "p1" });
+    const p2 = step({ name: "P2", run: "p2" });
+    const check = step.dependsOn(step.parallel(p1, p2))({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["ok"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: x.and(check.outputs.ok.equals("true")),
+      run: "deploy",
+    });
+    const out = stepsYaml([deploy]);
+    assertStringIncludes(out, "- parallel:\n          - name: P1");
+    assertEquals(
+      out.indexOf("- parallel:\n") < out.indexOf("- name: Check\n") &&
+        out.indexOf("- name: Check\n") < out.indexOf("- name: Deploy\n"),
+      true,
+    );
+  }
+
+  // 6. absorbed StepRef condition source does not pull in its step or deps
+  {
+    const dep = step({ name: "UnusedDep", run: "unused" });
+    const check = step.dependsOn(dep)({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["ok"],
+    });
+    const deploy = step({ name: "Deploy", run: "deploy" });
+    const out = stepsYaml([
+      step.if(x)(deploy),
+      step.if(x.and(check.outputs.ok.equals("true")))(deploy),
+    ]);
+    assertEquals(out.includes("UnusedDep"), false);
+    assertEquals(out.includes("- name: Check\n"), false);
+  }
+
+  // 7. absorbed back-edge on StepRef.dependsOn target resolves without false
+  //    cycle, while a genuine cycle through StepRef.dependsOn still throws
+  {
+    const deploy = step({
+      id: "deploy",
+      name: "Deploy",
+      run: "deploy",
+      outputs: ["d"],
+    });
+    const checkout = step({
+      id: "co",
+      name: "Checkout",
+      if: x.or(deploy.outputs.d.equals("1")),
+      run: "co",
+    });
+    const check = step.dependsOn(checkout)({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["ok"],
+    });
+    const out = stepsYaml([
+      step.if(x.and(check.outputs.ok.equals("true")))(deploy),
+    ]);
+    assertStringIncludes(
+      out,
+      `- name: Checkout\n        id: co\n        if: matrix.x == '1'`,
+    );
+    assertEquals(
+      out.indexOf("- name: Checkout\n") < out.indexOf("- name: Check\n") &&
+        out.indexOf("- name: Check\n") < out.indexOf("- name: Deploy\n"),
+      true,
+    );
+
+    const cycDep = step({
+      id: "cyc_dep",
+      name: "CycDep",
+      if: deploy.outputs.d.equals("1"),
+      run: "cyc",
+    });
+    const cycCheck = step.dependsOn(cycDep)({
+      id: "cyc_check",
+      name: "CycCheck",
+      run: "cyc-check",
+      outputs: ["ok"],
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x.and(cycCheck.outputs.ok.equals("true")))(deploy),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 8. job outputs and composite actions preserve StepRef output validation and
+  //    auto-pulling (including __proto__ output names)
+  {
+    const checkout = step({ name: "Checkout", uses: "actions/checkout@v7" });
+    const check = step.dependsOn(checkout).if(isBranch("main"))({
+      id: "check",
+      name: "Check",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok", "__proto__"],
+    });
+    const deploy = step({
+      name: "Deploy",
+      if: check.outputs.ok.equals("true"),
+      run: "echo deploy",
+    });
+
+    const wfOut = workflow({
+      name: "ci",
+      on: {},
+      jobs: [
+        job("ci", {
+          runsOn: "ubuntu-latest",
+          steps: [deploy],
+          outputs: {
+            ok: check.outputs.ok,
+            ["__proto__"]: check.outputs["__proto__"],
+          },
+        }),
+      ],
+    }).toYamlString();
+    assertStringIncludes(wfOut, "- name: Checkout");
+    assertStringIncludes(wfOut, "ok: '${{ steps.check.outputs.ok }}'");
+    assertStringIncludes(
+      wfOut,
+      "__proto__: '${{ steps.check.outputs.__proto__ }}'",
+    );
+
+    // dead StepRef output referenced by job.outputs is rejected as not emitted
+    const dead = step.if(conditions.isFalse())({
+      id: "dead",
+      name: "Dead",
+      run: "dead",
+      outputs: ["ok"],
+    });
+    assertThrows(
+      () =>
+        workflow({
+          name: "ci",
+          on: {},
+          jobs: [
+            job("ci", {
+              runsOn: "ubuntu-latest",
+              steps: [
+                step({
+                  name: "Other",
+                  if: dead.outputs.ok.equals("1"),
+                  run: "o",
+                }),
+              ],
+              outputs: { ok: dead.outputs.ok },
+            }),
+          ],
+        }).toYamlString(),
+      Error,
+      'Job "ci" output "ok" references step "Dead"',
+    );
+
+    // composite action auto-pulling a StepRef preserves dependsOn and if
+    const actYaml = action({
+      name: "My Action",
+      description: "Test",
+      steps: [
+        step({
+          name: "ActDeploy",
+          if: check.outputs.ok.equals("true"),
+          run: "echo deploy",
+          shell: "bash",
+        }),
+      ],
+      outputs: { ok: { description: "OK", value: check.outputs.ok } },
+      defaults: { run: { shell: "bash" } },
+    }).toYamlString();
+    assertStringIncludes(actYaml, "- name: Checkout");
+    assertStringIncludes(actYaml, "if: github.ref == 'refs/heads/main'");
+    assertStringIncludes(actYaml, "value: '${{ steps.check.outputs.ok }}'");
+  }
+
+  // 9. genuine cycles through StepRef.if (direct, inside dependsOn, and
+  //    composite dependsOn) throw instead of dropping guards
+  {
+    const a = step({ id: "a", name: "A", run: "a", outputs: ["ok"] });
+    const b = step({ id: "b", name: "B", run: "b", outputs: ["v"] });
+    const bRef = step.if(a.outputs.ok.equals("true"))(b);
+    assertThrows(
+      () => stepsYaml([step.if(bRef.outputs.v.equals("1"))(a)]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    const dep = step({ id: "dep", name: "Dep", run: "dep" });
+    const check = step.dependsOn(step.if(a.outputs.ok.equals("true"))(dep))({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["v"],
+    });
+    assertThrows(
+      () => stepsYaml([step.if(check.outputs.v.equals("1"))(a)]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    const dep1 = step({ id: "dep1", name: "Dep1", run: "dep1" });
+    const dep2 = step({ id: "dep2", name: "Dep2", run: "dep2" });
+    const compCheck = step.dependsOn(
+      step.if(a.outputs.ok.equals("true"))(step(dep1, dep2)),
+    )({
+      id: "comp_check",
+      name: "CompCheck",
+      run: "comp-check",
+      outputs: ["v"],
+    });
+    assertThrows(
+      () => stepsYaml([step.if(compCheck.outputs.v.equals("1"))(a)]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 10. un-entered StepRef.if cycles cannot mutually OR-absorb each other in
+  //     Phase 2 (order-independent across direct, staggered, and mixed forms),
+  //     while genuinely acyclic counterparts still resolve cleanly
+  {
+    const a = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const b = step({
+      id: "b",
+      name: "B",
+      if: x.or(a.outputs.a.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "d", name: "D", run: "d", outputs: ["d"] });
+    const bRef = step.if(x.and(d.outputs.d.equals("1")))(b);
+    const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+
+    for (
+      const cond of [
+        x.and(bRef.outputs.b.equals("1")).and(dRef.outputs.d.equals("1")),
+        x.and(dRef.outputs.d.equals("1")).and(bRef.outputs.b.equals("1")),
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml([step.if(cond)(a)]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // staggered 1-hop vs 2-hop un-entered StepRef.if cycle (both orders)
+    const c = step({ id: "c", name: "C", run: "c", outputs: ["c"] });
+    const cRef = step.if(x.and(dRef.outputs.d.equals("1")))(c);
+    for (
+      const cond of [
+        x.and(bRef.outputs.b.equals("1")).and(cRef.outputs.c.equals("1")),
+        x.and(cRef.outputs.c.equals("1")).and(bRef.outputs.b.equals("1")),
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml([step.if(cond)(a)]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // in-graph bare consumer + StepRef.if consumer cycle (both step orders)
+    for (
+      const list of [
+        [
+          step.if(x.and(d.outputs.d.equals("1")))(b),
+          step.if(x.and(dRef.outputs.d.equals("1")))(a),
+        ],
+        [
+          step.if(x.and(dRef.outputs.d.equals("1")))(a),
+          step.if(x.and(d.outputs.d.equals("1")))(b),
+        ],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // mixed dependsOn + StepRef.if un-entered cycles (both orders):
+    // 2-step where dDepRef's narrower y guard does not absorb bRef's x && d.d
+    const dNarrowDepRef = step.if(y).dependsOn(b)(d);
+    for (
+      const cond of [
+        x.and(bRef.outputs.b.equals("1")).and(
+          dNarrowDepRef.outputs.d.equals("1"),
+        ),
+        x.and(dNarrowDepRef.outputs.d.equals("1")).and(
+          bRef.outputs.b.equals("1"),
+        ),
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml([step.if(cond)(a)]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // 3-step mixed dependsOn + StepRef.if cycle: a -> d -> b -> a (both orders)
+    const bOnARef = step.if(x.and(a.outputs.a.equals("1")))(
+      step({ id: "b3", name: "B3", run: "b3", outputs: ["b"] }),
+    );
+    const dOnB3Ref = step.if(x).dependsOn(bOnARef.step)(d);
+    for (
+      const cond of [
+        x.and(bOnARef.outputs.b.equals("1")).and(
+          dOnB3Ref.outputs.d.equals("1"),
+        ),
+        x.and(dOnB3Ref.outputs.d.equals("1")).and(
+          bOnARef.outputs.b.equals("1"),
+        ),
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml([step.if(cond)(a)]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // when d.dependsOn(b) under x genuinely absorbs bRef's x && d.d, it
+    // resolves cleanly (B -> D -> A) in both orders, matching explicit in-graph
+    const dDepRef = step.if(x).dependsOn(b)(d);
+    for (
+      const cond of [
+        x.and(bRef.outputs.b.equals("1")).and(dDepRef.outputs.d.equals("1")),
+        x.and(dDepRef.outputs.d.equals("1")).and(bRef.outputs.b.equals("1")),
+      ]
+    ) {
+      const depOut = stepsYaml([step.if(cond)(a)]);
+      assertStringIncludes(
+        depOut,
+        `- name: B\n        id: b\n        if: matrix.x == '1'`,
+      );
+      assertEquals(
+        depOut.indexOf("- name: B\n") < depOut.indexOf("- name: D\n") &&
+          depOut.indexOf("- name: D\n") < depOut.indexOf("- name: A\n"),
+        true,
+      );
+    }
+
+    // genuinely acyclic counterpart: s -> root is absorbed, then fromStep widens
+    // target and absorbs s cleanly
+    const root = step({
+      id: "root",
+      name: "Root",
+      run: "root",
+      outputs: ["r"],
+    });
+    const fromStep = step({
+      id: "from",
+      name: "From",
+      run: "from",
+      outputs: ["f"],
+    });
+    const target = step({
+      id: "target",
+      name: "Target",
+      run: "target",
+      outputs: ["v"],
+    });
+    const s = step({
+      id: "s",
+      name: "S",
+      if: x.or(root.outputs.r.equals("1")),
+      run: "s",
+      outputs: ["s"],
+    });
+    const targetRef = step.if(x.and(y).and(s.outputs.s.equals("1")))(target);
+    const fromRef = step.if(x.and(target.outputs.v.equals("1")))(fromStep);
+    const out = stepsYaml([
+      step.if(
+        x.and(fromRef.outputs.f.equals("1")).and(
+          y.and(targetRef.outputs.v.equals("1")),
+        ),
+      )(root),
+    ]);
+    assertEquals(out.includes("- name: S\n"), false);
+    assertEquals(
+      out.indexOf("- name: Target\n") < out.indexOf("- name: From\n") &&
+        out.indexOf("- name: From\n") < out.indexOf("- name: Root\n"),
+      true,
+    );
+  }
+
+  // 11. context propagates through unconditional intermediate steps inside
+  //     StepRef.dependencies without throwing a false cycle
+  {
+    const deploy = step({
+      id: "deploy",
+      name: "Deploy",
+      run: "deploy",
+      outputs: ["d"],
+    });
+    const leaf = step({
+      id: "leaf",
+      name: "Leaf",
+      if: x.or(deploy.outputs.d.equals("1")),
+      run: "leaf",
+    });
+    const mid = step({ id: "mid", name: "Mid", run: "mid" });
+    const check = step.dependsOn(mid.dependsOn(leaf))({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["ok"],
+    });
+
+    const out = stepsYaml([
+      mid,
+      step.if(x.and(check.outputs.ok.equals("1")))(deploy),
+    ]);
+    assertStringIncludes(
+      out,
+      `- name: Leaf\n        id: leaf\n        if: matrix.x == '1'`,
+    );
+    assertEquals(
+      out.indexOf("- name: Leaf\n") < out.indexOf("- name: Mid\n") &&
+        out.indexOf("- name: Mid\n") < out.indexOf("- name: Check\n") &&
+        out.indexOf("- name: Check\n") < out.indexOf("- name: Deploy\n"),
+      true,
+    );
+  }
+
+  // 12. distinct StepRefs on identically-rendered dep edge conditions merge
+  //     sources during SCC simulation and preserve both modifiers
+  {
+    const z = expr("matrix.z").equals("1");
+    const deploy = step({
+      id: "deploy",
+      name: "Deploy",
+      run: "deploy",
+      outputs: ["d"],
+    });
+    const extraDep = step({
+      id: "extra",
+      name: "Extra",
+      if: x.or(deploy.outputs.d.equals("1")),
+      run: "extra",
+    });
+    const shared = step({
+      id: "shared",
+      name: "Shared",
+      run: "shared",
+      outputs: ["v"],
+    });
+    const refA = step.if(z)(shared);
+    const refB = step.if(z).dependsOn(extraDep)(shared);
+    const mid = step({ id: "mid", name: "Mid", run: "mid" });
+    const check = step.dependsOn(
+      step.if(refA.outputs.v.equals("1"))(mid),
+      step.if(refB.outputs.v.equals("1"))(mid),
+    )({
+      id: "check",
+      name: "Check",
+      run: "check",
+      outputs: ["ok"],
+    });
+
+    const out = stepsYaml([
+      step.if(x.and(check.outputs.ok.equals("1")))(deploy),
+    ]);
+    assertStringIncludes(
+      out,
+      `- name: Extra\n        id: extra\n        if: matrix.x == '1' && matrix.z == '1'`,
+    );
+    assertEquals(
+      out.indexOf("- name: Extra\n") < out.indexOf("- name: Shared\n") &&
+        out.indexOf("- name: Shared\n") < out.indexOf("- name: Mid\n") &&
+        out.indexOf("- name: Mid\n") < out.indexOf("- name: Check\n") &&
+        out.indexOf("- name: Check\n") < out.indexOf("- name: Deploy\n"),
+      true,
+    );
   }
 });
