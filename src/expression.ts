@@ -769,7 +769,11 @@ function literalEquality(
  */
 function literalStringEquality(a: string, b: string): boolean | undefined {
   if (toAsciiLowerCase(a) === toAsciiLowerCase(b)) return true;
-  if (a.toLowerCase() === b.toLowerCase()) return undefined;
+  // round-trip through uppercase because pairs like Σ/ς, μ/µ, ſ/s, and ϑ/ϴ
+  // match under .NET's OrdinalIgnoreCase without sharing a toLowerCase() form
+  if (a.toLowerCase().toUpperCase() === b.toLowerCase().toUpperCase()) {
+    return undefined;
+  }
   return false;
 }
 

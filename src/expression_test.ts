@@ -1228,6 +1228,15 @@ Deno.test("case-insensitive comparison also applies to escaped quotes", () => {
 Deno.test("strings differing only by non-ASCII case are left to GitHub", () => {
   // JavaScript and GitHub don't necessarily fold non-ASCII the same way
   assertEquals(literal("Ä").equals("ä").toExpression(), "'Ä' == 'ä'");
+  // pairs sharing an uppercase/case-fold mapping without matching toLowerCase()
+  assertEquals(literal("Σ").equals("ς").toExpression(), "'Σ' == 'ς'");
+  assertEquals(literal("σ").equals("ς").toExpression(), "'σ' == 'ς'");
+  assertEquals(literal("μ").equals("µ").toExpression(), "'μ' == 'µ'");
+  assertEquals(literal("ſ").equals("s").toExpression(), "'ſ' == 's'");
+  assertEquals(literal("ϑ").equals("ϴ").toExpression(), "'ϑ' == 'ϴ'");
+  assertEquals(literal("Σ").notEquals("ς").toExpression(), "'Σ' != 'ς'");
+  // unrelated non-ASCII strings still fold to false
+  assertEquals(literal("Ä").equals("ö").toExpression(), "false");
 });
 
 Deno.test("NaN and Infinity are not treated as number literals", () => {
