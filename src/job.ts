@@ -134,6 +134,12 @@ interface DepEdgeRootEntry {
   roots: Set<Step<string>>;
 }
 
+interface Phase1StepDepContext {
+  cond: Condition;
+  sender: Step<string>;
+  senderNeed: Condition;
+}
+
 interface GraphEntry {
   deps: Set<Step<string>>;
   /**
@@ -144,12 +150,18 @@ interface GraphEntry {
   depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
   /** Per-root `dependsOn` edge conditions so shared roots do not overwrite independent ones. */
   depEdgeEntries?: Map<Step<string>, DepEdgeRootEntry[]>;
+  /** Per-encounter `dependsOn` contexts delivered during flattening, with root attribution. */
+  initialDepDeliveries?: Map<Step<string>, DirectContext[]>;
   afterDeps: Set<Step<string>>;
   /** individual context conditions from each encounter (OR'd together later) */
   contexts: ConditionLike[];
   hasUnconditionalContext?: boolean;
   /** contexts from direct listing or already-processed upstream steps */
   directContexts?: DirectContext[];
+  /** Phase-2 contexts forwarded from already-processed upstream steps, with root attribution. */
+  propagatedDirect?: DirectContext[];
+  /** Phase-1 `dependsOn` contexts carrying live step sources, with exact sender attribution. */
+  phase1StepDepContexts?: Phase1StepDepContext[];
 }
 
 interface FlattenedContribution {
@@ -279,8 +291,8 @@ function sameStepSet(
   return true;
 }
 
-function applyDirectContext(
-  entry: GraphEntry,
+function pushDirectContext(
+  list: DirectContext[],
   context: ConditionLike | undefined,
   roots: ReadonlySet<Step<string>>,
 ): void {
@@ -291,9 +303,8 @@ function applyDirectContext(
     if (isAlwaysFalse(cond)) return;
     normalized = cond;
   }
-  entry.directContexts ??= [];
   const expr = normalized?.toExpression();
-  for (const existing of entry.directContexts) {
+  for (const existing of list) {
     if (!sameStepSet(existing.roots, roots)) continue;
     if (existing.cond == null && normalized == null) return;
     if (
@@ -308,7 +319,76 @@ function applyDirectContext(
       return;
     }
   }
-  entry.directContexts.push({ cond: normalized, roots: new Set(roots) });
+  list.push({ cond: normalized, roots: new Set(roots) });
+}
+
+function applyDirectContext(
+  entry: GraphEntry,
+  context: ConditionLike | undefined,
+  roots: ReadonlySet<Step<string>>,
+): void {
+  if (roots.size === 0) return;
+  if (context != null && isAlwaysFalse(toCondition(context))) return;
+  entry.directContexts ??= [];
+  pushDirectContext(entry.directContexts, context, roots);
+}
+
+function recordInitialDepDelivery(
+  ownerEntry: GraphEntry,
+  dep: Step<string>,
+  context: ConditionLike | undefined,
+  roots: ReadonlySet<Step<string>> | undefined,
+): void {
+  if (!roots || roots.size === 0) return;
+  if (context != null && isAlwaysFalse(toCondition(context))) return;
+  ownerEntry.initialDepDeliveries ??= new Map();
+  let list = ownerEntry.initialDepDeliveries.get(dep);
+  if (!list) {
+    list = [];
+    ownerEntry.initialDepDeliveries.set(dep, list);
+  }
+  pushDirectContext(list, context, roots);
+}
+
+function recordPhase1StepDepContexts(
+  depEntry: GraphEntry,
+  sender: Step<string>,
+  senderCtx: ConditionLike | undefined,
+  relativeCond: ConditionLike | undefined,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): void {
+  if (relativeCond == null) return;
+  const delivered = combineAndConditions(senderCtx, relativeCond);
+  if (delivered == null || isDeadCondition(delivered)) return;
+  const senderCond = senderCtx != null
+    ? toCondition(senderCtx)
+    : conditions.isTrue();
+  for (const branch of splitPropagatedOrBranches(toCondition(delivered))) {
+    if (!hasLiveStepSource(branch, forcedDropped)) continue;
+    const senderNeed = resolveBranchSenderNeed(
+      branch,
+      senderCond,
+      relativeCond,
+    );
+    depEntry.phase1StepDepContexts ??= [];
+    const condExpr = branch.toExpression();
+    const needExpr = senderNeed.toExpression();
+    const existing = depEntry.phase1StepDepContexts.find(
+      (p) =>
+        p.sender === sender &&
+        p.cond.toExpression() === condExpr &&
+        p.senderNeed.toExpression() === needExpr,
+    );
+    if (existing) {
+      existing.cond = mergeDuplicateSources(existing.cond, branch);
+    } else {
+      depEntry.phase1StepDepContexts.push({
+        cond: branch,
+        sender,
+        senderNeed,
+      });
+    }
+  }
 }
 
 /**
@@ -735,24 +815,60 @@ function flattenStepLike(
             childAncestors,
             aggregateRoots,
           );
-          for (const { step: s } of contributed) {
+          const siblingDeps = contributed.map(
+            ({ step: s, relativeCond: sRelCond }) => {
+              const sBaseCtx = combineAndConditions(
+                propagatableCondition(contextCondition),
+                propagatableCondition(sRelCond),
+              );
+              const sDepCtx = combineAndConditions(
+                sBaseCtx != null
+                  ? deduplicateAndTerms(toCondition(sBaseCtx))
+                  : undefined,
+                propagatableConfigIf(s),
+              );
+              return { step: s, sDepCtx };
+            },
+          );
+          const hasNonContradictorySibling = siblingDeps.some(
+            ({ sDepCtx }) => !isContradictoryCondition(sDepCtx),
+          );
+          for (const { step: s, sDepCtx } of siblingDeps) {
             const entry = graph.get(s)!;
+            // skip contradictory siblings when another sibling keeps the
+            // composite live, matching `depEdgeEntries` root attribution
+            const skipS = hasNonContradictorySibling
+              ? isContradictoryCondition(sDepCtx)
+              : isDeadCondition(sDepCtx);
             for (const { step: ds, relativeCond } of depSteps) {
               recordDepEdge(entry, ds, relativeCond);
               if (rootSteps != null) {
                 recordDepEdgeEntry(entry, ds, relativeCond, rootSteps);
+                if (!skipS) {
+                  recordInitialDepDelivery(
+                    entry,
+                    ds,
+                    combineAndConditions(sDepCtx, relativeCond),
+                    rootSteps,
+                  );
+                }
+              }
+              if (!skipS && ds !== s) {
+                recordPhase1StepDepContexts(
+                  graph.get(ds)!,
+                  s,
+                  sDepCtx,
+                  relativeCond,
+                  forcedDropped,
+                );
               }
               hooks?.onDepEdge?.(s, ds);
             }
           }
           if (rootSteps == null && contributed.length > 0) {
             const conjunctiveRoots = new Set<Step<string>>();
-            for (const { step: s, relativeCond } of contributed) {
+            for (const { step: s, sDepCtx: childDepCtx } of siblingDeps) {
               conjunctiveRoots.add(s);
-              const childDepCtx = combineAndConditions(
-                propagatableCondition(relativeCond),
-                propagatableConfigIf(s),
-              );
               if (isContradictoryCondition(childDepCtx)) continue;
               const sRoots = new Set<Step<string>>([s]);
               const sEntry = graph.get(s)!;
@@ -769,6 +885,12 @@ function flattenStepLike(
               ) {
                 if (sEntry.deps.has(ds)) {
                   recordDepEdgeEntry(sEntry, ds, depRelCond, sRoots);
+                  recordInitialDepDelivery(
+                    sEntry,
+                    ds,
+                    combineAndConditions(childDepCtx, depRelCond),
+                    sRoots,
+                  );
                 }
               }
             }
@@ -792,6 +914,12 @@ function flattenStepLike(
                     sEntry,
                     ds,
                     relativeCond,
+                    conjunctiveRoots,
+                  );
+                  recordInitialDepDelivery(
+                    sEntry,
+                    ds,
+                    combineAndConditions(compositeDepsCtx, relativeCond),
                     conjunctiveRoots,
                   );
                 }
@@ -958,15 +1086,30 @@ function flattenDep(
   for (const { step, relativeCond } of contributions) {
     recordDepEdge(ownerEntry, step, relativeCond);
     recordDepEdgeEntry(ownerEntry, step, relativeCond, rootSteps);
+    recordInitialDepDelivery(
+      ownerEntry,
+      step,
+      combineAndConditions(contextCondition, relativeCond),
+      rootSteps,
+    );
+    if (step !== ownerStep) {
+      recordPhase1StepDepContexts(
+        graph.get(step)!,
+        ownerStep,
+        contextCondition,
+        relativeCond,
+        forcedDropped,
+      );
+    }
     hooks?.onDepEdge?.(ownerStep, step);
   }
 }
 
 /**
  * Walks a dependency subtree under `ctx` without mutating `contexts` or `deps`,
- * recording `depEdgeEntries` under `roots` for every live nested edge already
- * present in `graph`. When `onlyIfMissing` is true, records only on edges that
- * currently have no `depEdgeEntries`.
+ * recording `depEdgeEntries` and `initialDepDeliveries` under `roots` for every
+ * live nested edge already present in `graph`. When `onlyIfMissing` is true,
+ * records only on edges that currently have no `depEdgeEntries`.
  */
 function recordDepTreeRootEntries(
   rawItem: StepLike,
@@ -982,12 +1125,19 @@ function recordDepTreeRootEntries(
     ownerEntry: GraphEntry,
     dep: Step<string>,
     relativeCond: ConditionLike | undefined,
+    ownerCtx: ConditionLike | undefined,
   ) => {
     if (
       ownerEntry.deps.has(dep) &&
       (!onlyIfMissing || !(ownerEntry.depEdgeEntries?.get(dep)?.length))
     ) {
       recordDepEdgeEntry(ownerEntry, dep, relativeCond, roots);
+      recordInitialDepDelivery(
+        ownerEntry,
+        dep,
+        combineAndConditions(ownerCtx, relativeCond),
+        roots,
+      );
     }
   };
   const item = normalizeStepLike(rawItem);
@@ -1031,7 +1181,7 @@ function recordDepTreeRootEntries(
               const sEntry = graph.get(s);
               if (!sEntry) continue;
               for (const { step: ds, relativeCond } of depContribs) {
-                recordIfLive(sEntry, ds, relativeCond);
+                recordIfLive(sEntry, ds, relativeCond, compCtx);
               }
             }
           }
@@ -1069,7 +1219,7 @@ function recordDepTreeRootEntries(
             onlyIfMissing,
           );
           for (const { step: ds, relativeCond } of depContribs) {
-            recordIfLive(targetEntry, ds, relativeCond);
+            recordIfLive(targetEntry, ds, relativeCond, depCtx);
           }
         }
       }
@@ -1707,6 +1857,19 @@ function runConditionSourceDeps(
   const processed = new Set<Step<string>>();
   const propagatedToNode = new Map<Step<string>, Condition[]>();
 
+  const recordPropagatedDirect = (
+    target: Step<string>,
+    context: ConditionLike | undefined,
+    roots: ReadonlySet<Step<string>>,
+  ) => {
+    if (roots.size === 0) return;
+    if (context != null && isAlwaysFalse(toCondition(context))) return;
+    const targetEntry = graph.get(target);
+    if (!targetEntry) return;
+    targetEntry.propagatedDirect ??= [];
+    pushDirectContext(targetEntry.propagatedDirect, context, roots);
+  };
+
   const decrementUpstream = (target: Step<string>) => {
     const next = upstreamCount.get(target)! - 1;
     upstreamCount.set(target, next);
@@ -1786,6 +1949,7 @@ function runConditionSourceDeps(
     if (!skipDirect) {
       for (const branch of branches) {
         applyDirectContext(targetEntry, branch, roots);
+        recordPropagatedDirect(target, branch, roots);
       }
     }
     if (targetEntry.hasUnconditionalContext) return;
@@ -1929,6 +2093,15 @@ function runConditionSourceDeps(
                   ...flattenHooks,
                   onLeafContext: (leaf, ctx) => {
                     flattenHooks.onLeafContext?.(leaf, ctx);
+                    if (ctx != null) {
+                      for (
+                        const branch of splitPropagatedOrBranches(
+                          toCondition(ctx),
+                        )
+                      ) {
+                        recordPropagatedDirect(leaf, branch, allRoots);
+                      }
+                    }
                     if (!processed.has(leaf)) {
                       adj.add(leaf);
                       recordWidened(step, leaf);
@@ -2005,6 +2178,7 @@ function runConditionSourceDeps(
                 if (isDeadCondition(subTargetCtx)) continue;
                 for (const branch of splitPropagatedOrBranches(subTargetCtx)) {
                   applyDirectContext(srcEntry, branch, sub.roots);
+                  recordPropagatedDirect(srcStep, branch, sub.roots);
                 }
                 if (
                   source instanceof StepRef && source.dependencies.length > 0
@@ -2029,6 +2203,12 @@ function runConditionSourceDeps(
                             srcEntry,
                             ds,
                             relativeCond,
+                            sub.roots,
+                          );
+                          recordInitialDepDelivery(
+                            srcEntry,
+                            ds,
+                            combineAndConditions(subRefDepCtx, relativeCond),
                             sub.roots,
                           );
                         }
@@ -2094,66 +2274,97 @@ function runConditionSourceDeps(
           }
         }
 
-        // step is processed (outside any future SCC), so contexts it forwards
-        // down initial dependsOn edges are external for those deps; attribute
-        // each forwarded context to the union of the context roots and the
-        // specific dep-edge entry's roots
-        const forwardDirectDeps = (
-          srcEntry: GraphEntry,
-          srcRoots: ReadonlySet<Step<string>>,
-        ) => {
-          const hasContext = srcEntry.hasUnconditionalContext ||
-            srcEntry.contexts.length > 0;
-          if (!hasContext || isDeadCondition(step.config.if)) return;
-          const srcEff = srcEntry === entry
-            ? effective
-            : effectiveConditionOf(step, srcEntry);
-          const baseCtx = srcEntry.hasUnconditionalContext
-            ? propagatableConfigIf(step)
-            : srcEff != null
-            ? propagatableCondition(srcEff)
-            : undefined;
-          if (isDeadCondition(baseCtx)) return;
-          const applyWithConds = (
-            depEntry: GraphEntry,
-            conds: ConditionLike[] | null | undefined,
-            roots: ReadonlySet<Step<string>>,
-          ) => {
-            if (conds == null) {
-              applyDirectContext(depEntry, baseCtx, roots);
-            } else {
-              for (const ec of conds) {
-                const childCtx = combineAndConditions(baseCtx, ec);
-                if (!isDeadCondition(childCtx)) {
-                  applyDirectContext(depEntry, childCtx, roots);
+        // step is processed (outside any future SCC), so contexts it delivered
+        // down initial dependsOn edges are external for those deps: replay exact
+        // per-encounter flattening deliveries first, then forward any Phase-2
+        // widened contexts received via propagatedDirect
+        if (initialDeps.length > 0 && !isDeadCondition(step.config.if)) {
+          if (entry.initialDepDeliveries) {
+            for (const dep of initialDeps) {
+              if (processed.has(dep)) continue;
+              const depEntry = graph.get(dep);
+              if (!depEntry) continue;
+              const deliveries = entry.initialDepDeliveries.get(dep);
+              if (!deliveries) continue;
+              for (const dc of deliveries) {
+                applyDirectContext(depEntry, dc.cond, dc.roots);
+              }
+            }
+          }
+          const propDcs = entry.propagatedDirect;
+          if (propDcs && propDcs.length > 0) {
+            const cfgIf = propagatableConfigIf(step);
+            const forwardProp = (
+              srcCond: ConditionLike | undefined,
+              srcRoots: ReadonlySet<Step<string>>,
+            ) => {
+              const baseCtx = srcCond == null
+                ? cfgIf
+                : combineAndConditions(propagatableCondition(srcCond), cfgIf);
+              if (isDeadCondition(baseCtx)) return;
+              const applyWithConds = (
+                dep: Step<string>,
+                depEntry: GraphEntry,
+                conds: ConditionLike[] | null | undefined,
+                roots: ReadonlySet<Step<string>>,
+              ) => {
+                if (conds == null) {
+                  applyDirectContext(depEntry, baseCtx, roots);
+                  recordPropagatedDirect(dep, baseCtx, roots);
+                } else {
+                  for (const ec of conds) {
+                    const childCtx = combineAndConditions(baseCtx, ec);
+                    if (!isDeadCondition(childCtx)) {
+                      applyDirectContext(depEntry, childCtx, roots);
+                      recordPropagatedDirect(dep, childCtx, roots);
+                    }
+                  }
+                }
+              };
+              for (const dep of initialDeps) {
+                if (processed.has(dep)) continue;
+                const depEntry = graph.get(dep);
+                if (!depEntry) continue;
+                const rootEntries = entry.depEdgeEntries?.get(dep);
+                if (rootEntries && rootEntries.length > 0) {
+                  for (const re of rootEntries) {
+                    const combinedRoots = new Set<Step<string>>(srcRoots);
+                    for (const r of re.roots) combinedRoots.add(r);
+                    applyWithConds(dep, depEntry, re.conds, combinedRoots);
+                  }
+                } else {
+                  applyWithConds(
+                    dep,
+                    depEntry,
+                    entry.depEdgeConditions.get(dep),
+                    srcRoots,
+                  );
+                }
+              }
+            };
+            const allPropRoots = new Set<Step<string>>(allRoots);
+            const mergedPropConds: Condition[] = [];
+            let hasUncondProp = false;
+            for (const dc of propDcs) {
+              for (const r of dc.roots) allPropRoots.add(r);
+              if (dc.cond == null) hasUncondProp = true;
+              else mergedPropConds.push(toCondition(dc.cond));
+            }
+            if (hasUncondProp) {
+              forwardProp(undefined, allPropRoots);
+            } else if (mergedPropConds.length > 0) {
+              const merged = simplifyOrConditions(mergedPropConds);
+              if (merged != null) {
+                for (const b of splitPropagatedOrBranches(merged)) {
+                  forwardProp(b, allPropRoots);
                 }
               }
             }
-          };
-          for (const dep of initialDeps) {
-            if (processed.has(dep)) continue;
-            const depEntry = graph.get(dep);
-            if (!depEntry) continue;
-            const rootEntries = entry.depEdgeEntries?.get(dep);
-            if (rootEntries && rootEntries.length > 0) {
-              for (const re of rootEntries) {
-                const combinedRoots = new Set<Step<string>>(srcRoots);
-                for (const r of re.roots) combinedRoots.add(r);
-                applyWithConds(depEntry, re.conds, combinedRoots);
+            if (allPropRoots.size > 1) {
+              for (const dc of propDcs) {
+                forwardProp(dc.cond, dc.roots);
               }
-            } else {
-              applyWithConds(
-                depEntry,
-                entry.depEdgeConditions.get(dep),
-                srcRoots,
-              );
             }
-          }
-        };
-        if (initialDeps.length > 0) {
-          forwardDirectDeps(entry, allRoots);
-          for (const sub of singles) {
-            forwardDirectDeps(sub.entry, sub.roots);
           }
         }
       }
@@ -2283,7 +2494,10 @@ function runConditionSourceDeps(
         if (phase1Live || phase2Live) {
           const pinned = activePins.get(step);
           for (const dep of [...prevCondTargets]) {
-            const isLive = (phase1Live?.has(dep) ?? false) ||
+            const phase1Absorbed = info.sim.isPreservedExcluded?.(step, dep) ??
+              false;
+            const isLive = ((phase1Live?.has(dep) ?? false) &&
+              !phase1Absorbed) ||
               (phase2Live?.has(dep) ?? false);
             if (!isLive && info.rev.has(dep) && !pinned?.has(dep)) {
               prevCondTargets.delete(dep);
@@ -2339,12 +2553,23 @@ function runConditionSourceDeps(
           )
           : undefined;
 
+        let stepAbsorbed: Map<Step<string>, Set<Step<string>>> | undefined;
+        if (info.sim?.isPreservedExcluded) {
+          for (const dep of pinned) {
+            if (info.rev.has(dep) && info.sim.isPreservedExcluded(step, dep)) {
+              stepAbsorbed ??= new Map();
+              addPin(stepAbsorbed, { from: step, to: dep });
+            }
+          }
+        }
+
         const fullSim = simulateFullScc(
           liveUnprocessed,
           graph,
           propagatedToNode,
           step,
           forcedDropped,
+          stepAbsorbed,
         );
         const fullLive = fullSim.liveSources.get(step);
         const fullLiveRefDeps = fullSim.liveRefDeps.get(step);
@@ -2356,8 +2581,11 @@ function runConditionSourceDeps(
             !entry?.deps.has(dep);
           if (!inCond && !inRefDep) continue;
 
+          const phase1Absorbed = info.sim?.isPreservedExcluded?.(step, dep) ??
+            false;
           const condAlive = inCond &&
-            ((live?.has(dep) ?? false) || (fullLive?.has(dep) ?? false));
+            (((live?.has(dep) ?? false) && !phase1Absorbed) ||
+              (fullLive?.has(dep) ?? false));
           const refDepAlive = inRefDep &&
             (fullLiveRefDeps?.has(dep) ?? false);
           if (condAlive || refDepAlive) continue;
@@ -2912,6 +3140,12 @@ interface SimulatedSccContexts {
    * Phase 2 simulation.
    */
   activatedRefDeps: Map<Step<string>, Set<Step<string>>>;
+  /**
+   * Reports whether a preserved condition-source edge (from a Phase-1
+   * conditional `dependsOn` edge or Phase-2 `StepRef.if` guard) was proven
+   * acyclically absorbed during Phase 2 refinement.
+   */
+  isPreservedExcluded?: (step: Step<string>, target: Step<string>) => boolean;
 }
 
 /**
@@ -2952,6 +3186,46 @@ function simulateSccContexts(
     return false;
   };
 
+  const hasPhase1StepDepEdge = (
+    entries: ReadonlyMap<Step<string>, GraphEntry>,
+  ): boolean => {
+    const hasInSccSource = (cond: Condition): boolean => {
+      for (const s of cond.sources) {
+        if (
+          isStepSource(s) &&
+          !isDeadStepSource(s, forcedDropped) &&
+          scc.has(stepOfSource(s))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (const step of scc) {
+      const entry = entries.get(step);
+      if (!entry) continue;
+      if (!entry.hasUnconditionalContext) {
+        const p1Deps = graph.get(step)?.phase1StepDepContexts;
+        if (p1Deps) {
+          for (const p of p1Deps) {
+            if (hasInSccSource(p.cond)) return true;
+          }
+        }
+      }
+      for (const dep of entry.deps) {
+        if (!scc.has(dep) || dep === step) continue;
+        const depEntry = entries.get(dep);
+        if (!depEntry || depEntry.hasUnconditionalContext) continue;
+        const edgeConds = entry.depEdgeConditions.get(dep);
+        if (!edgeConds) continue;
+        for (const ec of edgeConds) {
+          if (hasInSccSource(toCondition(ec))) return true;
+        }
+      }
+    }
+    return false;
+  };
+
   let hasUnentered = false;
   let hasPendingProp = false;
   for (const step of scc) {
@@ -2965,7 +3239,8 @@ function simulateSccContexts(
     !hasUnentered &&
     !hasPendingProp &&
     !hasUnactivatedRefDep &&
-    !hasInactiveInSccCond(graph)
+    !hasInactiveInSccCond(graph) &&
+    !hasPhase1StepDepEdge(graph)
   ) {
     return {
       dependsOnEntries: new Map(),
@@ -2987,7 +3262,8 @@ function simulateSccContexts(
   if (
     !hasUnentered &&
     !hasUnactivatedRefDep &&
-    !hasInactiveInSccCond(sim.simEntries)
+    !hasInactiveInSccCond(sim.simEntries) &&
+    !hasPhase1StepDepEdge(sim.simEntries)
   ) {
     return {
       dependsOnEntries: sim.simEntries,
@@ -3030,6 +3306,7 @@ function simulateSccContexts(
     phase2Entries: phase2Sim.simEntries,
     phase2LiveSources,
     activatedRefDeps: phase2Sim.activatedRefDeps,
+    isPreservedExcluded: phase2Sim.isPreservedExcluded,
   };
 }
 
@@ -3046,6 +3323,10 @@ function simulateFullScc(
   propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
   excludedStep?: Step<string>,
   forcedDropped?: ReadonlySet<Step<string>>,
+  initialExcludedPreserved?: ReadonlyMap<
+    Step<string>,
+    ReadonlySet<Step<string>>
+  >,
 ): {
   simEntries: Map<Step<string>, GraphEntry>;
   liveSources: Map<Step<string>, Set<Step<string>>>;
@@ -3058,6 +3339,8 @@ function simulateFullScc(
     propagatedToNode,
     forcedDropped,
     excludedSteps,
+    undefined,
+    initialExcludedPreserved,
   );
   const liveSources = new Map<Step<string>, Set<Step<string>>>();
   for (const step of sim.simEntries.keys()) {
@@ -3077,10 +3360,18 @@ function runRefinedPhase2Sim(
   forcedDropped?: ReadonlySet<Step<string>>,
   excludedSteps?: ReadonlySet<Step<string>>,
   initialSim?: DependsOnSim,
+  initialExcludedPreserved?: ReadonlyMap<
+    Step<string>,
+    ReadonlySet<Step<string>>
+  >,
 ): DependsOnSim {
   let sim = initialSim;
-  const excludedCondEdges = new Map<Step<string>, Set<Step<string>>>();
-  const excludedPreservedEdges = new Map<Step<string>, Set<Step<string>>>();
+  const excludedCondEdges = initialExcludedPreserved
+    ? clonePinMap(initialExcludedPreserved)
+    : new Map<Step<string>, Set<Step<string>>>();
+  const excludedPreservedEdges = initialExcludedPreserved
+    ? clonePinMap(initialExcludedPreserved)
+    : new Map<Step<string>, Set<Step<string>>>();
   while (true) {
     if (!sim) {
       sim = createDependsOnSim(
@@ -3293,7 +3584,9 @@ function findAcyclicallyAbsorbedPreservedEdges(
     }
     | undefined;
   for (const [from, entry] of sim.simEntries) {
-    if (entry.hasUnconditionalContext) continue;
+    if (entry.hasUnconditionalContext || extraExcludedSteps?.has(from)) {
+      continue;
+    }
     const preserved = sim.preservedEntriesOf(from);
     if (!preserved || preserved.size === 0) continue;
     const rawLive = liveCondSources(from, entry, forcedDropped);
@@ -3548,19 +3841,114 @@ function isPreservedEdgeAcyclicallyAbsorbed(
       : noFromRawResult;
   };
 
+  const hasLiveToSource = (cond: Condition): boolean => {
+    for (const s of cond.sources) {
+      if (
+        isStepSource(s) &&
+        stepOfSource(s) === to &&
+        !isDeadStepSource(s, forcedDropped)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const fromDcs = graph.get(from)?.directContexts;
+  const keepFromExtraContexts: ConditionLike[] = [];
+  const fromDirectToBranches: {
+    cond: Condition;
+    roots: ReadonlySet<Step<string>>;
+  }[] = [];
+  if (fromDcs) {
+    for (const dc of fromDcs) {
+      if (dc.cond == null) continue;
+      for (const branch of splitPropagatedOrBranches(toCondition(dc.cond))) {
+        if (isDeadCondition(branch)) continue;
+        if (hasLiveToSource(branch)) {
+          fromDirectToBranches.push({ cond: branch, roots: dc.roots });
+        } else {
+          keepFromExtraContexts.push(branch);
+        }
+      }
+    }
+  }
+  const verifiedExternalToExprs = new Set<string>();
+
+  // ignore `to`-referencing Phase-1/external branches on `from` whose origins
+  // are all either excluded in-scope senders (verified on their own iterations)
+  // or already-verified external direct deliveries
+  const isOnlyFromExcludedPhase1Sender = (
+    branch: Condition,
+    excluded: ReadonlySet<Step<string>>,
+  ): boolean => {
+    if (!hasLiveToSource(branch)) return false;
+    const expr = branch.toExpression();
+    const p1Deps = graph.get(from)?.phase1StepDepContexts;
+    let matchedAny = false;
+    if (p1Deps) {
+      for (const p of p1Deps) {
+        if (p.cond.toExpression() !== expr) continue;
+        if (scope.has(p.sender)) {
+          if (extraExcludedSteps?.has(p.sender) || !excluded.has(p.sender)) {
+            return false;
+          }
+        } else if (!verifiedExternalToExprs.has(expr)) {
+          return false;
+        }
+        matchedAny = true;
+      }
+    }
+    if (fromDcs) {
+      for (const dc of fromDcs) {
+        if (dc.cond == null) continue;
+        for (const b of splitPropagatedOrBranches(toCondition(dc.cond))) {
+          if (b.toExpression() !== expr) continue;
+          if (!verifiedExternalToExprs.has(expr)) return false;
+          matchedAny = true;
+        }
+      }
+    }
+    if (!matchedAny) return false;
+    for (const item of matching) {
+      if (item.cond.toExpression() !== expr) continue;
+      for (const s of item.senders.keys()) {
+        if (scope.has(s)) {
+          if (!excluded.has(s)) return false;
+        } else if (!verifiedExternalToExprs.has(expr)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
   const keepsToLive = (
     simEntry: GraphEntry | undefined,
     extraCond: ConditionLike,
+    excluded: ReadonlySet<Step<string>>,
   ): boolean => {
     if (isDeadCondition(extraCond)) return false;
-    const testEntry: GraphEntry = simEntry?.hasUnconditionalContext
-      ? simEntry
-      : {
+    let testEntry: GraphEntry;
+    if (simEntry?.hasUnconditionalContext) {
+      testEntry = simEntry;
+    } else {
+      const contexts: ConditionLike[] = [];
+      for (const ctx of simEntry?.contexts ?? []) {
+        for (const branch of splitPropagatedOrBranches(toCondition(ctx))) {
+          if (!isOnlyFromExcludedPhase1Sender(branch, excluded)) {
+            contexts.push(branch);
+          }
+        }
+      }
+      contexts.push(extraCond);
+      testEntry = {
         deps: simEntry?.deps ?? new Set(),
         depEdgeConditions: simEntry?.depEdgeConditions ?? new Map(),
         afterDeps: simEntry?.afterDeps ?? new Set(),
-        contexts: [...(simEntry?.contexts ?? []), extraCond],
+        contexts,
       };
+    }
     const testEff = effectiveConditionOf(from, testEntry);
     if (testEff == null || isAlwaysFalse(testEff) || isAlwaysTrue(testEff)) {
       return false;
@@ -3633,9 +4021,97 @@ function isPreservedEdgeAcyclicallyAbsorbed(
     }
   };
 
+  const rootExcluded = new Set<Step<string>>(blockedTargets);
+  if (extraExcludedSteps) {
+    for (const s of extraExcludedSteps) rootExcluded.add(s);
+  }
+  const verifiedExternalRootTests: {
+    expr: string;
+    roots: ReadonlySet<Step<string>>;
+  }[] = [];
+  // verifies that a `to`-referencing branch delivered from `roots` (outside the
+  // cycle) is absorbed strictly by paths attributable to `roots` plus non-`to`
+  // direct contexts on `from`, without touching `blockedTargets` or unrelated
+  // cycle-member listings
+  const testExternalRootSet = (
+    roots: ReadonlySet<Step<string>>,
+    condToCheck: Condition,
+  ): boolean => {
+    const expr = condToCheck.toExpression();
+    if (
+      verifiedExternalRootTests.some(
+        (t) => t.expr === expr && sameStepSet(t.roots, roots),
+      )
+    ) {
+      return false;
+    }
+    const { sim: rootSim } = runDeadEdgeCleanSim(
+      scope,
+      graph,
+      propagatedToNode,
+      rootExcluded,
+      forcedDropped,
+      excludedCondEdges,
+      false,
+      {
+        sharedRoots: new Set(),
+        keepFrom: from,
+        onlyRoots: roots,
+        keepFromExtraContexts,
+      },
+    );
+    const live = keepsToLive(
+      rootSim.simEntries.get(from),
+      condToCheck,
+      rootExcluded,
+    );
+    if (!live) {
+      verifiedExternalRootTests.push({ expr, roots });
+    }
+    return live;
+  };
+
+  for (const { cond: dcCond, roots } of fromDirectToBranches) {
+    if (testExternalRootSet(roots, dcCond)) return false;
+  }
+  for (const { cond: dcCond } of fromDirectToBranches) {
+    verifiedExternalToExprs.add(dcCond.toExpression());
+  }
+
   for (const { cond, senders } of matching) {
     if (senders.size === 0) return false;
     for (const [sender, senderNeedsMap] of senders) {
+      if (!scope.has(sender)) {
+        const condExpr = cond.toExpression();
+        const deliveryRoots: ReadonlySet<Step<string>>[] = [];
+        const addMatchingDeliveries = (
+          list: readonly DirectContext[] | undefined,
+        ) => {
+          if (!list) return;
+          for (const dc of list) {
+            if (dc.cond == null) continue;
+            for (const b of splitPropagatedOrBranches(toCondition(dc.cond))) {
+              if (b.toExpression() === condExpr) {
+                deliveryRoots.push(dc.roots);
+                break;
+              }
+            }
+          }
+        };
+        addMatchingDeliveries(
+          graph.get(sender)?.initialDepDeliveries?.get(from),
+        );
+        if (deliveryRoots.length === 0) {
+          addMatchingDeliveries(fromDcs);
+        }
+        if (deliveryRoots.length === 0) return false;
+        for (const roots of deliveryRoots) {
+          if (testExternalRootSet(roots, cond)) return false;
+        }
+        verifiedExternalToExprs.add(condExpr);
+        continue;
+      }
+
       const allNeeds = senderNeedsMap.size > 0
         ? [...senderNeedsMap.values()]
         : [cond];
@@ -3740,7 +4216,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
         while (true) {
           const boundary: Step<string>[] = [];
           for (const u of stopNodes) {
-            if (u === sender || u === from) continue;
+            if (u === from) continue;
             let isBoundary = blockedTargets.has(u);
             if (!isBoundary) {
               for (const w of avoidCycle) {
@@ -3890,7 +4366,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
           excludedCondEdges,
         );
 
-        if (keepsToLive(noCycleSim.simEntries.get(from), cond)) {
+        if (keepsToLive(noCycleSim.simEntries.get(from), cond, avoidCycle)) {
           return false;
         }
       }
@@ -3926,6 +4402,10 @@ function findMatchingCombination(
 interface DirectSeedConfig {
   sharedRoots: ReadonlySet<Step<string>>;
   keepFrom: Step<string>;
+  /** Restricts seeded direct contexts and dependsOn edges to non-empty subsets of these roots. */
+  onlyRoots?: ReadonlySet<Step<string>>;
+  /** Additional non-cycle direct contexts retained on `keepFrom`. */
+  keepFromExtraContexts?: readonly ConditionLike[];
 }
 
 function runDeadEdgeCleanSim(
@@ -5492,6 +5972,12 @@ function createDependsOnSim(
     | ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>
     | undefined;
   const phase1Contexts = new Map<Step<string>, ConditionLike[]>();
+  const drainedPreserved: {
+    target: Step<string>;
+    cond: Condition;
+    sender: Step<string>;
+    senderNeed: Condition;
+  }[] = [];
   const preservedStepContexts = new Map<
     Step<string>,
     Map<string, PreservedContextEntry>
@@ -5500,6 +5986,7 @@ function createDependsOnSim(
   const filterDepEdges = (
     entry: GraphEntry,
     sharedRoots: ReadonlySet<Step<string>>,
+    onlyRoots?: ReadonlySet<Step<string>>,
   ): {
     deps: Set<Step<string>>;
     depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
@@ -5510,6 +5997,13 @@ function createDependsOnSim(
       const rootEntries = entry.depEdgeEntries?.get(dep);
       if (rootEntries && rootEntries.length > 0) {
         const kept = rootEntries.filter((re) => {
+          if (onlyRoots) {
+            if (re.roots.size === 0) return false;
+            for (const r of re.roots) {
+              if (!onlyRoots.has(r)) return false;
+            }
+            return true;
+          }
           for (const r of re.roots) {
             if (sharedRoots.has(r)) return false;
           }
@@ -5542,6 +6036,7 @@ function createDependsOnSim(
         }
         continue;
       }
+      if (onlyRoots) continue;
       deps.add(dep);
       const conds = entry.depEdgeConditions.get(dep);
       if (conds !== undefined) {
@@ -5551,7 +6046,122 @@ function createDependsOnSim(
     return { deps, depEdgeConditions };
   };
 
-  if (directSeed) {
+  if (directSeed?.onlyRoots) {
+    const onlyRoots = directSeed.onlyRoots;
+    const matchesOnlyRoots = (roots: ReadonlySet<Step<string>>): boolean => {
+      if (roots.size === 0) return false;
+      for (const r of roots) {
+        if (!onlyRoots.has(r)) return false;
+      }
+      return true;
+    };
+    const addSeedContext = (
+      step: Step<string>,
+      cond: ConditionLike | undefined,
+    ) => {
+      let simEntry = simEntries.get(step);
+      if (!simEntry) {
+        const base = graph.get(step);
+        const { deps, depEdgeConditions } = base
+          ? filterDepEdges(base, directSeed.sharedRoots, onlyRoots)
+          : {
+            deps: new Set<Step<string>>(),
+            depEdgeConditions: new Map<Step<string>, ConditionLike[] | null>(),
+          };
+        simEntry = {
+          deps,
+          depEdgeConditions,
+          afterDeps: new Set(),
+          contexts: [],
+        };
+        simEntries.set(step, simEntry);
+      }
+      if (simEntry.hasUnconditionalContext) return;
+      if (cond == null) {
+        simEntry.hasUnconditionalContext = true;
+        simEntry.contexts = [];
+        return;
+      }
+      const c = toCondition(cond);
+      if (isDeadCondition(c)) return;
+      applyContextCondition(simEntry, c);
+    };
+
+    if (directSeed.keepFromExtraContexts) {
+      for (const ctx of directSeed.keepFromExtraContexts) {
+        addSeedContext(directSeed.keepFrom, ctx);
+      }
+    }
+
+    // replay exact per-encounter initialDepDeliveries attributable to onlyRoots
+    // without marking initial contexts dirty (so sibling listings under the
+    // same root cannot cross-forward into unrelated dependsOn edges)
+    const deliveryQueue: Step<string>[] = [];
+    const deliveryQueued = new Set<Step<string>>();
+    const enqueueDelivery = (s: Step<string>) => {
+      if (excludedSteps?.has(s) || deliveryQueued.has(s)) return;
+      deliveryQueued.add(s);
+      deliveryQueue.push(s);
+    };
+    for (const step of scope) {
+      if (step === directSeed.keepFrom || excludedSteps?.has(step)) continue;
+      const entry = graph.get(step);
+      if (!entry?.directContexts) continue;
+      let seeded = false;
+      for (const dc of entry.directContexts) {
+        if (!matchesOnlyRoots(dc.roots)) continue;
+        addSeedContext(step, dc.cond);
+        seeded = true;
+      }
+      if (seeded) enqueueDelivery(step);
+    }
+    for (let i = 0; i < deliveryQueue.length; i++) {
+      const owner = deliveryQueue[i];
+      if (isDeadCondition(owner.config.if)) continue;
+      const ownerEntry = graph.get(owner);
+      if (!ownerEntry?.initialDepDeliveries) continue;
+      for (const [dep, deliveries] of ownerEntry.initialDepDeliveries) {
+        if (!scope.has(dep)) continue;
+        if (dep !== directSeed.keepFrom && excludedSteps?.has(dep)) continue;
+        let delivered = false;
+        for (const dc of deliveries) {
+          if (!matchesOnlyRoots(dc.roots)) continue;
+          addSeedContext(dep, dc.cond);
+          delivered = true;
+        }
+        if (delivered) enqueueDelivery(dep);
+      }
+    }
+
+    // Phase-2 contexts widened before the SCC by onlyRoots do forward down
+    // onlyRoots-attributed dependsOn edges
+    for (const step of scope) {
+      if (step === directSeed.keepFrom || excludedSteps?.has(step)) continue;
+      const propDcs = graph.get(step)?.propagatedDirect;
+      if (!propDcs) continue;
+      for (const dc of propDcs) {
+        if (!matchesOnlyRoots(dc.roots)) continue;
+        if (dc.cond == null) {
+          addSeedContext(step, undefined);
+          unconditionalDirty.add(step);
+          dirty.add(step);
+        } else {
+          const c = toCondition(dc.cond);
+          if (isDeadCondition(c)) continue;
+          addSeedContext(step, c);
+          let prop = allPropagated.get(step);
+          if (!prop) {
+            prop = [];
+            allPropagated.set(step, prop);
+          }
+          for (const branch of splitPropagatedOrBranches(c)) {
+            prop.push(branch);
+          }
+          if (prop.length > 0) dirty.add(step);
+        }
+      }
+    }
+  } else if (directSeed) {
     for (const step of scope) {
       if (step !== directSeed.keepFrom && excludedSteps?.has(step)) continue;
       const entry = graph.get(step);
@@ -5629,6 +6239,7 @@ function createDependsOnSim(
         const { deps, depEdgeConditions } = filterDepEdges(
           base,
           directSeed.sharedRoots,
+          directSeed.onlyRoots,
         );
         entry = {
           deps,
@@ -5826,6 +6437,19 @@ function createDependsOnSim(
             sender,
             resolveBranchSenderNeed(next, senderNeed, edgeCond),
           );
+        } else if (
+          !directSeed &&
+          !preventCycleContextAbsorption &&
+          sender &&
+          sender !== target &&
+          hasLiveStepSource(next, forcedDropped)
+        ) {
+          drainedPreserved.push({
+            target,
+            cond: next,
+            sender,
+            senderNeed: resolveBranchSenderNeed(next, senderNeed, edgeCond),
+          });
         }
         continue;
       }
@@ -5838,6 +6462,18 @@ function createDependsOnSim(
           sender,
           resolveBranchSenderNeed(next, senderNeed, edgeCond),
         );
+      } else if (
+        !directSeed &&
+        sender &&
+        sender !== target &&
+        hasLiveStepSource(next, forcedDropped)
+      ) {
+        drainedPreserved.push({
+          target,
+          cond: next,
+          sender,
+          senderNeed: resolveBranchSenderNeed(next, senderNeed, edgeCond),
+        });
       }
       if (!targetExtra) {
         targetExtra = [];
@@ -5889,7 +6525,9 @@ function createDependsOnSim(
             if (applyBranch(dep, cond, step, cond)) stepChanged = true;
           }
         } else {
-          const baseCond = cfgIf != null ? toCondition(cfgIf) : undefined;
+          const baseCond = cfgIf != null
+            ? toCondition(cfgIf)
+            : conditions.isTrue();
           for (const edgeCond of edgeConds) {
             const childCtx = combineAndConditions(cfgIf, edgeCond);
             if (
@@ -6014,6 +6652,26 @@ function createDependsOnSim(
         for (const [step, entry] of simEntries) {
           phase1Contexts.set(step, [...entry.contexts]);
         }
+        // seed preserved contexts from Phase-1 conditional dependsOn edges
+        // (recorded during flattening or drained from external widening) so
+        // Phase-2 diamond widening checks them via causal-ancestor absorption
+        for (const [step, entry] of simEntries) {
+          if (entry.hasUnconditionalContext) continue;
+          const p1Deps = graph.get(step)?.phase1StepDepContexts;
+          if (!p1Deps) continue;
+          for (const p of p1Deps) {
+            if (excludedSteps?.has(p.sender)) continue;
+            if (isDeadCondition(p.sender.config.if)) continue;
+            if (!hasLiveStepSource(p.cond, forcedDropped)) continue;
+            recordPreservedContext(step, p.cond, p.sender, p.senderNeed);
+          }
+        }
+        for (const p of drainedPreserved) {
+          if (excludedSteps?.has(p.sender)) continue;
+          const targetEntry = simEntries.get(p.target);
+          if (!targetEntry || targetEntry.hasUnconditionalContext) continue;
+          recordPreservedContext(p.target, p.cond, p.sender, p.senderNeed);
+        }
       }
     },
     preservedEntriesOf: (step: Step<string>) => preservedStepContexts.get(step),
@@ -6076,10 +6734,24 @@ function cloneGraph(
         );
       }
     }
+    let initialDepDeliveries: Map<Step<string>, DirectContext[]> | undefined;
+    if (entry.initialDepDeliveries) {
+      initialDepDeliveries = new Map();
+      for (const [dep, list] of entry.initialDepDeliveries) {
+        initialDepDeliveries.set(
+          dep,
+          list.map((dc) => ({
+            cond: dc.cond,
+            roots: new Set(dc.roots),
+          })),
+        );
+      }
+    }
     copy.set(step, {
       deps: new Set(entry.deps),
       depEdgeConditions: cloneDepEdgeConditions(entry.depEdgeConditions),
       depEdgeEntries,
+      initialDepDeliveries,
       afterDeps: new Set(entry.afterDeps),
       contexts: [...entry.contexts],
       hasUnconditionalContext: entry.hasUnconditionalContext,
@@ -6088,6 +6760,15 @@ function cloneGraph(
           cond: dc.cond,
           roots: new Set(dc.roots),
         }))
+        : undefined,
+      propagatedDirect: entry.propagatedDirect
+        ? entry.propagatedDirect.map((dc) => ({
+          cond: dc.cond,
+          roots: new Set(dc.roots),
+        }))
+        : undefined,
+      phase1StepDepContexts: entry.phase1StepDepContexts
+        ? entry.phase1StepDepContexts.map((p) => ({ ...p }))
         : undefined,
     });
   }
