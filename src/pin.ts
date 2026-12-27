@@ -26,7 +26,11 @@ export function parseActionUses(
   uses: string,
 ): { owner: string; repo: string; path: string; ref: string } | undefined {
   // local actions and docker images are not pinnable
-  if (uses.startsWith("./") || uses.startsWith("../")) return undefined;
+  if (
+    uses.startsWith("./") || uses.startsWith("../") || uses.startsWith("$/")
+  ) {
+    return undefined;
+  }
   if (uses.startsWith("docker://")) return undefined;
   const atIndex = uses.lastIndexOf("@");
   if (atIndex === -1) return undefined;

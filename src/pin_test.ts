@@ -6,6 +6,7 @@ import { parse } from "@std/yaml/parse";
 import { stringify } from "@std/yaml/stringify";
 import {
   collectActionVersions,
+  hasUnpinnedUses,
   isCommitHash,
   narrowYamlContent,
   parseActionUses,
@@ -65,6 +66,11 @@ Deno.test("parseActionUses returns undefined for parent relative actions", () =>
   assertEquals(parseActionUses("../up/action@v1"), undefined);
 });
 
+Deno.test("parseActionUses returns undefined for repo-root $/ local actions", () => {
+  assertEquals(parseActionUses("$/packages/@scope/action"), undefined);
+  assertEquals(parseActionUses("$/.github/actions/setup@v1"), undefined);
+});
+
 Deno.test("parseActionUses returns undefined for a docker digest", () => {
   assertEquals(parseActionUses("docker://alpine@sha256:abc123"), undefined);
 });
@@ -99,6 +105,8 @@ Deno.test("pinYamlContent does not resolve local or docker actions", () => {
         steps: [
           { uses: "./local/action" },
           { uses: "../up/action@v1" },
+          { uses: "$/packages/@scope/action" },
+          { uses: "$/.github/actions/setup@v1" },
           { uses: "docker://alpine:3" },
           // the yaml serializer quotes this one, which used to make it look
           // like an action owned by `'docker:`
@@ -110,6 +118,13 @@ Deno.test("pinYamlContent does not resolve local or docker actions", () => {
   const { content, pins } = pinYamlContent(original, failingResolver());
   assertEquals(content, original);
   assertEquals(pins, []);
+  const narrowed = narrowYamlContent(original, () => {
+    throw new Error("narrower should not be called for local or docker uses");
+  });
+  assertEquals(narrowed.content, original);
+  assertEquals(narrowed.pins, []);
+  assertEquals(hasUnpinnedUses(original, [], "hash"), false);
+  assertEquals(hasUnpinnedUses(original, [], "tag"), false);
 });
 
 Deno.test("pinYamlContent keeps the quotes around a quoted uses value", () => {
