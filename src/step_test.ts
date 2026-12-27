@@ -8276,4 +8276,186 @@ jobs:
       "Cycle detected in step ordering",
     );
   }
+
+  // 14. tainted StepRef.dependsOn activation does not misclassify an actionable
+  //     resurrected edge as a hard cycle or persist across Phase-2 refinement,
+  //     while genuine StepRef.dependsOn, config.if, and paradoxical cycles throw
+  {
+    const w = expr("matrix.w").equals("1");
+    const z = expr("matrix.z").equals("1");
+    const ok = conditions.status.success();
+    const notOk = ok.not();
+
+    const a = step({ id: "ra", name: "RA", run: "a", outputs: ["a"] });
+    const b = step({ id: "rb", name: "RB", run: "b", outputs: ["b"] });
+    const c = step({ id: "rc", name: "RC", run: "c", outputs: ["c"] });
+    const d = step({ id: "rd", name: "RD", run: "d", outputs: ["d"] });
+    const m = step({ id: "rm", name: "RM", run: "m", outputs: ["m"] });
+    const refM = step.dependsOn(d)(m);
+
+    const aItems = [step.if(x.and(notOk).and(b.outputs.b.equals("1")))(a)];
+    const bDepItems = [
+      step.if(x.and(ok)).dependsOn(m)(b),
+      step.if(x.and(ok).and(refM.outputs.m.equals("1")))(b),
+    ];
+    const cItems = [
+      step.if(w.and(ok))(c),
+      step.if(w.and(ok).and(a.outputs.a.equals("1")))(c),
+      step.if(x.and(notOk))(c),
+    ];
+    const dItems = [step.if(w.and(notOk).and(c.outputs.c.equals("1")))(d)];
+
+    for (
+      const list of [
+        [...aItems, ...bDepItems, ...cItems, ...dItems],
+        [...dItems, ...cItems, ...bDepItems, ...aItems],
+        [...bDepItems, ...dItems, ...aItems, ...cItems],
+      ]
+    ) {
+      const outWithDep = stepsYaml(list);
+      assertStringIncludes(
+        outWithDep,
+        `- name: RA\n        id: ra\n        if: (always() && matrix.w == '1') || (matrix.w == '1' && success()) || (matrix.x == '1' && !success())`,
+      );
+      assertStringIncludes(
+        outWithDep,
+        `- name: RB\n        id: rb\n        if: matrix.x == '1' && success()`,
+      );
+      assertStringIncludes(
+        outWithDep,
+        `- name: RM\n        id: rm\n        if: matrix.x == '1' && success()`,
+      );
+      assertEquals(outWithDep.includes("steps.rb.outputs.b"), false);
+      assertEquals(outWithDep.includes("steps.rm.outputs.m"), false);
+      assertEquals(
+        outWithDep.indexOf("- name: RM\n") <
+            outWithDep.indexOf("- name: RB\n") &&
+          outWithDep.indexOf("- name: RA\n") <
+            outWithDep.indexOf("- name: RC\n") &&
+          outWithDep.indexOf("- name: RC\n") <
+            outWithDep.indexOf("- name: RD\n"),
+        true,
+      );
+    }
+
+    // variant without explicit B.dependsOn(M): refM stays absorbed and M is omitted
+    const outNoDep = stepsYaml([
+      ...aItems,
+      step.if(x.and(ok))(b),
+      step.if(x.and(ok).and(refM.outputs.m.equals("1")))(b),
+      ...cItems,
+      ...dItems,
+    ]);
+    assertEquals(outNoDep.includes("- name: RM\n"), false);
+    assertStringIncludes(
+      outNoDep,
+      `- name: RB\n        id: rb\n        if: matrix.x == '1' && success()`,
+    );
+    assertEquals(outNoDep.includes("steps.rb.outputs.b"), false);
+    assertEquals(
+      outNoDep.indexOf("- name: RA\n") < outNoDep.indexOf("- name: RC\n") &&
+        outNoDep.indexOf("- name: RC\n") < outNoDep.indexOf("- name: RD\n"),
+      true,
+    );
+
+    // variant with live plain M reference alongside absorbed refM on B (dropped
+    // refDep M -> D does not misclassify C -> A as a hard cycle)
+    const outPlainAndRef = stepsYaml([
+      ...aItems,
+      step.if(z.and(m.outputs.m.equals("1")))(b),
+      step.if(x.and(ok))(b),
+      step.if(x.and(ok).and(refM.outputs.m.equals("1")))(b),
+      ...cItems,
+      ...dItems,
+    ]);
+    assertEquals(outPlainAndRef.includes("steps.rb.outputs.b"), false);
+    assertEquals(
+      outPlainAndRef.indexOf("- name: RM\n") <
+          outPlainAndRef.indexOf("- name: RB\n") &&
+        outPlainAndRef.indexOf("- name: RA\n") <
+          outPlainAndRef.indexOf("- name: RC\n") &&
+        outPlainAndRef.indexOf("- name: RC\n") <
+          outPlainAndRef.indexOf("- name: RD\n"),
+      true,
+    );
+
+    // genuine 3-step cycles A -> B -> M -> A still throw (Phase-2 refinement
+    // does not exclude cycle-absorbed edges across dependsOn or config.if)
+    const ca = step({ id: "c3a", name: "C3A", run: "a", outputs: ["a"] });
+    const cb = step({ id: "c3b", name: "C3B", run: "b", outputs: ["b"] });
+    const cm = step({ id: "c3m", name: "C3M", run: "m", outputs: ["m"] });
+    const refCM = step.dependsOn(ca)(cm);
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x.and(cb.outputs.b.equals("1")))(ca),
+          step.if(x.and(refCM.outputs.m.equals("1")))(cb),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+    const cmCfg = step({
+      id: "c3m_cfg",
+      name: "C3MCfg",
+      if: ca.outputs.a.equals("1"),
+      run: "m",
+      outputs: ["m"],
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x.and(cb.outputs.b.equals("1")))(ca),
+          step.if(x.and(cmCfg.outputs.m.equals("1")))(cb),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    // genuine 4-step cycle A -> B (refC4B = step.dependsOn(D)(B)) -> D -> C -> A
+    // still throws (Phase-2 refinement includes refC4B.dependencies in noFromSim)
+    const c4a = step({ id: "c4a", name: "C4A", run: "a", outputs: ["a"] });
+    const c4b = step({ id: "c4b", name: "C4B", run: "b", outputs: ["b"] });
+    const c4c = step({ id: "c4c", name: "C4C", run: "c", outputs: ["c"] });
+    const c4d = step({ id: "c4d", name: "C4D", run: "d", outputs: ["d"] });
+    const refC4B = step.dependsOn(c4d)(c4b);
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x.and(refC4B.outputs.b.equals("1")))(c4a),
+          step.if(x.and(c4a.outputs.a.equals("1")))(c4c),
+          step.if(x.and(c4c.outputs.c.equals("1")))(c4d),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    // genuine 5-step paradoxical cycle A -> B (refPB) -> D -> E -> C -> A
+    // still throws in all orders (stale widening inside noFromSim does not
+    // falsely exclude A -> B)
+    const notY = y.not();
+    const pa = step({ id: "pa", name: "PA", run: "a", outputs: ["a"] });
+    const pb = step({ id: "pb", name: "PB", run: "b", outputs: ["b"] });
+    const pc = step({ id: "pc", name: "PC", run: "c", outputs: ["c"] });
+    const pe = step({ id: "pe", name: "PE", run: "e", outputs: ["e"] });
+    const pd = step({
+      id: "pd",
+      name: "PD",
+      if: y.or(pe.outputs.e.equals("1")),
+      run: "d",
+    });
+    const refPB = step.dependsOn(pd)(pb);
+    const pItems = [
+      step.if(notY.and(refPB.outputs.b.equals("1")))(pa),
+      step.if(y)(pd),
+      step.if(notY.and(pc.outputs.c.equals("1")))(pe),
+      step.if(notY.and(pa.outputs.a.equals("1")))(pc),
+    ];
+    for (const list of [pItems, [...pItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
 });
