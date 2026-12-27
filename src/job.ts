@@ -1181,7 +1181,7 @@ export class Job implements ExpressionSource {
   readonly #id: string;
   readonly #config: JobConfig;
   readonly #leafItems: StepLike[] = [];
-  readonly #outputDefs: Record<string, ExpressionValue> = {};
+  readonly #outputDefs: Record<string, ExpressionValue> = Object.create(null);
   /** Expressions referencing this job's outputs from a dependent job. */
   readonly outputs: Readonly<Record<string, ExpressionValue>> = {};
 
@@ -1221,10 +1221,15 @@ export class Job implements ExpressionSource {
       const outputs = this.outputs as Record<string, ExpressionValue>;
       for (const [name, stepOutput] of Object.entries(init.outputs)) {
         this.#outputDefs[name] = stepOutput;
-        outputs[name] = new ExpressionValue(
-          propertyAccess(`needs.${this.#id}.outputs`, name),
-          this,
-        );
+        Object.defineProperty(outputs, name, {
+          value: new ExpressionValue(
+            propertyAccess(`needs.${this.#id}.outputs`, name),
+            this,
+          ),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
       }
     }
   }
@@ -1678,7 +1683,7 @@ export class Job implements ExpressionSource {
 
     let outputs: Record<string, string> | undefined;
     if (Object.keys(this.#outputDefs).length > 0) {
-      outputs = {};
+      outputs = Object.create(null) as Record<string, string>;
       for (const [name, exprValue] of Object.entries(this.#outputDefs)) {
         assertOutputStepsAreEmitted(
           owner,
