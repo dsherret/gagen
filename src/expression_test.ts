@@ -1,5 +1,5 @@
 import * as internal from "./internal.ts";
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStrictEquals, assertThrows } from "@std/assert";
 import {
   ComparisonCondition,
   concat,
@@ -1840,8 +1840,8 @@ Deno.test("or keeps sources when every right term is already present", () => {
 Deno.test("withSources returns the same condition when nothing is added", () => {
   const s1 = { id: "s1" };
   const c = cmp("a", "1", [s1]);
-  assertEquals(c[internal.withSources](new Set([s1])), c);
-  assertEquals(c[internal.withSources](new Set()), c);
+  assertStrictEquals(c[internal.withSources](new Set([s1])), c);
+  assertStrictEquals(c[internal.withSources](new Set()), c);
 });
 
 Deno.test("withSources preserves rendering for every condition kind", () => {
@@ -1870,6 +1870,80 @@ Deno.test("deduplicated and keeps sources from the dropped term", () => {
     .and(cmp("b", "2", [s3]).and(cmp("c", "3")));
   assertEquals(c.toExpression(), "a == '1' && b == '2' && c == '3'");
   assertEquals(c.sources.size, 3);
+});
+
+Deno.test("absorption drops sources of absorbed terms even when multiple terms survive", () => {
+  const sA = { id: "a" };
+  const sB1 = { id: "b1" };
+  const sB2 = { id: "b2" };
+  const sB3 = { id: "b3" };
+  const sC = { id: "c" };
+
+  const a = cmp("a", "1", [sA]);
+  const b = cmp("b", "2");
+  const c = cmp("c", "3", [sC]);
+
+  // && absorption leaving 2 surviving terms
+  const and1 = a.or(b).and(c).and(b);
+  assertEquals(and1.toExpression(), "c == '3' && b == '2'");
+  assertEquals(and1.sources.has(sA), false);
+  assertEquals(and1.sources.has(sC), true);
+
+  const and2 = a.or(b).and(b.and(c));
+  assertEquals(and2.toExpression(), "b == '2' && c == '3'");
+  assertEquals(and2.sources.has(sA), false);
+  assertEquals(and2.sources.has(sC), true);
+
+  // symmetric || absorption leaving 2 surviving terms
+  const or1 = a.and(b).or(c).or(b);
+  assertEquals(or1.toExpression(), "c == '3' || b == '2'");
+  assertEquals(or1.sources.has(sA), false);
+  assertEquals(or1.sources.has(sC), true);
+
+  // sources on the matching child of an absorbed compound are preserved
+  const kept = a.or(cmp("b", "2", [sB1])).and(c).and(cmp("b", "2", [sB2]));
+  assertEquals(kept.toExpression(), "c == '3' && b == '2'");
+  assertEquals(kept.sources.has(sA), false);
+  assertEquals(kept.sources.has(sB1), true);
+  assertEquals(kept.sources.has(sB2), true);
+  assertEquals(kept.sources.has(sC), true);
+
+  // single surviving term still carries the matching child's sources
+  const single = a.or(cmp("b", "2", [sB1])).and(cmp("b", "2", [sB2]));
+  assertEquals(single.toExpression(), "b == '2'");
+  assertEquals(single.sources.has(sA), false);
+  assertEquals(single.sources.has(sB1), true);
+  assertEquals(single.sources.has(sB2), true);
+
+  // absorbed compound on the right side drops its source
+  const rightAbsorbed = c.and(b).and(a.or(b));
+  assertEquals(rightAbsorbed.toExpression(), "c == '3' && b == '2'");
+  assertEquals(rightAbsorbed.sources.has(sA), false);
+  assertEquals(rightAbsorbed.sources.has(sC), true);
+
+  // per-term deduplication source merge survives later absorption
+  const dedupThenAbsorb = a.and(cmp("b", "2", [sB1]))
+    .and(cmp("b", "2", [sB2]))
+    .or(cmp("b", "2", [sB3]));
+  assertEquals(dedupThenAbsorb.toExpression(), "b == '2'");
+  assertEquals(dedupThenAbsorb.sources.has(sA), false);
+  assertEquals(dedupThenAbsorb.sources.has(sB1), true);
+  assertEquals(dedupThenAbsorb.sources.has(sB2), true);
+  assertEquals(dedupThenAbsorb.sources.has(sB3), true);
+
+  // status-check preservation alongside an absorbed term still drops the absorbed source
+  const withStatus = conditions.status.always().or(b).and(a.or(b)).and(b);
+  assertEquals(withStatus.toExpression(), "(always() || b == '2') && b == '2'");
+  assertEquals(withStatus.sources.has(sA), false);
+
+  // wrapper-level sources on a non-absorbed side survive absorption on the other side
+  const bc = b.and(cmp("c", "3")).not()
+    .and(b.and(cmp("c", "3", [sC])).not())
+    .not();
+  const wrapperPreserved = a.or(b).and(bc);
+  assertEquals(wrapperPreserved.toExpression(), "b == '2' && c == '3'");
+  assertEquals(wrapperPreserved.sources.has(sA), false);
+  assertEquals(wrapperPreserved.sources.has(sC), true);
 });
 
 // --- concat edge cases ---

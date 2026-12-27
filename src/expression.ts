@@ -323,11 +323,13 @@ export class ComparisonCondition extends Condition {
   override [internal.withSources](
     sources: ReadonlySet<ExpressionSource>,
   ): ComparisonCondition {
+    const merged = mergeSources(this.sources, sources);
+    if (merged === this.sources) return this;
     return new ComparisonCondition(
       this.#left,
       this.#op,
       this.#rawRight,
-      mergeSources(this.sources, sources),
+      merged,
     );
   }
 
@@ -359,11 +361,9 @@ export class FunctionCallCondition extends Condition {
   override [internal.withSources](
     sources: ReadonlySet<ExpressionSource>,
   ): FunctionCallCondition {
-    return new FunctionCallCondition(
-      this.#fn,
-      this.#args,
-      mergeSources(this.sources, sources),
-    );
+    const merged = mergeSources(this.sources, sources);
+    if (merged === this.sources) return this;
+    return new FunctionCallCondition(this.#fn, this.#args, merged);
   }
 
   toExpression(): string {
@@ -423,12 +423,9 @@ class LogicalCondition extends Condition {
   override [internal.withSources](
     sources: ReadonlySet<ExpressionSource>,
   ): LogicalCondition {
-    return new LogicalCondition(
-      this.op,
-      this.#left,
-      this.#right,
-      mergeSources(this.sources, sources),
-    );
+    const merged = mergeSources(this.sources, sources);
+    if (merged === this.sources) return this;
+    return new LogicalCondition(this.op, this.#left, this.#right, merged);
   }
 
   toExpression(): string {
@@ -470,7 +467,9 @@ class NotCondition extends Condition {
   override [internal.withSources](
     sources: ReadonlySet<ExpressionSource>,
   ): NotCondition {
-    return new NotCondition(this.#inner, mergeSources(this.sources, sources));
+    const merged = mergeSources(this.sources, sources);
+    if (merged === this.sources) return this;
+    return new NotCondition(this.#inner, merged);
   }
 
   toExpression(): string {
@@ -514,10 +513,9 @@ export class RawCondition extends Condition {
   override [internal.withSources](
     sources: ReadonlySet<ExpressionSource>,
   ): RawCondition {
-    return new RawCondition(
-      this.#expression,
-      mergeSources(this.sources, sources),
-    );
+    const merged = mergeSources(this.sources, sources);
+    if (merged === this.sources) return this;
+    return new RawCondition(this.#expression, merged);
   }
 
   toExpression(): string {
@@ -871,37 +869,89 @@ function deduplicatedLogical(
   const rightTerms = op === "&&"
     ? right[internal.flattenAnd]()
     : right[internal.flattenOr]();
-  const seen = new Set(leftTerms.map((t) => t.toExpression()));
-  const unique = rightTerms.filter((t) => !seen.has(t.toExpression()));
-  // every right term already appears on the left, so the left side is the
-  // whole result, but it still has to pick up the right side's sources
-  if (unique.length === 0) return left[internal.withSources](right.sources);
-  const allTerms = [...leftTerms, ...unique];
+
+  const termIndexByExpr = new Map<string, number>();
+  const allTerms: Condition[] = [];
+  for (const term of leftTerms) {
+    const expr = term.toExpression();
+    const existing = termIndexByExpr.get(expr);
+    if (existing !== undefined) {
+      allTerms[existing] = allTerms[existing][internal.withSources](
+        term.sources,
+      );
+    } else {
+      termIndexByExpr.set(expr, allTerms.length);
+      allTerms.push(term);
+    }
+  }
+  let uniqueCount = 0;
+  for (const term of rightTerms) {
+    const expr = term.toExpression();
+    const existing = termIndexByExpr.get(expr);
+    if (existing !== undefined) {
+      allTerms[existing] = allTerms[existing][internal.withSources](
+        term.sources,
+      );
+    } else {
+      termIndexByExpr.set(expr, allTerms.length);
+      allTerms.push(term);
+      uniqueCount++;
+    }
+  }
+
   // absorption: for &&, drop any OR compound whose child appears as a sibling
   // term (e.g. (A || B) && B → B). Symmetrically for ||.
-  const termExprs = new Set(allTerms.map((t) => t.toExpression()));
-  const isAbsorbed = allTerms.map((term) => {
-    const children = op === "&&"
-      ? term[internal.flattenOr]()
-      : term[internal.flattenAnd]();
-    if (children.length <= 1) return false;
-    return children.some((c) => termExprs.has(c.toExpression()));
-  });
+  const childLists = allTerms.map((term) =>
+    op === "&&" ? term[internal.flattenOr]() : term[internal.flattenAnd]()
+  );
+  const isAbsorbed = childLists.map((children) =>
+    children.length > 1 &&
+    children.some((c) => termIndexByExpr.has(c.toExpression()))
+  );
   const survivingHasStatusCheck = allTerms.some(
     (term, i) => !isAbsorbed[i] && containsStatusCheck(term),
   );
-  const absorbed = allTerms.filter(
+  const kept = allTerms.map(
     (term, i) =>
       !isAbsorbed[i] ||
       (!survivingHasStatusCheck && containsStatusCheck(term)),
   );
-  const terms = absorbed.length > 0 ? absorbed : allTerms;
-  const sources = sourcesFrom(left, right);
-  // when absorption leaves a single term it is returned with only its own
-  // sources, which is correct: the absorbed terms are gone from the expression
-  return terms.reduce((acc, term) =>
-    new LogicalCondition(op, acc, term, sources)
+  const hasAnyKept = kept.some(Boolean);
+  if (hasAnyKept) {
+    // if an absorbed compound contains a child matching a surviving sibling,
+    // carry that matching child's sources onto the surviving sibling
+    for (let i = 0; i < allTerms.length; i++) {
+      if (kept[i]) continue;
+      for (const child of childLists[i]) {
+        const idx = termIndexByExpr.get(child.toExpression());
+        if (idx !== undefined && kept[idx]) {
+          allTerms[idx] = allTerms[idx][internal.withSources](child.sources);
+        }
+      }
+    }
+  }
+  const terms = hasAnyKept ? allTerms.filter((_, i) => kept[i]) : allTerms;
+  const absorbedAny = terms.length < allTerms.length;
+
+  // when nothing was absorbed and every right term already appeared on the
+  // left, keep the left shape while preserving any merged per-term sources
+  if (
+    uniqueCount === 0 && !absorbedAny && allTerms.length === leftTerms.length
+  ) {
+    const termsUnchanged = allTerms.every((t, i) => t === leftTerms[i]);
+    if (termsUnchanged) return left[internal.withSources](right.sources);
+  }
+
+  let result = terms.reduce((acc, term) =>
+    new LogicalCondition(op, acc, term, sourcesFrom(acc, term))
   );
+  const leftHasAbsorbed = hasAnyKept &&
+    leftTerms.some((t) => !kept[termIndexByExpr.get(t.toExpression())!]);
+  const rightHasAbsorbed = hasAnyKept &&
+    rightTerms.some((t) => !kept[termIndexByExpr.get(t.toExpression())!]);
+  if (!leftHasAbsorbed) result = result[internal.withSources](left.sources);
+  if (!rightHasAbsorbed) result = result[internal.withSources](right.sources);
+  return result;
 }
 
 // --- ternary expression builders ---
