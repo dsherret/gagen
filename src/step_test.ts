@@ -13219,3 +13219,295 @@ Deno.test("coversCondition handles expression-wide status checks and compound al
     "Cycle detected in step ordering",
   );
 });
+
+Deno.test("causalStopNodes restricts contributing predecessor needs to essential branches", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const failure = conditions.status.failure();
+
+  const a1 = step({ id: "cn1_a1", name: "CN1_A1", run: "a1", outputs: ["a1"] });
+  const a2 = step({ id: "cn1_a2", name: "CN1_A2", run: "a2", outputs: ["a2"] });
+  const b = step({
+    id: "cn1_b",
+    name: "CN1_B",
+    if: a1.outputs.a1.equals("1").and(a2.outputs.a2.equals("1")),
+    run: "b",
+    outputs: ["b"],
+  });
+  const d = step({ id: "cn1_d", name: "CN1_D", run: "d", outputs: ["d"] });
+  const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+  const c = step({
+    id: "cn1_c",
+    name: "CN1_C",
+    if: dRef.outputs.d.equals("1"),
+    run: "c",
+  });
+  const e1 = step({
+    id: "cn1_e1",
+    name: "CN1_E1",
+    if: d.outputs.d.equals("1"),
+    run: "e1",
+  });
+  const e2 = step({
+    id: "cn1_e2",
+    name: "CN1_E2",
+    if: d.outputs.d.equals("1"),
+    run: "e2",
+  });
+  const m1 = step({ id: "cn1_m1", name: "CN1_M1", run: "m1" });
+  const m2 = step({ id: "cn1_m2", name: "CN1_M2", run: "m2" });
+
+  // acyclic: unrelated listing on contributing intermediate `m1` (plain w,
+  // factored w && k, subsuming k, or complement-merging !x && k) does not drop
+  // diamond root `a1` during `causalStopNodes`
+  for (
+    const list of [
+      [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(step.if(x.and(k))(c)), e1)(a1),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+        step.if(w)(m1),
+      ],
+      [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(c), e1)(a1),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+        step.if(w)(m1),
+      ],
+      [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(c), e1)(a1),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+        step.if(w.and(k))(m1),
+      ],
+      [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(c), e1)(a1),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+        step.if(k)(m1),
+      ],
+      [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(c), e1)(a1),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+        step.if(x.not().and(k))(m1),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: CN1_B\n"), false);
+    assertEquals(out.includes("steps.cn1_b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: CN1_D\n") < out.indexOf("- name: CN1_C\n") &&
+        out.indexOf("- name: CN1_C\n") < out.indexOf("- name: CN1_M1\n") &&
+        out.indexOf("- name: CN1_M1\n") < out.indexOf("- name: CN1_A1\n"),
+      true,
+    );
+  }
+
+  // acyclic: excluded blockedTarget `b -> m1 -> c` must not leak through
+  // `m1`'s unrelated `{m1}` listing during boundary pruning (`deliveryQueue`)
+  {
+    const out = stepsYaml([
+      step.if(x.and(k)).dependsOn(m1.dependsOn(c), e1)(a1),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+      step.if(x.not())(m1),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(c))(b),
+    ]);
+    assertEquals(out.includes("steps.cn1_b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: CN1_D\n") < out.indexOf("- name: CN1_C\n") &&
+        out.indexOf("- name: CN1_C\n") < out.indexOf("- name: CN1_M1\n") &&
+        out.indexOf("- name: CN1_M1\n") < out.indexOf("- name: CN1_A1\n") &&
+        out.indexOf("- name: CN1_A1\n") < out.indexOf("- name: CN1_B\n"),
+      true,
+    );
+  }
+
+  // acyclic: edge-supplied status check (`failure()`) on contributing
+  // predecessor `m1 -> c` (with or without unrelated `w && failure()` on `m1`)
+  // strips the edge status check when computing `m1`'s need
+  {
+    const dRefF = step.if(x.and(failure).and(b.outputs.b.equals("1")))(d);
+    const cF = step({
+      id: "cn1_cf",
+      name: "CN1_CF",
+      if: dRefF.outputs.d.equals("1"),
+      run: "cf",
+    });
+    for (
+      const extra of [
+        [],
+        [step.if(w.and(failure))(m1)],
+      ]
+    ) {
+      const out = stepsYaml([
+        step.if(x.and(k)).dependsOn(
+          m1.dependsOn(step.if(failure)(cF)),
+          step.if(failure)(e1),
+        )(a1),
+        step.if(x.and(k.not()).and(failure)).dependsOn(m2.dependsOn(cF), e2)(
+          a2,
+        ),
+        ...extra,
+      ]);
+      assertEquals(out.includes("- name: CN1_B\n"), false);
+      assertEquals(out.includes("steps.cn1_b.outputs.b"), false);
+    }
+  }
+
+  // acyclic: incomparable alternative single-branch covers (`a && k` vs
+  // `x && k`) on `m1` enqueue each alternative independent of branch order
+  {
+    const dRefAX = step.if(a.and(x).and(b.outputs.b.equals("1")))(d);
+    const cAX = step({
+      id: "cn1_cax",
+      name: "CN1_CAX",
+      if: dRefAX.outputs.d.equals("1"),
+      run: "cax",
+    });
+    const out = stepsYaml([
+      step.if(a.and(k))(m1),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(cAX), e1)(a1),
+      step.if(a.and(x).and(k.not())).dependsOn(m2.dependsOn(cAX), e2)(a2),
+    ]);
+    assertEquals(out.includes("- name: CN1_B\n"), false);
+    assertEquals(out.includes("steps.cn1_b.outputs.b"), false);
+  }
+
+  // acyclic: `testBoundaryGroup` (`!onlyRoots`) skips `dc.unwidened` entries in
+  // `propagatedDirect` while still forwarding genuine pre-SCC `propagatedDirect`
+  {
+    const aSingle = step({
+      id: "cn1_as",
+      name: "CN1_AS",
+      run: "as",
+      outputs: ["a"],
+    });
+    const bSingle = step({
+      id: "cn1_bs",
+      name: "CN1_BS",
+      if: aSingle.outputs.a.equals("1"),
+      run: "bs",
+      outputs: ["b"],
+    });
+    const dSingle = step({
+      id: "cn1_ds",
+      name: "CN1_DS",
+      run: "ds",
+      outputs: ["d"],
+    });
+    const eY = step({
+      id: "cn1_ey",
+      name: "CN1_EY",
+      if: y.and(dSingle.outputs.d.equals("1")),
+      run: "ey",
+    });
+    const eW = step({
+      id: "cn1_ew",
+      name: "CN1_EW",
+      if: w.and(dSingle.outputs.d.equals("1")),
+      run: "ew",
+    });
+    const p = step({ id: "cn1_p", name: "CN1_P", run: "p" });
+    const rOut = step({
+      id: "cn1_ro",
+      name: "CN1_RO",
+      run: "ro",
+      outputs: ["r"],
+    });
+    const u = step({ id: "cn1_u", name: "CN1_U", run: "u" });
+    const qWiden = step({
+      id: "cn1_qw",
+      name: "CN1_QW",
+      if: x.and(rOut.outputs.r.equals("1")),
+      run: "qw",
+    });
+    const outUnwidened = stepsYaml([
+      step.if(y).dependsOn(
+        p.dependsOn(step.if(bSingle.outputs.b.equals("1"))(dSingle)),
+        eY,
+      )(aSingle),
+      step.dependsOn(rOut)(u),
+      step.dependsOn(
+        step.if(w).dependsOn(
+          p.dependsOn(step.if(bSingle.outputs.b.equals("1"))(dSingle), eW),
+        )(rOut),
+      )(qWiden),
+    ]);
+    assertEquals(outUnwidened.includes("- name: CN1_BS\n"), false);
+    assertEquals(outUnwidened.includes("steps.cn1_bs.outputs.b"), false);
+
+    // multi-hop `unwidened` `propagatedDirect` onto a conditional in-SCC step
+    // still forwards under `onlyRoots` (`testExternalRootSet`)
+    const ePlainSingle = step({
+      id: "cn1_eps",
+      name: "CN1_EPS",
+      if: dSingle.outputs.d.equals("1"),
+      run: "eps",
+    });
+    const midPreSingle = step({
+      id: "cn1_mps",
+      name: "CN1_MPS",
+      run: "mps",
+    });
+    const outUnwidenedCond = stepsYaml([
+      step.dependsOn(
+        step.if(x.and(bSingle.outputs.b.equals("1")))(dSingle),
+        step.if(y).dependsOn(
+          step.dependsOn(step.dependsOn(ePlainSingle)(aSingle))(midPreSingle),
+        )(rOut),
+      )(qWiden),
+      step.dependsOn(rOut)(u),
+      step.if(x).dependsOn(ePlainSingle)(aSingle),
+    ]);
+    assertEquals(outUnwidenedCond.includes("- name: CN1_BS\n"), false);
+    assertEquals(outUnwidenedCond.includes("steps.cn1_bs.outputs.b"), false);
+
+    // genuine pre-SCC Phase-2 `propagatedDirect` still propagates during
+    // boundary pruning (`!onlyRoots`) to detect an independent external
+    // injector cycle `qExt -> pOut -> c -> (b)d` alongside diamond `aSingle`
+    const pOut = step({
+      id: "cn1_po",
+      name: "CN1_PO",
+      run: "po",
+      outputs: ["p"],
+    });
+    const dSingleRef = step.if(bSingle.outputs.b.equals("1"))(dSingle);
+    const cSingle = step({
+      id: "cn1_cs",
+      name: "CN1_CS",
+      if: dSingleRef.outputs.d.equals("1"),
+      run: "cs",
+    });
+    const qExt = step({
+      id: "cn1_qe",
+      name: "CN1_QE",
+      if: y.and(pOut.outputs.p.equals("1")),
+      run: "qe",
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          qExt,
+          step.if(w).dependsOn(cSingle)(pOut),
+          step.if(y).dependsOn(step.dependsOn(cSingle)(pOut), eY)(aSingle),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // cyclic counterpart: `a1` only delivers unrelated `w` to `m1`, while `m1`
+  // independently supplies `x && k` to `c` without `a1` covering `x && k`
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(w).dependsOn(m1)(a1),
+        step.if(x.and(k)).dependsOn(e1)(a1),
+        step.if(x.and(k)).dependsOn(c)(m1),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+});
