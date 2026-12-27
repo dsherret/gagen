@@ -121,10 +121,21 @@ export type JobDef =
 
 interface GraphEntry {
   deps: Set<Step<string>>;
+  /**
+   * Relative StepRef conditions carried on each `dependsOn` target edge:
+   * `null` means at least one unconditional edge to that dep exists;
+   * an array records each conditional edge's relative condition.
+   */
+  depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
   afterDeps: Set<Step<string>>;
   /** individual context conditions from each encounter (OR'd together later) */
   contexts: ConditionLike[];
   hasUnconditionalContext?: boolean;
+}
+
+interface FlattenedContribution {
+  step: Step<string>;
+  relativeCond?: ConditionLike;
 }
 
 /**
@@ -142,10 +153,34 @@ function ensureEntry(
 ): GraphEntry {
   let entry = graph.get(step);
   if (!entry) {
-    entry = { deps: new Set(), afterDeps: new Set(), contexts: [] };
+    entry = {
+      deps: new Set(),
+      depEdgeConditions: new Map(),
+      afterDeps: new Set(),
+      contexts: [],
+    };
     graph.set(step, entry);
   }
   return entry;
+}
+
+function recordDepEdge(
+  entry: GraphEntry,
+  dep: Step<string>,
+  relativeCond?: ConditionLike,
+): void {
+  entry.deps.add(dep);
+  const existing = entry.depEdgeConditions.get(dep);
+  if (existing === null) return;
+  if (relativeCond == null) {
+    entry.depEdgeConditions.set(dep, null);
+    return;
+  }
+  if (existing) {
+    existing.push(relativeCond);
+  } else {
+    entry.depEdgeConditions.set(dep, [relativeCond]);
+  }
 }
 
 /**
@@ -450,19 +485,21 @@ function flattenStepLike(
   contextCondition?: ConditionLike,
   parallelGroup?: Step<string>,
   forcedDropped?: ReadonlySet<Step<string>>,
-): Step<string>[] {
+  relativeCondition?: ConditionLike,
+): FlattenedContribution[] {
   const item = normalizeStepLike(rawItem);
   if (item instanceof StepRef) {
     const step = item.step as Step<string>;
     // AND this StepRef's condition with the parent context
     const newContext = combineAndConditions(contextCondition, item.condition);
+    const newRelative = combineAndConditions(relativeCondition, item.condition);
 
     if (step.children.length > 0) {
       // StepRef wrapping composite step: recurse with combined context.
       // a parallel composite makes its children concurrent members.
       if (parallelGroup != null) throwInvalidParallelMember(step);
       const childGroup = step.kind === "parallel" ? step : parallelGroup;
-      const contributed: Step<string>[] = [];
+      const contributed: FlattenedContribution[] = [];
       for (const child of step.children) {
         contributed.push(
           ...flattenStepLike(
@@ -476,6 +513,7 @@ function flattenStepLike(
             newContext,
             childGroup,
             forcedDropped,
+            newRelative,
           ),
         );
       }
@@ -507,12 +545,14 @@ function flattenStepLike(
           undefined,
           forcedDropped,
         );
-        for (const s of contributed) {
+        for (const { step: s } of contributed) {
           const entry = graph.get(s)!;
-          for (const ds of depSteps) entry.deps.add(ds);
+          for (const { step: ds, relativeCond } of depSteps) {
+            recordDepEdge(entry, ds, relativeCond);
+          }
         }
       }
-      for (const s of contributed) {
+      for (const { step: s } of contributed) {
         for (const dep of item.afterDependencies) {
           deferredAfterDeps.push({ step: s, target: dep });
         }
@@ -556,7 +596,7 @@ function flattenStepLike(
     for (const dep of item.dependencies) {
       flattenDep(
         dep,
-        entry.deps,
+        entry,
         graph,
         deferredAfterDeps,
         membership,
@@ -568,7 +608,7 @@ function flattenStepLike(
     for (const dep of item.afterDependencies) {
       deferredAfterDeps.push({ step, target: dep });
     }
-    return [step];
+    return [{ step, relativeCond: newRelative }];
   }
 
   // Step (leaf or composite)
@@ -577,7 +617,7 @@ function flattenStepLike(
     // a parallel composite makes its children concurrent members.
     if (parallelGroup != null) throwInvalidParallelMember(item);
     const childGroup = item.kind === "parallel" ? item : parallelGroup;
-    const contributed: Step<string>[] = [];
+    const contributed: FlattenedContribution[] = [];
     for (const child of item.children) {
       contributed.push(
         ...flattenStepLike(
@@ -591,6 +631,7 @@ function flattenStepLike(
           contextCondition,
           childGroup,
           forcedDropped,
+          relativeCondition,
         ),
       );
     }
@@ -609,13 +650,13 @@ function flattenStepLike(
   if (isLeaf) leafSteps.push(item);
   if (parallelGroup) recordMember(membership, parallelGroup, item);
   applyContextCondition(entry, effectiveCtx);
-  return [item];
+  return [{ step: item, relativeCond: relativeCondition }];
 }
 
-/** Flattens a dependency target into the graph and adds it to a dep set. */
+/** Flattens a dependency target into the graph and records its dep edge(s). */
 function flattenDep(
   dep: StepLike,
-  targetSet: Set<Step<string>>,
+  ownerEntry: GraphEntry,
   graph: Map<Step<string>, GraphEntry>,
   deferredAfterDeps: DeferredAfterDep[],
   membership: Membership,
@@ -623,7 +664,7 @@ function flattenDep(
   contextCondition?: ConditionLike,
   forcedDropped?: ReadonlySet<Step<string>>,
 ): void {
-  const steps = flattenStepLike(
+  const contributions = flattenStepLike(
     dep,
     graph,
     false,
@@ -635,8 +676,8 @@ function flattenDep(
     undefined,
     forcedDropped,
   );
-  for (const s of steps) {
-    targetSet.add(s);
+  for (const { step, relativeCond } of contributions) {
+    recordDepEdge(ownerEntry, step, relativeCond);
   }
 }
 
@@ -734,10 +775,38 @@ function runConditionSourceDeps(
     }
   };
 
+  // collect Step sources from incoming depEdgeConditions so candidate
+  // discovery finds any Step source that was absorbed during flattening
+  // (e.g. dep target `step.if(x || check.ok)(a)` under `x`) but can become
+  // live when widened later
+  const incomingEdgeSources = new Map<Step<string>, Set<Step<string>>>();
+  for (const entry of graph.values()) {
+    for (const [dep, edgeConds] of entry.depEdgeConditions) {
+      if (edgeConds == null) continue;
+      for (const edgeCond of edgeConds) {
+        const cond = toCondition(edgeCond);
+        if (isAlwaysFalse(cond) || isAlwaysTrue(cond)) continue;
+        for (const s of cond.sources) {
+          if (!(s instanceof Step)) continue;
+          let set = incomingEdgeSources.get(dep);
+          if (!set) {
+            set = new Set<Step<string>>();
+            incomingEdgeSources.set(dep, set);
+          }
+          set.add(s as Step<string>);
+        }
+      }
+    }
+  }
+
   for (let i = 0; i < discoverQueue.length; i++) {
     const step = discoverQueue[i];
     const entry = graph.get(step);
-    const condTargets = potentialCondSources(step, entry);
+    const condTargets = potentialCondSources(
+      step,
+      entry,
+      incomingEdgeSources.get(step),
+    );
     candCondTargets.set(step, condTargets);
 
     const allTargets = new Set<Step<string>>(condTargets);
@@ -832,19 +901,31 @@ function runConditionSourceDeps(
           }
         }
 
-        // forward newly propagated contexts down existing dependsOn deps
+        // forward newly propagated contexts down existing dependsOn deps,
+        // preserving any relative StepRef conditions attached to each target
         const extra = propagatedToNode.get(step);
         if (extra && extra.length > 0 && !isDeadCondition(step.config.if)) {
           const mergedExtra = simplifyOrConditions(extra)!;
           const branches = splitPropagatedOrBranches(mergedExtra);
           const cfgIf = propagatableConfigIf(step);
           for (const dep of initialDeps) {
-            if (liveSrcSet.has(dep)) continue;
+            const edgeConds = entry.depEdgeConditions.get(dep);
+            if (liveSrcSet.has(dep) && edgeConds == null) continue;
             for (const branch of branches) {
-              const childCtx = toCondition(
-                combineAndConditions(branch, cfgIf)!,
+              const baseCtx = combineAndConditions(
+                propagatableCondition(branch),
+                cfgIf,
               );
-              applyToTarget(dep, childCtx);
+              if (edgeConds == null) {
+                if (baseCtx != null) applyToTarget(dep, toCondition(baseCtx));
+              } else {
+                for (const edgeCond of edgeConds) {
+                  const childCtx = combineAndConditions(baseCtx, edgeCond);
+                  if (childCtx != null) {
+                    applyToTarget(dep, toCondition(childCtx));
+                  }
+                }
+              }
             }
           }
         }
@@ -966,6 +1047,7 @@ function runConditionSourceDeps(
 function potentialCondSources(
   step: Step<string>,
   entry?: GraphEntry,
+  incomingEdgeSources?: ReadonlySet<Step<string>>,
 ): Set<Step<string>> {
   const result = new Set<Step<string>>();
   if (entry && !entry.hasUnconditionalContext) {
@@ -977,6 +1059,9 @@ function potentialCondSources(
       for (const s of ctx.sources) {
         if (s instanceof Step) result.add(s as Step<string>);
       }
+    }
+    if (incomingEdgeSources) {
+      for (const s of incomingEdgeSources) result.add(s);
     }
   }
   if (step.config.if != null) {
@@ -1109,8 +1194,13 @@ function cloneGraph(
 ): Map<Step<string>, GraphEntry> {
   const copy = new Map<Step<string>, GraphEntry>();
   for (const [step, entry] of graph) {
+    const depEdgeConditions = new Map<Step<string>, ConditionLike[] | null>();
+    for (const [dep, conds] of entry.depEdgeConditions) {
+      depEdgeConditions.set(dep, conds === null ? null : [...conds]);
+    }
     copy.set(step, {
       deps: new Set(entry.deps),
+      depEdgeConditions,
       afterDeps: new Set(entry.afterDeps),
       contexts: [...entry.contexts],
       hasUnconditionalContext: entry.hasUnconditionalContext,
@@ -1362,6 +1452,7 @@ export class Job implements ExpressionSource {
     for (const node of nodes) {
       contracted.set(node, {
         deps: new Set(),
+        depEdgeConditions: new Map(),
         afterDeps: new Set(),
         contexts: [],
       });
@@ -2099,21 +2190,13 @@ function applyAbsorption(terms: Condition[]): Condition[] {
     }
   }
 
-  const survivingHasStatusCheck = termSets.some(
-    ({ condition }, i) => !absorbed.has(i) && containsStatusCheck(condition),
-  );
-  const kept = termSets.map(
-    ({ condition }, i) =>
-      !absorbed.has(i) ||
-      (!survivingHasStatusCheck && containsStatusCheck(condition)),
-  );
-
-  // carry sources of matching AND-children from absorbed branches onto any
-  // surviving branch that absorbs them
+  // carry sources of matching AND-children from strict-subset-absorbed branches
+  // onto their non-absorbed covering branches before OR-cover checks
+  // wrapper-only sources on those branches
   for (let j = 0; j < termSets.length; j++) {
-    if (kept[j]) continue;
+    if (!absorbed.has(j)) continue;
     for (let i = 0; i < termSets.length; i++) {
-      if (!kept[i]) continue;
+      if (absorbed.has(i)) continue;
       if (
         termSets[i].terms.size < termSets[j].terms.size &&
         isSubsetOf(termSets[i].terms, termSets[j].terms)
@@ -2126,9 +2209,89 @@ function applyAbsorption(terms: Condition[]): Condition[] {
     }
   }
 
+  // OR-cover absorption: drop any branch whose disjunctive AND-child is
+  // completely covered by other non-absorbed branches (e.g.
+  // `outer && (A || B)` when `A` and `B` are both present)
+  for (let j = 0; j < termSets.length; j++) {
+    if (absorbed.has(j)) continue;
+    const cover = findOrCover(j, termSets, absorbed);
+    if (!cover) continue;
+    absorbed.add(j);
+    for (const { branch, coverIndices } of cover) {
+      for (const i of coverIndices) {
+        termSets[i].condition = mergeMatchingAndChildSources(
+          mergeMatchingAndChildSources(
+            termSets[i].condition,
+            termSets[j].condition,
+          ),
+          branch,
+        );
+      }
+    }
+  }
+
+  const survivingHasStatusCheck = termSets.some(
+    ({ condition }, i) => !absorbed.has(i) && containsStatusCheck(condition),
+  );
+  const kept = termSets.map(
+    ({ condition }, i) =>
+      !absorbed.has(i) ||
+      (!survivingHasStatusCheck && containsStatusCheck(condition)),
+  );
+
   return termSets
     .filter((_, i) => kept[i])
     .map(({ condition }) => condition);
+}
+
+function findOrCover(
+  j: number,
+  termSets: readonly { condition: Condition; terms: Set<string> }[],
+  absorbed: ReadonlySet<number>,
+): { branch: Condition; coverIndices: number[] }[] | undefined {
+  const jCond = termSets[j].condition;
+  const jChildren = jCond[internal.flattenAnd]();
+  if (hasWrapperOnlySources(jCond, jChildren)) return undefined;
+
+  for (const disjunct of jChildren) {
+    const disjunctBranches = disjunct[internal.flattenOr]();
+    if (disjunctBranches.length <= 1) continue;
+    if (hasWrapperOnlySources(disjunct, disjunctBranches)) continue;
+    if (
+      disjunctBranches.some((o) =>
+        hasWrapperOnlySources(o, o[internal.flattenAnd]())
+      )
+    ) {
+      continue;
+    }
+
+    const disjunctExpr = disjunct.toExpression();
+    const cover: { branch: Condition; coverIndices: number[] }[] = [];
+    let allCovered = true;
+    for (const branch of disjunctBranches) {
+      const expanded = new Set<string>();
+      for (const t of termSets[j].terms) {
+        if (t !== disjunctExpr) expanded.add(t);
+      }
+      for (const t of branch[internal.getAndTerms]()) {
+        expanded.add(t);
+      }
+      const coverIndices: number[] = [];
+      for (let i = 0; i < termSets.length; i++) {
+        if (i === j || absorbed.has(i)) continue;
+        if (isSubsetOf(termSets[i].terms, expanded)) {
+          coverIndices.push(i);
+        }
+      }
+      if (coverIndices.length === 0) {
+        allCovered = false;
+        break;
+      }
+      cover.push({ branch, coverIndices });
+    }
+    if (allCovered) return cover;
+  }
+  return undefined;
 }
 
 function isSubsetOf(a: Set<string>, b: Set<string>): boolean {
