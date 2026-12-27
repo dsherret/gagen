@@ -9064,3 +9064,486 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
     );
   }
 });
+
+Deno.test("resurrected StepRef.dependencies onto already-processed steps replay and detect cycles", () => {
+  const r = expr("matrix.r").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const q = expr("matrix.q").equals("1");
+
+  // 1. acyclic resurrection: A activates bRef = step.dependsOn(c2)(b) while b
+  //    is unprocessed and c2 is already processed; replay pins b -> c2 so c2
+  //    receives x || y before running, pulls in K, and widens D
+  {
+    const d = step({ id: "hd1", name: "D", run: "d" });
+    const k = step({ id: "hk1", name: "K", run: "k", outputs: ["k"] });
+    const b = step({ id: "hb1", name: "B", run: "b", outputs: ["b"] });
+    const p2 = step({ id: "hp21", name: "P2", run: "p2" });
+    const w = step({ id: "hw1", name: "W", run: "w", outputs: ["w"] });
+    const c2 = step({
+      id: "hc21",
+      name: "C2",
+      if: r.or(k.outputs.k.equals("1")),
+      run: "c2",
+      outputs: ["c2"],
+    });
+    const bRef = step.dependsOn(c2)(b);
+    const a = step({
+      id: "ha1",
+      name: "A",
+      if: x.or(bRef.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: "hu1",
+      name: "U",
+      if: y.and(a.outputs.a.equals("1")),
+      run: "u",
+      outputs: ["u"],
+    });
+    const p = step({
+      id: "hp1",
+      name: "P",
+      if: z.and(u.outputs.u.equals("1")),
+      run: "p",
+      outputs: ["p"],
+    });
+
+    const items = [
+      step.if(q).dependsOn(p2.dependsOn(b))(p),
+      step.if(q.and(w.outputs.w.equals("1")))(p),
+      step.if(r.and(p.outputs.p.equals("1"))).dependsOn(d)(c2),
+      step.if(r.and(c2.outputs.c2.equals("1")))(w),
+      step.if(x)(a),
+      u,
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: K\n        id: hk1");
+      assertStringIncludes(out, "- name: D\n        id: hd1");
+      assertStringIncludes(out, "steps.hk1.outputs.k == '1'");
+      assertEquals(
+        out.indexOf("- name: K\n") < out.indexOf("- name: C2\n") &&
+          out.indexOf("- name: D\n") < out.indexOf("- name: C2\n") &&
+          out.indexOf("- name: C2\n") < out.indexOf("- name: B\n") &&
+          out.indexOf("- name: B\n") < out.indexOf("- name: P2\n") &&
+          out.indexOf("- name: B\n") < out.indexOf("- name: A\n") &&
+          out.indexOf("- name: A\n") < out.indexOf("- name: U\n") &&
+          out.indexOf("- name: U\n") < out.indexOf("- name: P\n"),
+        true,
+      );
+      // both D and K receive r, x, and y
+      for (const name of ["D", "K"]) {
+        const start = out.indexOf(`- name: ${name}\n`);
+        const next = out.indexOf("\n      - name:", start + 1);
+        const block = next === -1 ? out.slice(start) : out.slice(start, next);
+        assertStringIncludes(block, "matrix.r == '1'");
+        assertStringIncludes(block, "matrix.x == '1'");
+        assertStringIncludes(block, "matrix.y == '1'");
+      }
+    }
+  }
+
+  // 2. genuine 4-step cycle variant: replacing k.outputs.k with p.outputs.p in
+  //    c2.config.if creates P -> P2 -> B -> C2 -> P, which throws in all orders
+  {
+    const d = step({ id: "hd2", name: "D", run: "d" });
+    const b = step({ id: "hb2", name: "B", run: "b", outputs: ["b"] });
+    const p2 = step({ id: "hp22", name: "P2", run: "p2" });
+    const w = step({ id: "hw2", name: "W", run: "w", outputs: ["w"] });
+    const p = step({
+      id: "hp2",
+      name: "P",
+      run: "p",
+      outputs: ["p"],
+    });
+    const c2 = step({
+      id: "hc22",
+      name: "C2",
+      if: r.or(p.outputs.p.equals("1")),
+      run: "c2",
+      outputs: ["c2"],
+    });
+    const bRef = step.dependsOn(c2)(b);
+    const a = step({
+      id: "ha2",
+      name: "A",
+      if: x.or(bRef.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: "hu2",
+      name: "U",
+      if: y.and(a.outputs.a.equals("1")),
+      run: "u",
+      outputs: ["u"],
+    });
+    const items = [
+      step.if(q).dependsOn(p2.dependsOn(b))(p),
+      step.if(q.and(w.outputs.w.equals("1")))(p),
+      step.if(z.and(u.outputs.u.equals("1")))(p),
+      step.if(r.and(p.outputs.p.equals("1"))).dependsOn(d)(c2),
+      step.if(r.and(c2.outputs.c2.equals("1")))(w),
+      step.if(x)(a),
+      u,
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. nested multi-hop StepRef.dependencies (b -> m -> c2): both acyclic and
+  //    cyclic variants resolve and detect cycles cleanly in both orders
+  {
+    const d = step({ id: "hd3", name: "D", run: "d" });
+    const k = step({ id: "hk3", name: "K", run: "k", outputs: ["k"] });
+    const m = step({ id: "hm3", name: "M", run: "m" });
+    const b = step({ id: "hb3", name: "B", run: "b", outputs: ["b"] });
+    const p2 = step({ id: "hp23", name: "P2", run: "p2" });
+    const w = step({ id: "hw3", name: "W", run: "w", outputs: ["w"] });
+    const c2 = step({
+      id: "hc23",
+      name: "C2",
+      if: r.or(k.outputs.k.equals("1")),
+      run: "c2",
+      outputs: ["c2"],
+    });
+    const bRef = step.dependsOn(m.dependsOn(c2))(b);
+    const a = step({
+      id: "ha3",
+      name: "A",
+      if: x.or(bRef.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: "hu3",
+      name: "U",
+      if: y.and(a.outputs.a.equals("1")),
+      run: "u",
+      outputs: ["u"],
+    });
+    const p = step({
+      id: "hp3",
+      name: "P",
+      if: z.and(u.outputs.u.equals("1")),
+      run: "p",
+      outputs: ["p"],
+    });
+    const acyclicItems = [
+      step.if(q).dependsOn(p2.dependsOn(b))(p),
+      step.if(q.and(w.outputs.w.equals("1")))(p),
+      step.if(r.and(p.outputs.p.equals("1"))).dependsOn(d)(c2),
+      step.if(r.and(c2.outputs.c2.equals("1")))(w),
+      step.if(x)(a),
+      u,
+    ];
+    for (const list of [acyclicItems, [...acyclicItems].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: K\n        id: hk3");
+      assertStringIncludes(out, "- name: D\n        id: hd3");
+      assertEquals(
+        out.indexOf("- name: K\n") < out.indexOf("- name: C2\n") &&
+          out.indexOf("- name: D\n") < out.indexOf("- name: C2\n") &&
+          out.indexOf("- name: C2\n") < out.indexOf("- name: M\n") &&
+          out.indexOf("- name: M\n") < out.indexOf("- name: B\n"),
+        true,
+      );
+      for (const name of ["D", "K"]) {
+        const start = out.indexOf(`- name: ${name}\n`);
+        const next = out.indexOf("\n      - name:", start + 1);
+        const block = next === -1 ? out.slice(start) : out.slice(start, next);
+        assertStringIncludes(block, "matrix.r == '1'");
+        assertStringIncludes(block, "matrix.x == '1'");
+        assertStringIncludes(block, "matrix.y == '1'");
+      }
+    }
+
+    // cyclic multi-hop nested StepRef.dependencies: P -> P2 -> B -> M -> C2 -> P
+    const pCyc = step({ id: "hp3c", name: "P", run: "p", outputs: ["p"] });
+    const c2Cyc = step({
+      id: "hc23c",
+      name: "C2",
+      if: r.or(pCyc.outputs.p.equals("1")),
+      run: "c2",
+      outputs: ["c2"],
+    });
+    const bRefCyc = step.dependsOn(m.dependsOn(c2Cyc))(b);
+    const aCyc = step({
+      id: "ha3c",
+      name: "A",
+      if: x.or(bRefCyc.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    const uCyc = step({
+      id: "hu3c",
+      name: "U",
+      if: y.and(aCyc.outputs.a.equals("1")),
+      run: "u",
+      outputs: ["u"],
+    });
+    const cycItems = [
+      step.if(q).dependsOn(p2.dependsOn(b))(pCyc),
+      step.if(q.and(w.outputs.w.equals("1")))(pCyc),
+      step.if(z.and(uCyc.outputs.u.equals("1")))(pCyc),
+      step.if(r.and(pCyc.outputs.p.equals("1"))).dependsOn(d)(c2Cyc),
+      step.if(r.and(c2Cyc.outputs.c2.equals("1")))(w),
+      step.if(x)(aCyc),
+      uCyc,
+    ];
+    for (const list of [cycItems, [...cycItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 4. conditional StepRef.dependencies (edgeConds on b -> c2) with upstream
+  //    propagated context (t via top -> p -> p2 -> b exercising initialDeps
+  //    forwarding) and composite StepRef.dependencies (b -> {m1, m2} -> c2)
+  {
+    const s = expr("matrix.s").equals("1");
+    const t = expr("matrix.t").equals("1");
+    const d = step({ id: "hd4", name: "D", run: "d" });
+    const k = step({ id: "hk4", name: "K", run: "k", outputs: ["k"] });
+    const b = step({ id: "hb4", name: "B", run: "b", outputs: ["b"] });
+    const p2 = step({ id: "hp24", name: "P2", run: "p2" });
+    const w = step({ id: "hw4", name: "W", run: "w", outputs: ["w"] });
+    const c2 = step({
+      id: "hc24",
+      name: "C2",
+      if: r.or(k.outputs.k.equals("1")),
+      run: "c2",
+      outputs: ["c2"],
+    });
+    const bRef = step.dependsOn(step.if(s)(c2))(b);
+    const a = step({
+      id: "ha4",
+      name: "A",
+      if: x.or(bRef.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: "hu4",
+      name: "U",
+      if: y.and(a.outputs.a.equals("1")),
+      run: "u",
+      outputs: ["u"],
+    });
+    const p = step({
+      id: "hp4",
+      name: "P",
+      if: z.and(u.outputs.u.equals("1")),
+      run: "p",
+      outputs: ["p"],
+    });
+    const top = step({
+      id: "htop4",
+      name: "Top",
+      if: t.and(p.outputs.p.equals("1")),
+      run: "top",
+    });
+    const out = stepsYaml([
+      top,
+      step.if(q).dependsOn(p2.dependsOn(b))(p),
+      step.if(q.and(w.outputs.w.equals("1")))(p),
+      step.if(r.and(p.outputs.p.equals("1"))).dependsOn(d)(c2),
+      step.if(r.and(c2.outputs.c2.equals("1")))(w),
+      step.if(x)(a),
+      u,
+    ]);
+    assertStringIncludes(out, "- name: K\n        id: hk4");
+    assertEquals(
+      out.indexOf("- name: K\n") < out.indexOf("- name: C2\n") &&
+        out.indexOf("- name: C2\n") < out.indexOf("- name: B\n"),
+      true,
+    );
+    const dStart = out.indexOf("- name: D\n");
+    const dNext = out.indexOf("\n      - name:", dStart + 1);
+    const dBlock = dNext === -1 ? out.slice(dStart) : out.slice(dStart, dNext);
+    assertStringIncludes(dBlock, "matrix.x == '1' && matrix.s == '1'");
+    assertStringIncludes(dBlock, "matrix.y == '1' && matrix.s == '1'");
+    assertStringIncludes(
+      dBlock,
+      "matrix.t == '1' && matrix.z == '1' && matrix.s == '1'",
+    );
+
+    // composite StepRef.dependencies (both acyclic and cyclic)
+    const m1 = step({ id: "hm41", name: "M1", run: "m1" });
+    const m2 = step({ id: "hm42", name: "M2", run: "m2" });
+    const bCompRef = step.dependsOn(step.dependsOn(c2)(m1, m2))(b);
+    const aComp = step({
+      id: "ha4c",
+      name: "AComp",
+      if: x.or(bCompRef.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    const uComp = step({
+      id: "hu4c",
+      name: "UComp",
+      if: y.and(aComp.outputs.a.equals("1")),
+      run: "u",
+      outputs: ["u"],
+    });
+    const pComp = step({
+      id: "hp4c",
+      name: "PComp",
+      if: z.and(uComp.outputs.u.equals("1")),
+      run: "p",
+      outputs: ["p"],
+    });
+    const outComp = stepsYaml([
+      step.if(q).dependsOn(p2.dependsOn(b))(pComp),
+      step.if(q.and(w.outputs.w.equals("1")))(pComp),
+      step.if(r.and(pComp.outputs.p.equals("1"))).dependsOn(d)(c2),
+      step.if(r.and(c2.outputs.c2.equals("1")))(w),
+      step.if(x)(aComp),
+      uComp,
+    ]);
+    assertStringIncludes(outComp, "- name: K\n        id: hk4");
+    assertEquals(
+      outComp.indexOf("- name: K\n") < outComp.indexOf("- name: C2\n") &&
+        outComp.indexOf("- name: C2\n") < outComp.indexOf("- name: M1\n") &&
+        outComp.indexOf("- name: C2\n") < outComp.indexOf("- name: M2\n") &&
+        outComp.indexOf("- name: M1\n") < outComp.indexOf("- name: B\n") &&
+        outComp.indexOf("- name: M2\n") < outComp.indexOf("- name: B\n"),
+      true,
+    );
+
+    const pCompCyc = step({
+      id: "hp4cc",
+      name: "PCompCyc",
+      run: "p",
+      outputs: ["p"],
+    });
+    const c2CompCyc = step({
+      id: "hc24cc",
+      name: "C2CompCyc",
+      if: r.or(pCompCyc.outputs.p.equals("1")),
+      run: "c2",
+      outputs: ["c2"],
+    });
+    const bCompRefCyc = step.dependsOn(step.dependsOn(c2CompCyc)(m1, m2))(b);
+    const aCompCyc = step({
+      id: "ha4cc",
+      name: "ACompCyc",
+      if: x.or(bCompRefCyc.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    const uCompCyc = step({
+      id: "hu4cc",
+      name: "UCompCyc",
+      if: y.and(aCompCyc.outputs.a.equals("1")),
+      run: "u",
+      outputs: ["u"],
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(q).dependsOn(p2.dependsOn(b))(pCompCyc),
+          step.if(q.and(w.outputs.w.equals("1")))(pCompCyc),
+          step.if(z.and(uCompCyc.outputs.u.equals("1")))(pCompCyc),
+          step.if(r.and(pCompCyc.outputs.p.equals("1"))).dependsOn(d)(
+            c2CompCyc,
+          ),
+          step.if(r.and(c2CompCyc.outputs.c2.equals("1")))(w),
+          step.if(x)(aCompCyc),
+          uCompCyc,
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 5. stale pinned StepRef.dependencies edge is unpinned cleanly once
+  //    upstream widening settles (without self-widening via info.sim)
+  {
+    const pCond = expr("matrix.p").equals("1");
+    const b1 = expr("matrix.b1").equals("1");
+    const failure = conditions.status.failure();
+
+    const A = step({ id: "sa5", name: "SA5", run: "a", outputs: ["a"] });
+    const B = step({ id: "sb5", name: "SB5", run: "b", outputs: ["b"] });
+    const J = step({ id: "sj5", name: "SJ5", run: "j", outputs: ["j"] });
+    const refA = step.dependsOn(B)(A);
+    const M = step({
+      id: "sm5",
+      name: "SM5",
+      if: q.or(
+        A.outputs.a.equals("1")
+          .and(B.outputs.b.equals("1"))
+          .and(J.outputs.j.equals("1")),
+      ),
+      run: "m",
+      outputs: ["m"],
+    });
+    const F = step({
+      id: "sf5",
+      name: "SF5",
+      if: q.or(M.outputs.m.equals("1")),
+      run: "f",
+      outputs: ["f"],
+    });
+    const E = step({ id: "se5", name: "SE5", run: "e", outputs: ["e"] });
+    const G = step({
+      id: "sg5",
+      name: "SG5",
+      if: y.and(E.outputs.e.equals("1")),
+      run: "g",
+      outputs: ["g"],
+    });
+    const H = step({
+      id: "sh5",
+      name: "SH5",
+      if: r.and(J.outputs.j.equals("1")),
+      run: "h",
+      outputs: ["h"],
+    });
+    const out = stepsYaml([
+      step.if(q)(F),
+      step.if(q.and(G.outputs.g.equals("1")))(F),
+      step.if(q)(M),
+      step.if(x.and(z))(E),
+      step.if(x.and(z).and(failure).and(F.outputs.f.equals("1")))(E),
+      step.if(y.and(failure))(E),
+      G,
+      step.if(y.not())(J),
+      step.if(pCond)(J),
+      step.if(pCond.and(failure).and(refA.outputs.a.equals("1")))(J),
+      step.if(r.and(failure))(J),
+      H,
+      step.if(q)(A),
+      step.if(q)(B),
+      step.if(b1)(B),
+      step.if(b1.and(failure).and(A.outputs.a.equals("1")))(B),
+      step.if(y.and(failure))(B),
+      step.if(q.and(H.outputs.h.equals("1")))(B),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: SJ5\n        id: sj5\n        if: always()",
+    );
+    assertEquals(
+      out.indexOf("- name: SA5\n") < out.indexOf("- name: SB5\n") &&
+        out.indexOf("- name: SJ5\n") < out.indexOf("- name: SH5\n") &&
+        out.indexOf("- name: SB5\n") < out.indexOf("- name: SM5\n") &&
+        out.indexOf("- name: SM5\n") < out.indexOf("- name: SF5\n") &&
+        out.indexOf("- name: SF5\n") < out.indexOf("- name: SE5\n") &&
+        out.indexOf("- name: SE5\n") < out.indexOf("- name: SG5\n"),
+      true,
+    );
+  }
+});
