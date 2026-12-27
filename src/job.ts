@@ -3679,6 +3679,11 @@ function isPreservedEdgeAcyclicallyAbsorbed(
         // direct and stopNodes-ancestor roots) still leaves `from -> to` live
         // from independent direct contexts alone, they are not required
         const senderOnly = new Set<Step<string>>([sender]);
+        const reachesFromAvoidingSender = reachableAvoiding(
+          from,
+          senderOnly,
+          revAdj,
+        );
         const prunedStopNodes = new Set<Step<string>>();
         const testBoundaryGroup = (
           group: readonly Step<string>[],
@@ -3707,7 +3712,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
             // un-excluded so an independent injector above `sender` (e.g. a
             // narrow `dependsOn(sender)` wrapper hit by `blockedTargets`) still
             // fires `from -> to` in directSim
-            if (reachableAvoiding(w, senderOnly, fwdAdj).has(from)) {
+            if (reachesFromAvoidingSender.has(w)) {
               testExcluded.add(w);
               collectRootsOf(w, sharedRoots);
             }
@@ -3725,6 +3730,13 @@ function isPreservedEdgeAcyclicallyAbsorbed(
           return directSim.liveSourcesOf(from).has(to);
         };
         let avoidCycle = computeAvoidFor(stopNodes);
+        let searchBudgetRemaining = 1024;
+        const pruneGroup = (group: readonly Step<string>[]) => {
+          for (const u of group) {
+            stopNodes.delete(u);
+            prunedStopNodes.add(u);
+          }
+        };
         while (true) {
           const boundary: Step<string>[] = [];
           for (const u of stopNodes) {
@@ -3740,32 +3752,128 @@ function isPreservedEdgeAcyclicallyAbsorbed(
             }
             if (isBoundary) boundary.push(u);
           }
+          if (boundary.length === 0) break;
           let removedAny = false;
+          const testedKeys = new Set<string>();
+          const testIndexedSubset = (indices: readonly number[]): boolean => {
+            const key = indices.join(",");
+            if (testedKeys.has(key)) return false;
+            testedKeys.add(key);
+            return testBoundaryGroup(
+              indices.map((i) => boundary[i]),
+              avoidCycle,
+            );
+          };
           if (boundary.length > 1 && testBoundaryGroup(boundary, avoidCycle)) {
-            for (const u of boundary) {
-              stopNodes.delete(u);
-              prunedStopNodes.add(u);
-            }
+            pruneGroup(boundary);
             removedAny = true;
           } else {
-            for (const u of boundary) {
-              if (testBoundaryGroup([u], avoidCycle)) {
-                stopNodes.delete(u);
-                prunedStopNodes.add(u);
-                removedAny = true;
+            const absorberIndices: number[] = [];
+            if (boundary.length > 1) {
+              for (let i = 0; i < boundary.length; i++) {
+                if (reachesFromAvoidingSender.has(boundary[i])) {
+                  absorberIndices.push(i);
+                }
               }
             }
-            if (!removedAny && boundary.length > 2) {
-              for (const keeper of boundary) {
-                const others = boundary.filter((u) => u !== keeper);
-                if (testBoundaryGroup(others, avoidCycle)) {
-                  for (const u of others) {
-                    stopNodes.delete(u);
-                    prunedStopNodes.add(u);
-                  }
+            // try pruning all boundary nodes that reach `from` avoiding
+            // `sender` together so arbitrarily many symmetric diamond
+            // absorbers paired with multi-root injectors resolve in one check
+            if (
+              absorberIndices.length > 1 &&
+              absorberIndices.length < boundary.length &&
+              testIndexedSubset(absorberIndices)
+            ) {
+              pruneGroup(absorberIndices.map((i) => boundary[i]));
+              removedAny = true;
+            }
+            if (!removedAny) {
+              for (const u of boundary) {
+                if (testBoundaryGroup([u], avoidCycle)) {
+                  stopNodes.delete(u);
+                  prunedStopNodes.add(u);
+                  removedAny = true;
+                }
+              }
+            }
+            if (
+              !removedAny &&
+              absorberIndices.length > 2 &&
+              absorberIndices.length < boundary.length
+            ) {
+              for (let skip = 0; skip < absorberIndices.length; skip++) {
+                const sub = absorberIndices.filter((_, idx) => idx !== skip);
+                if (testIndexedSubset(sub)) {
+                  pruneGroup(sub.map((i) => boundary[i]));
                   removedAny = true;
                   break;
                 }
+              }
+            }
+            if (!removedAny && boundary.length > 2) {
+              for (let keeper = 0; keeper < boundary.length; keeper++) {
+                const others: number[] = [];
+                for (let i = 0; i < boundary.length; i++) {
+                  if (i !== keeper) others.push(i);
+                }
+                if (testIndexedSubset(others)) {
+                  pruneGroup(others.map((i) => boundary[i]));
+                  removedAny = true;
+                  break;
+                }
+              }
+            }
+            if (
+              !removedAny &&
+              boundary.length >= 4 &&
+              searchBudgetRemaining > 0
+            ) {
+              const searchPool = (
+                pool: readonly number[],
+                budget: { remaining: number },
+              ): number[] | undefined => {
+                for (let lo = 2, hi = pool.length - 2; lo <= hi; lo++, hi--) {
+                  for (const size of lo === hi ? [lo] : [lo, hi]) {
+                    const match = findMatchingCombination(
+                      pool,
+                      size,
+                      budget,
+                      (combo) => {
+                        const key = combo.join(",");
+                        if (testedKeys.has(key)) return false;
+                        testedKeys.add(key);
+                        budget.remaining--;
+                        return testBoundaryGroup(
+                          combo.map((i) => boundary[i]),
+                          avoidCycle,
+                        );
+                      },
+                    );
+                    if (match) return match;
+                    if (budget.remaining <= 0) return undefined;
+                  }
+                }
+                return undefined;
+              };
+              let match: number[] | undefined;
+              if (
+                absorberIndices.length >= 4 &&
+                absorberIndices.length < boundary.length
+              ) {
+                const cap = Math.min(256, searchBudgetRemaining);
+                const absorberBudget = { remaining: cap };
+                match = searchPool(absorberIndices, absorberBudget);
+                searchBudgetRemaining -= cap - absorberBudget.remaining;
+              }
+              if (!match && searchBudgetRemaining > 0) {
+                const allIndices = boundary.map((_, i) => i);
+                const allBudget = { remaining: searchBudgetRemaining };
+                match = searchPool(allIndices, allBudget);
+                searchBudgetRemaining = allBudget.remaining;
+              }
+              if (match) {
+                pruneGroup(match.map((i) => boundary[i]));
+                removedAny = true;
               }
             }
           }
@@ -3789,6 +3897,30 @@ function isPreservedEdgeAcyclicallyAbsorbed(
     }
   }
   return true;
+}
+
+function findMatchingCombination(
+  pool: readonly number[],
+  size: number,
+  budget: { remaining: number },
+  onCombo: (combo: readonly number[]) => boolean,
+): number[] | undefined {
+  const current: number[] = [];
+  const dfs = (start: number): boolean => {
+    if (current.length === size) {
+      if (budget.remaining <= 0) return false;
+      return onCombo(current);
+    }
+    const need = size - current.length;
+    for (let i = start; i <= pool.length - need; i++) {
+      if (budget.remaining <= 0) return false;
+      current.push(pool[i]);
+      if (dfs(i + 1)) return true;
+      current.pop();
+    }
+    return false;
+  };
+  return dfs(0) ? current : undefined;
 }
 
 interface DirectSeedConfig {
