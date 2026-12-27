@@ -522,7 +522,10 @@ function throwInvalidParallelMember(composite: Step<string>): never {
 interface FlattenHooks {
   onLeafContext?: (step: Step<string>, ctx: ConditionLike | undefined) => void;
   onDepEdge?: (owner: Step<string>, dep: Step<string>) => void;
-  shouldSkipWiden?: (step: Step<string>) => boolean;
+  shouldSkipWiden?: (
+    step: Step<string>,
+    ancestors?: ReadonlySet<Step<string>>,
+  ) => boolean;
 }
 
 /**
@@ -550,6 +553,7 @@ function flattenStepLike(
   forcedDropped?: ReadonlySet<Step<string>>,
   relativeCondition?: ConditionLike,
   hooks?: FlattenHooks,
+  depAncestors?: ReadonlySet<Step<string>>,
 ): FlattenedContribution[] {
   const item = normalizeStepLike(rawItem);
   if (item instanceof StepRef) {
@@ -579,6 +583,7 @@ function flattenStepLike(
             forcedDropped,
             newRelative,
             hooks,
+            depAncestors,
           ),
         );
       }
@@ -599,8 +604,15 @@ function flattenStepLike(
       // deps are not group members — they are hoisted to run before the group.
       const skipCompositeDeps = hooks?.shouldSkipWiden != null &&
         contributed.length > 0 &&
-        contributed.every(({ step: s }) => hooks.shouldSkipWiden!(s));
+        contributed.every(({ step: s }) =>
+          hooks.shouldSkipWiden!(s, depAncestors)
+        );
       if (!skipCompositeDeps) {
+        let childAncestors: Set<Step<string>> | undefined;
+        if (hooks?.shouldSkipWiden) {
+          childAncestors = new Set(depAncestors);
+          for (const { step: s } of contributed) childAncestors.add(s);
+        }
         for (const dep of item.dependencies) {
           const depSteps = flattenStepLike(
             dep,
@@ -615,6 +627,7 @@ function flattenStepLike(
             forcedDropped,
             undefined,
             hooks,
+            childAncestors,
           );
           for (const { step: s } of contributed) {
             const entry = graph.get(s)!;
@@ -658,7 +671,7 @@ function flattenStepLike(
     const entry = ensureEntry(graph, step);
     if (isLeaf) leafSteps.push(step);
     if (parallelGroup) recordMember(membership, parallelGroup, step);
-    if (!hooks?.shouldSkipWiden?.(step)) {
+    if (!hooks?.shouldSkipWiden?.(step, depAncestors)) {
       applyContextCondition(entry, effectiveCtx);
       hooks?.onLeafContext?.(step, effectiveCtx);
       // include step's config.if in the dep context. both the context and the
@@ -668,6 +681,11 @@ function flattenStepLike(
         propagatableCondition(effectiveCtx),
         propagatableConfigIf(step),
       );
+      let childAncestors: Set<Step<string>> | undefined;
+      if (hooks?.shouldSkipWiden) {
+        childAncestors = new Set(depAncestors);
+        childAncestors.add(step);
+      }
       for (const dep of item.dependencies) {
         flattenDep(
           dep,
@@ -680,6 +698,7 @@ function flattenStepLike(
           depContext,
           forcedDropped,
           hooks,
+          childAncestors,
         );
       }
     }
@@ -711,6 +730,7 @@ function flattenStepLike(
           forcedDropped,
           relativeCondition,
           hooks,
+          depAncestors,
         ),
       );
     }
@@ -728,7 +748,7 @@ function flattenStepLike(
   const entry = ensureEntry(graph, item);
   if (isLeaf) leafSteps.push(item);
   if (parallelGroup) recordMember(membership, parallelGroup, item);
-  if (!hooks?.shouldSkipWiden?.(item)) {
+  if (!hooks?.shouldSkipWiden?.(item, depAncestors)) {
     applyContextCondition(entry, effectiveCtx);
     hooks?.onLeafContext?.(item, effectiveCtx);
   }
@@ -747,6 +767,7 @@ function flattenDep(
   contextCondition?: ConditionLike,
   forcedDropped?: ReadonlySet<Step<string>>,
   hooks?: FlattenHooks,
+  depAncestors?: ReadonlySet<Step<string>>,
 ): void {
   const contributions = flattenStepLike(
     dep,
@@ -761,6 +782,7 @@ function flattenDep(
     forcedDropped,
     undefined,
     hooks,
+    depAncestors,
   );
   for (const { step, relativeCond } of contributions) {
     recordDepEdge(ownerEntry, step, relativeCond);
@@ -898,8 +920,15 @@ function addConditionSourceDeps(
 
     const stillLive = resurrected.filter(({ from, to }) => {
       const entry = graph.get(from);
-      return entry != null &&
-        liveCondSources(from, entry, forcedDropped).has(to);
+      return (entry != null &&
+        liveCondSources(from, entry, forcedDropped).has(to)) ||
+        hasLiveActivatedRefDep(
+          from,
+          to,
+          graph,
+          activatedRefDepCauses,
+          forcedDropped,
+        );
     });
     if (stillLive.length === 0 && stalledSteps.length === 0) {
       commitPassArtifacts(
@@ -924,12 +953,11 @@ function addConditionSourceDeps(
       continue;
     }
 
-    const excludedForHardCheck = new Map<Step<string>, Set<Step<string>>>();
-    for (const [from, tos] of droppedEdges) {
-      excludedForHardCheck.set(from, new Set(tos));
-    }
+    const excludedForHardCheck = clonePinMap(droppedEdges);
+    const excludedRefDepsForHardCheck = clonePinMap(droppedRefDeps);
     for (const edge of stillLive) {
       addPin(excludedForHardCheck, edge);
+      addPin(excludedRefDepsForHardCheck, edge);
     }
 
     const nonCycleResurrected: StepEdge[] = [];
@@ -957,7 +985,7 @@ function addConditionSourceDeps(
           initialDepsMap,
           activatedRefDepCauses,
           excludedForHardCheck,
-          droppedRefDeps,
+          excludedRefDepsForHardCheck,
           forcedDropped,
         )
       ) {
@@ -1159,6 +1187,17 @@ function runConditionSourceDeps(
   const upstreamCount = new Map<Step<string>, number>();
   const activeUpstreams = new Map<Step<string>, Set<Step<string>>>();
   const resurrected: StepEdge[] = [];
+  const resurrectedSet = new Map<Step<string>, Set<Step<string>>>();
+  const recordResurrected = (from: Step<string>, to: Step<string>) => {
+    let set = resurrectedSet.get(from);
+    if (!set) {
+      set = new Set<Step<string>>();
+      resurrectedSet.set(from, set);
+    }
+    if (set.has(to)) return;
+    set.add(to);
+    resurrected.push({ from, to });
+  };
   const firedCondEdges: StepEdge[] = [];
   const widenedAdj = new Map<Step<string>, Set<Step<string>>>();
   const activatedRefDepCauses = new Map<
@@ -1480,7 +1519,7 @@ function runConditionSourceDeps(
               if (!handledStep.has(srcStep)) {
                 handledStep.add(srcStep);
                 if (isProcessed) {
-                  resurrected.push({ from: step, to: srcStep });
+                  recordResurrected(step, srcStep);
                 }
                 // skip widening an already-processed step that can already
                 // reach this step via causal widening edges so cycle
@@ -1533,12 +1572,24 @@ function runConditionSourceDeps(
                   },
                   onDepEdge: (owner, dep) => {
                     recordActivatedRefDep(owner, dep, cause);
+                    if (processed.has(dep)) {
+                      recordResurrected(owner, dep);
+                    }
                     flattenHooks.onDepEdge?.(owner, dep);
                   },
-                  shouldSkipWiden: (target) =>
-                    processed.has(target) &&
-                    reachableInAdjacency(target, processedAdj).has(step),
+                  shouldSkipWiden: (target, ancestors) => {
+                    if (!processed.has(target) || !ancestors) return false;
+                    const reachable = reachableInAdjacency(
+                      target,
+                      processedAdj,
+                    );
+                    for (const anc of ancestors) {
+                      if (reachable.has(anc)) return true;
+                    }
+                    return false;
+                  },
                 };
+                const baseAncestors = new Set<Step<string>>([step, srcStep]);
                 for (const dep of source.dependencies) {
                   flattenDep(
                     dep,
@@ -1551,6 +1602,7 @@ function runConditionSourceDeps(
                     refDepCtx,
                     forcedDropped,
                     stepFlattenHooks,
+                    baseAncestors,
                   );
                 }
                 for (const dep of source.afterDependencies) {
@@ -1569,8 +1621,17 @@ function runConditionSourceDeps(
           const branches = splitPropagatedOrBranches(mergedExtra);
           const cfgIf = propagatableConfigIf(step);
           for (const dep of initialDeps) {
+            const depProcessed = processed.has(dep);
+            if (
+              depProcessed &&
+              reachableInAdjacency(dep, processedAdj).has(step)
+            ) {
+              recordResurrected(step, dep);
+              continue;
+            }
             const edgeConds = entry.depEdgeConditions.get(dep);
             if (unguardedLiveSrcSet.has(dep) && edgeConds == null) continue;
+            let forwardedAny = false;
             for (const branch of branches) {
               const baseCtx = combineAndConditions(
                 propagatableCondition(branch),
@@ -1582,6 +1643,7 @@ function runConditionSourceDeps(
                   if (!isDeadCondition(cond)) {
                     applyToTarget(dep, cond);
                     recordWidened(step, dep);
+                    forwardedAny = true;
                   }
                 }
               } else {
@@ -1592,10 +1654,14 @@ function runConditionSourceDeps(
                     if (!isDeadCondition(cond)) {
                       applyToTarget(dep, cond);
                       recordWidened(step, dep);
+                      forwardedAny = true;
                     }
                   }
                 }
               }
+            }
+            if (depProcessed && forwardedAny) {
+              recordResurrected(step, dep);
             }
           }
         }
@@ -1738,11 +1804,11 @@ function runConditionSourceDeps(
 
       if (hasRefDeps) {
         const simActive = info.sim.activatedRefDeps.get(step);
-        const unenteredEntry = info.sim.unenteredEntries.get(step);
+        const pinned = activePins.get(step);
         for (const dep of [...prevRefDeps]) {
-          if (!info.rev.has(dep)) continue;
+          if (!info.rev.has(dep) || pinned?.has(dep)) continue;
           if (entry?.deps.has(dep)) continue;
-          if (simActive?.has(dep) || unenteredEntry?.deps.has(dep)) continue;
+          if (simActive?.has(dep)) continue;
           prevRefDeps.delete(dep);
           addPin(droppedRefDeps, { from: step, to: dep });
           if (!prevCondTargets?.has(dep)) {
@@ -1761,7 +1827,11 @@ function runConditionSourceDeps(
         const pinned = activePins.get(step);
         if (!pinned || pinned.size === 0) continue;
         const prevCondTargets = candCondTargets.get(step);
-        if (!prevCondTargets || prevCondTargets.size === 0) continue;
+        const prevRefDeps = candRefDepTargets.get(step);
+        const hasCondTargets = prevCondTargets != null &&
+          prevCondTargets.size > 0;
+        const hasRefDeps = prevRefDeps != null && prevRefDeps.size > 0;
+        if (!hasCondTargets && !hasRefDeps) continue;
         const info = sccInfoByNode.get(step);
         if (!info?.isSourceScc) continue;
 
@@ -1774,28 +1844,44 @@ function runConditionSourceDeps(
           )
           : info.sim?.unenteredLiveSources.get(step);
 
-        const fullEntries = simulateFullScc(
+        const fullSim = simulateFullScc(
           liveUnprocessed,
           graph,
           propagatedToNode,
           step,
           forcedDropped,
         );
-        const fullEntry = fullEntries.get(step);
+        const fullEntry = fullSim.simEntries.get(step);
         const fullLive = fullEntry
           ? liveCondSources(step, fullEntry, forcedDropped)
           : undefined;
+        const fullLiveRefDeps = fullSim.liveRefDeps.get(step);
 
-        const prevRefDeps = candRefDepTargets.get(step);
-        for (const dep of [...prevCondTargets]) {
-          if (!pinned.has(dep) || !info.rev.has(dep)) continue;
-          if (live?.has(dep) || fullLive?.has(dep)) continue;
+        for (const dep of [...pinned]) {
+          if (!info.rev.has(dep)) continue;
+          const inCond = prevCondTargets?.has(dep) ?? false;
+          const inRefDep = (prevRefDeps?.has(dep) ?? false) &&
+            !entry?.deps.has(dep);
+          if (!inCond && !inRefDep) continue;
+
+          const condAlive = inCond &&
+            ((live?.has(dep) ?? false) || (fullLive?.has(dep) ?? false));
+          const refDepAlive = inRefDep &&
+            (fullLiveRefDeps?.has(dep) ?? false);
+          if (condAlive || refDepAlive) continue;
+
           pinned.delete(dep);
           if (pinned.size === 0) activePins.delete(step);
           unpinned.push({ from: step, to: dep });
-          prevCondTargets.delete(dep);
-          addPin(droppedEdges, { from: step, to: dep });
-          if (!entry?.deps.has(dep) && !prevRefDeps?.has(dep)) {
+          if (inCond) {
+            prevCondTargets!.delete(dep);
+            addPin(droppedEdges, { from: step, to: dep });
+          }
+          if (inRefDep) {
+            prevRefDeps!.delete(dep);
+            addPin(droppedRefDeps, { from: step, to: dep });
+          }
+          if (!entry?.deps.has(dep)) {
             releaseUpstreamEdge(step, dep);
           }
           droppedAny = true;
@@ -2969,7 +3055,10 @@ function simulateFullScc(
   propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
   excludedStep?: Step<string>,
   forcedDropped?: ReadonlySet<Step<string>>,
-): Map<Step<string>, GraphEntry> {
+): {
+  simEntries: Map<Step<string>, GraphEntry>;
+  liveRefDeps: Map<Step<string>, Set<Step<string>>>;
+} {
   const sim = createDependsOnSim(
     scope,
     graph,
@@ -2979,7 +3068,107 @@ function simulateFullScc(
   );
   sim.drainDependsOn();
   runFullSccRounds(scope, sim, excludedStep, forcedDropped);
-  return sim.simEntries;
+  return {
+    simEntries: sim.simEntries,
+    liveRefDeps: collectLiveSimRefDeps(sim, scope, forcedDropped),
+  };
+}
+
+function collectLiveSimRefDeps(
+  sim: DependsOnSim,
+  scope: ReadonlySet<Step<string>>,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): Map<Step<string>, Set<Step<string>>> {
+  const result = new Map<Step<string>, Set<Step<string>>>();
+  const walkDep = (
+    rawItem: StepLike,
+    owner: Step<string>,
+    ctx?: ConditionLike,
+  ): Step<string>[] => {
+    const item = normalizeStepLike(rawItem);
+    if (item instanceof StepRef) {
+      const nextCtx = ctx != null
+        ? combineAndConditions(ctx, item.condition)
+        : item.condition;
+      if (isDeadCondition(nextCtx)) return [];
+      if (item.step.children.length > 0) {
+        const contributed: Step<string>[] = [];
+        for (const child of item.step.children) {
+          contributed.push(...walkDep(child, owner, nextCtx));
+        }
+        const subCtx = nextCtx != null
+          ? propagatableRunCondition(
+            item.step,
+            forcedDropped,
+            propagatableCondition(nextCtx),
+          )
+          : undefined;
+        for (const dep of item.dependencies) {
+          for (const s of contributed) {
+            walkDep(dep, s, subCtx);
+          }
+        }
+        return contributed;
+      }
+      if (isDeadStepRef(item, forcedDropped)) return [];
+      const depStep = item.step;
+      if (scope.has(owner) && scope.has(depStep)) {
+        addPin(result, { from: owner, to: depStep });
+      }
+      const subCtx = nextCtx != null
+        ? combineAndConditions(
+          propagatableCondition(nextCtx),
+          propagatableConfigIf(depStep),
+        )
+        : undefined;
+      for (const dep of item.dependencies) {
+        walkDep(dep, depStep, subCtx);
+      }
+      return [depStep];
+    }
+    if (item.children.length > 0) {
+      const contributed: Step<string>[] = [];
+      for (const child of item.children) {
+        contributed.push(...walkDep(child, owner, ctx));
+      }
+      return contributed;
+    }
+    if (
+      forcedDropped?.has(item) ||
+      isDeadCondition(item.config.if) ||
+      isDeadCondition(ctx)
+    ) {
+      return [];
+    }
+    if (scope.has(owner) && scope.has(item)) {
+      addPin(result, { from: owner, to: item });
+    }
+    return [item];
+  };
+
+  for (const step of sim.simEntries.keys()) {
+    for (
+      const { source, depContext } of sim.liveStepSourcesWithContext(step)
+    ) {
+      if (!(source instanceof StepRef) || source.dependencies.length === 0) {
+        continue;
+      }
+      if (isDeadStepRef(source, forcedDropped)) continue;
+      const target = source.step;
+      const targetCond = source.condition != null
+        ? toCondition(combineAndConditions(depContext, source.condition)!)
+        : depContext;
+      if (isDeadCondition(targetCond)) continue;
+      const refDepCtx = combineAndConditions(
+        propagatableCondition(targetCond),
+        propagatableConfigIf(target),
+      );
+      for (const dep of source.dependencies) {
+        walkDep(dep, target, refDepCtx);
+      }
+    }
+  }
+  return result;
 }
 
 interface DependsOnSim {
@@ -3714,6 +3903,25 @@ function pickUpstreamSccGroup(
     if (!hasUpstream) return groups[i];
   }
   return groups[0];
+}
+
+function hasLiveActivatedRefDep(
+  from: Step<string>,
+  to: Step<string>,
+  graph: Map<Step<string>, GraphEntry>,
+  activatedRefDepCauses: ReadonlyMap<
+    Step<string>,
+    ReadonlyMap<Step<string>, readonly ActivatedRefDepCause[]>
+  >,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): boolean {
+  const causes = activatedRefDepCauses.get(from)?.get(to);
+  if (!causes) return false;
+  return causes.some(({ from: causeFrom, ref }) => {
+    const fromEntry = graph.get(causeFrom);
+    return fromEntry != null &&
+      liveCondStepSources(causeFrom, fromEntry, forcedDropped).includes(ref);
+  });
 }
 
 function canReachViaLiveDeps(
