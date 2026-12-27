@@ -3062,3 +3062,65 @@ Deno.test("cross-job deps are exposed as a copy, not the artifact's own list", (
   (deps as Step<string>[]).push(new Step({ run: "injected" }));
   assertEquals(crossJobDepsOf(download), [upload]);
 });
+
+Deno.test("composite, parallel, wait, and cancel steps do not expose phantom outputs", () => {
+  setup();
+  const producer = step({
+    id: "prod",
+    run: "echo x=1 >> $GITHUB_OUTPUT",
+    outputs: ["x"],
+  });
+  const server = step({ id: "server", run: "serve", background: true });
+
+  // single-arg step(existingStep) preserves its output keys
+  const sameProducer: Step<"x"> = step(producer);
+  assertEquals(sameProducer, producer);
+  assertEquals(sameProducer.outputs.x.expression, "steps.prod.outputs.x");
+
+  // single-arg step(StepRef) wraps into a composite with no outputs
+  const wrappedRef = step(producer.if(isBranch("main")));
+  assertEquals(wrappedRef.outputs, {});
+  // @ts-expect-error composite wrapping a StepRef has no outputs
+  void wrappedRef.outputs.x;
+
+  // multi-arg step() returns Step (O = never, no phantom outputs)
+  const combined = step(
+    { id: "a", run: "echo x=1 >> $GITHUB_OUTPUT", outputs: ["x"] },
+    { name: "b", run: "echo done" },
+  );
+  assertEquals(combined.outputs, {});
+  // @ts-expect-error composites have no outputs
+  void combined.outputs.x;
+
+  // parallel / waitFor / waitForAll / cancel / builder.parallel infer Step / StepRef (O = never)
+  const par = step.parallel({ run: "a" }, { run: "b" });
+  const parRef = step.dependsOn(server).parallel(
+    { run: "a" },
+    { run: "b" },
+  );
+  const wait = step.waitFor(server);
+  const waitAll = step.waitForAll();
+  const cancel = step.cancel(server);
+
+  // @ts-expect-error parallel step has no outputs
+  void par.outputs.anything;
+  // @ts-expect-error builder.parallel ref has no outputs
+  void parRef.outputs.anything;
+  // @ts-expect-error waitFor ref has no outputs
+  void wait.outputs.anything;
+  // @ts-expect-error waitForAll step has no outputs
+  void waitAll.outputs.anything;
+  // @ts-expect-error cancel ref has no outputs
+  void cancel.outputs.anything;
+
+  assertEquals(
+    [
+      par.outputs,
+      parRef.outputs,
+      wait.outputs,
+      waitAll.outputs,
+      cancel.outputs,
+    ],
+    [{}, {}, {}, {}, {}],
+  );
+});
