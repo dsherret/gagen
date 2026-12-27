@@ -1,5 +1,14 @@
 import { assertEquals, assertThrows } from "@std/assert";
-import { action, step, workflow } from "./mod.ts";
+import {
+  action,
+  type ExtractMatrixKeys,
+  job,
+  type MatrixWithExprs,
+  step,
+  type WithInputExprs,
+  workflow,
+  type WorkflowCallInputs,
+} from "./mod.ts";
 import { resetStepCounter } from "./step.ts";
 
 Deno.test("workflow.defineDispatchInputs serializes the inputs and exposes their expressions", () => {
@@ -269,4 +278,19 @@ jobs:
       - run: hi
 `,
   );
+});
+
+Deno.test("public helper types are re-exported from mod.ts", () => {
+  const inputs: WithInputExprs<WorkflowCallInputs<"version">, "version"> =
+    workflow.defineCallInputs({ version: { type: "string" } });
+  const matrixDef = {
+    os: ["ubuntu-latest"],
+    include: [{ os: "ubuntu-latest", arch: "x64" }],
+  } as const;
+  const matrix: MatrixWithExprs<ExtractMatrixKeys<typeof matrixDef>> = job
+    .defineMatrix(matrixDef);
+
+  assertEquals(inputs.version.expression, "inputs.version");
+  assertEquals(matrix.os.expression, "matrix.os");
+  assertEquals(matrix.arch.expression, "matrix.arch");
 });

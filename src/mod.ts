@@ -37,7 +37,11 @@ export type {
   WorkflowTriggers,
 } from "./workflow.ts";
 export { WorkflowCallInputs, WorkflowDispatchInputs } from "./inputs.ts";
-export type { WorkflowCallInput, WorkflowDispatchInput } from "./inputs.ts";
+export type {
+  WithInputExprs,
+  WorkflowCallInput,
+  WorkflowDispatchInput,
+} from "./inputs.ts";
 export {
   concat,
   Condition,
@@ -67,6 +71,7 @@ export type {
 // implementation detail of `writeOrLint` and the CLI.
 export type { RefNarrower, RefResolver } from "./pin.ts";
 export { Matrix } from "./matrix.ts";
+export type { ExtractMatrixKeys, MatrixWithExprs } from "./matrix.ts";
 export type {
   PermissionLevel,
   Permissions,
