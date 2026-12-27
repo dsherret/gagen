@@ -106,6 +106,7 @@ export class Workflow {
   constructor(config: WorkflowConfig) {
     this.#config = config;
     if (config.jobs != null) {
+      const seenLower = new Map<string, string>();
       for (const jobOrDef of config.jobs) {
         let id: string;
         let resolved: Job;
@@ -116,9 +117,16 @@ export class Workflow {
           id = resolveJobId(jobOrDef);
           resolved = jobFn(id, jobOrDef);
         }
-        if (this.#jobs.has(id)) {
-          throw new Error(`Duplicate job id: "${id}"`);
+        const lower = id.toLowerCase();
+        const existingId = seenLower.get(lower);
+        if (existingId != null) {
+          throw new Error(
+            existingId === id
+              ? `Duplicate job id: "${id}"`
+              : `Duplicate job id: "${id}" conflicts with "${existingId}" (job ids are case-insensitive in GitHub Actions)`,
+          );
         }
+        seenLower.set(lower, id);
         this.#jobs.set(id, resolved);
       }
     }
@@ -294,10 +302,19 @@ function serializeTriggerObject(
   obj: Record<string, unknown>,
 ): Record<string, unknown> {
   for (const [filter, ignoreFilter] of EXCLUSIVE_TRIGGER_FILTERS) {
-    if (obj[filter] != null && obj[ignoreFilter] != null) {
+    const kebabIgnore = camelToKebab(ignoreFilter);
+    const usedIgnore =
+      Object.hasOwn(obj, ignoreFilter) && obj[ignoreFilter] != null
+        ? ignoreFilter
+        : Object.hasOwn(obj, kebabIgnore) && obj[kebabIgnore] != null
+        ? kebabIgnore
+        : undefined;
+    if (
+      Object.hasOwn(obj, filter) && obj[filter] != null && usedIgnore != null
+    ) {
       throw new Error(
         `The "${event}" trigger cannot use both \`${filter}\` and ` +
-          `\`${ignoreFilter}\` — GitHub allows only one of them.`,
+          `\`${usedIgnore}\` — GitHub allows only one of them.`,
       );
     }
   }
@@ -305,7 +322,13 @@ function serializeTriggerObject(
   const result: Record<string, unknown> = Object.create(null);
   for (const [key, value] of Object.entries(obj)) {
     if (value == null) continue;
-    result[camelToKebab(key)] = key === "inputs"
+    const kebabKey = camelToKebab(key);
+    if (kebabKey in result) {
+      throw new Error(
+        `The "${event}" trigger specifies duplicate key \`${kebabKey}\` (via \`${key}\`).`,
+      );
+    }
+    result[kebabKey] = key === "inputs"
       ? serializeTriggerInputs(event, value)
       : omitUndefined(value);
   }
