@@ -622,7 +622,7 @@ export const conditions = {
    * Check if the pull request has a specific label.
    *
    * ```ts
-   * conditions.hasLabel("ci-full")  // contains(github.event.pull_request.labels.*.name, 'ci-full')
+   * conditions.hasPrLabel("ci-full")  // contains(github.event.pull_request.labels.*.name, 'ci-full')
    * ```
    */
   hasPrLabel: (label: string): Condition =>
