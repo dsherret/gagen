@@ -3124,3 +3124,83 @@ Deno.test("composite, parallel, wait, and cancel steps do not expose phantom out
     [{}, {}, {}, {}, {}],
   );
 });
+
+Deno.test("StepLike and parallel accept plain step configs that declare outputs", () => {
+  setup();
+  const produceCfg = {
+    id: "produce",
+    name: "Produce",
+    run: "echo x=1 >> $GITHUB_OUTPUT",
+    outputs: ["x"] as const,
+  };
+  const produce = step(produceCfg);
+  const consume = step.dependsOn(produceCfg)({
+    name: "Consume",
+    if: produce.outputs.x.equals("1"),
+    run: "echo $X",
+  });
+  const after = step.comesAfter(produceCfg)({
+    name: "After",
+    run: "echo after",
+  });
+
+  assertEquals(
+    stepsYaml([after, consume, produceCfg]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Produce
+        id: produce
+        run: echo x=1 >> $GITHUB_OUTPUT
+      - name: After
+        run: echo after
+      - name: Consume
+        if: steps.produce.outputs.x == '1'
+        run: echo $X
+`,
+  );
+
+  const prep = step({ name: "Prep", run: "prep" });
+  assertEquals(
+    stepsYaml([step.parallel(produceCfg, { name: "Other", run: "other" })]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - parallel:
+          - name: Produce
+            id: produce
+            run: echo x=1 >> $GITHUB_OUTPUT
+          - name: Other
+            run: other
+`,
+  );
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(prep).parallel(produceCfg, {
+        name: "Other",
+        run: "other",
+      }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prep
+        run: prep
+      - parallel:
+          - name: Produce
+            id: produce
+            run: echo x=1 >> $GITHUB_OUTPUT
+          - name: Other
+            run: other
+`,
+  );
+});
