@@ -296,7 +296,7 @@ export interface StepBuilder {
   /** Builds a parallel group from the args, carrying this builder's deps/condition. */
   parallel(
     ...args: (StepConfig | Step<string> | StepRef<string>)[]
-  ): StepRef<string>;
+  ): StepRef;
 }
 
 interface StepBuilderInit {
@@ -381,7 +381,7 @@ function createStepBuilder(init: StepBuilderInit): StepBuilder {
     });
   };
 
-  builder.parallel = (...args: unknown[]): StepRef<string> => {
+  builder.parallel = (...args: unknown[]): StepRef => {
     return new StepRef(buildParallelFromArgs(...args), {
       condition: init.condition,
       dependencies: init.dependencies ?? [],
@@ -395,9 +395,10 @@ function createStepBuilder(init: StepBuilderInit): StepBuilder {
 // --- step function with prefix builder methods ---
 
 export interface StepFunction {
-  <const O extends string = never>(
-    ...args: (StepConfig<O> | Step<string> | StepRef<string>)[]
-  ): Step<O>;
+  <const O extends string = never>(arg: StepConfig<O> | Step<O>): Step<O>;
+  (
+    ...args: (StepConfig<string> | Step<string> | StepRef<string>)[]
+  ): Step;
   if(condition: ConditionLike): StepBuilder;
   dependsOn(...deps: StepLike[]): StepBuilder;
   comesAfter(...deps: StepLike[]): StepBuilder;
@@ -408,21 +409,21 @@ export interface StepFunction {
    */
   parallel(
     ...args: (StepConfig | Step<string> | StepRef<string>)[]
-  ): Step<string>;
+  ): Step;
   /**
    * Creates a `wait` step that blocks until the given background step(s)
    * finish. The referenced steps are ordered before this one and must each be
    * a background step with an explicit `id`.
    */
-  waitFor(...steps: (Step<string> | StepRef<string>)[]): StepRef<string>;
+  waitFor(...steps: (Step<string> | StepRef<string>)[]): StepRef;
   /** Creates a `wait-all` step that blocks until all background steps finish. */
-  waitForAll(): Step<string>;
+  waitForAll(): Step;
   /**
    * Creates a `cancel` step that terminates the given background step. The
    * referenced step is ordered before this one and must be a background step
    * with an explicit `id`.
    */
-  cancel(target: Step<string> | StepRef<string>): StepRef<string>;
+  cancel(target: Step<string> | StepRef<string>): StepRef;
 }
 
 export const step: StepFunction = Object.assign(
@@ -434,12 +435,11 @@ export const step: StepFunction = Object.assign(
       createStepBuilder({ dependencies: deps }),
     comesAfter: (...deps: StepLike[]): StepBuilder =>
       createStepBuilder({ afterDependencies: deps }),
-    parallel: (...args: unknown[]): Step<string> =>
-      buildParallelFromArgs(...args),
-    waitFor: (...steps: (Step<string> | StepRef<string>)[]): StepRef<string> =>
+    parallel: (...args: unknown[]): Step => buildParallelFromArgs(...args),
+    waitFor: (...steps: (Step<string> | StepRef<string>)[]): StepRef =>
       buildWaitFor(...steps),
-    waitForAll: (): Step<string> => new Step<string>({ waitAll: true }),
-    cancel: (target: Step<string> | StepRef<string>): StepRef<string> =>
+    waitForAll: (): Step => new Step({ waitAll: true }),
+    cancel: (target: Step<string> | StepRef<string>): StepRef =>
       buildCancel(target),
   },
 );
@@ -447,7 +447,7 @@ export const step: StepFunction = Object.assign(
 /** Builds a `wait` step that depends on (and orders after) its targets. */
 function buildWaitFor(
   ...steps: (Step<string> | StepRef<string>)[]
-): StepRef<string> {
+): StepRef {
   if (steps.length === 0) {
     throw new Error("step.waitFor() requires at least one step");
   }
@@ -455,15 +455,15 @@ function buildWaitFor(
     assertWaitCancelTarget(s, "step.waitFor()", "each referenced step");
   }
   // keep the original Step/StepRef so the target's own deps are preserved
-  return new StepRef<string>(new Step<string>({ wait: steps }), {
+  return new StepRef(new Step({ wait: steps }), {
     dependencies: steps,
   });
 }
 
 /** Builds a `cancel` step that depends on (and orders after) its target. */
-function buildCancel(target: Step<string> | StepRef<string>): StepRef<string> {
+function buildCancel(target: Step<string> | StepRef<string>): StepRef {
   assertWaitCancelTarget(target, "step.cancel()", "the referenced step");
-  return new StepRef<string>(new Step<string>({ cancel: target }), {
+  return new StepRef(new Step({ cancel: target }), {
     dependencies: [target],
   });
 }
@@ -484,7 +484,7 @@ function assertWaitCancelTarget(
 }
 
 /** Builds a parallel composite step from the given args. */
-function buildParallelFromArgs(...args: unknown[]): Step<string> {
+function buildParallelFromArgs(...args: unknown[]): Step {
   if (args.length === 0) {
     throw new Error("step.parallel() requires at least one argument");
   }
