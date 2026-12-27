@@ -2020,6 +2020,28 @@ Deno.test("absorption drops sources of absorbed terms even when multiple terms s
     .and(untypedC);
   assertEquals(nestedDedupThenAbsorb.toExpression(), "c == '3'");
   assertEquals(nestedDedupThenAbsorb.sources.has(sC), true);
+
+  // wrapper-only sources on an otherwise-absorbable compound or its enclosing
+  // operand prevent absorption from dropping those sources
+  const rawOrWithWrapper = new ExpressionValue("b == '2' || c == '3'", sC)
+    .not();
+  const orWrapper = b.or(untypedC).not().and(rawOrWithWrapper).not();
+  const andWithOrWrapper = orWrapper.and(untypedC);
+  assertEquals(andWithOrWrapper.sources.has(sC), true);
+
+  const rawAndWithWrapper = new ExpressionValue("c == '3' && d == '4'", sC)
+    .not();
+  const andWrapper = untypedC.and(cmp("d", "4")).not().and(rawAndWithWrapper)
+    .not();
+  const orWithAndWrapper = untypedC.or(andWrapper);
+  assertEquals(orWithAndWrapper.sources.has(sC), true);
+
+  const enclosingBase = cmp("d", "4").and(untypedC.or(cmp("e", "5")));
+  const enclosingWrapper = enclosingBase.not()
+    .and(new ExpressionValue(enclosingBase.toExpression(), sC).not())
+    .not();
+  assertEquals(enclosingWrapper.and(untypedC).sources.has(sC), true);
+  assertEquals(untypedC.and(enclosingWrapper).sources.has(sC), true);
 });
 
 // --- concat edge cases ---

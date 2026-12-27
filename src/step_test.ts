@@ -3413,6 +3413,234 @@ jobs:
         run: target
 `,
   );
+
+  // wrapper-only sources survive extractCommonFactors, tryComplementMerge, and
+  // equal-term-set applyAbsorption for both Step and Job sources
+  const untypedTagCheck = isTag().and(untypedCheck);
+  const rawTagCheck = new ExpressionValue(
+    untypedTagCheck.toExpression(),
+    check,
+  );
+
+  // extractCommonFactors preserves wrapper-only Step source
+  assertEquals(
+    stepsYaml([
+      step.if(untypedTagCheck)(target),
+      step.if(rawTagCheck)(target),
+      step.if(isTag().and(x))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: 'startsWith(github.ref, ''refs/tags/'') && (steps.check.outputs.ok == ''true'' || matrix.x == ''1'')'
+        run: target
+`,
+  );
+
+  // tryComplementMerge skips merging when a branch has wrapper-only sources
+  assertEquals(
+    stepsYaml([
+      step.if(untypedTagCheck.and(x))(target),
+      step.if(
+        new ExpressionValue(untypedTagCheck.and(x).toExpression(), check),
+      )(target),
+      step.if(untypedTagCheck.and(x.not()))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: 'startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'' && (matrix.x == ''1'' || matrix.x != ''1'')'
+        run: target
+`,
+  );
+
+  // applyAbsorption preserves wrapper-only Step source across reordered equal AND-terms
+  const reorderedTagCheck = untypedCheck.and(isTag());
+  assertEquals(
+    stepsYaml([
+      step.if(untypedTagCheck)(target),
+      step.if(reorderedTagCheck)(target),
+      step.if(new ExpressionValue(reorderedTagCheck.toExpression(), check))(
+        target,
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: 'startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'''
+        run: target
+`,
+  );
+
+  // wrapper-only Job sources infer job needs through all three simplification paths
+  const producer = job("build", {
+    runsOn: "ubuntu-latest",
+    steps: [
+      step({
+        id: "out",
+        run: "echo ok=true >> $GITHUB_OUTPUT",
+        outputs: ["ok"],
+      }),
+    ],
+    outputs: { ok: expr("steps.out.outputs.ok") },
+  });
+  const untypedJobCond = isTag().and(
+    expr("needs.build.outputs.ok").equals("true"),
+  );
+  const reorderedJobCond = expr("needs.build.outputs.ok").equals("true").and(
+    isTag(),
+  );
+  for (
+    const steps of [
+      // extractCommonFactors
+      [
+        step.if(untypedJobCond)(target),
+        step.if(new ExpressionValue(untypedJobCond.toExpression(), producer))(
+          target,
+        ),
+        step.if(isTag().and(x))(target),
+      ],
+      // tryComplementMerge
+      [
+        step.if(untypedJobCond.and(x))(target),
+        step.if(
+          new ExpressionValue(untypedJobCond.and(x).toExpression(), producer),
+        )(target),
+        step.if(untypedJobCond.and(x.not()))(target),
+      ],
+      // applyAbsorption (reordered equal AND-terms)
+      [
+        step.if(untypedJobCond)(target),
+        step.if(reorderedJobCond)(target),
+        step.if(
+          new ExpressionValue(reorderedJobCond.toExpression(), producer),
+        )(target),
+      ],
+      // applyAbsorption (strictly-more-terms branch with wrapper-only Job source)
+      [
+        step.if(untypedJobCond)(target),
+        step.if(untypedJobCond.and(x))(target),
+        step.if(
+          new ExpressionValue(untypedJobCond.and(x).toExpression(), producer),
+        )(target),
+      ],
+      // single-term fallback in simplifyOrConditions with wrapper-only Job source
+      [
+        step.if(expr("needs.build.outputs.ok").equals("true"))(target),
+        step.if(expr("needs.build.outputs.ok").equals("true").and(x))(target),
+        step.if(
+          new ExpressionValue(
+            expr("needs.build.outputs.ok").equals("true").and(x).toExpression(),
+            producer,
+          ),
+        )(target),
+      ],
+    ]
+  ) {
+    assertStringIncludes(
+      workflow({
+        name: "test",
+        on: {},
+        jobs: [
+          producer,
+          job("deploy", { runsOn: "ubuntu-latest", steps }),
+        ],
+      }).toYamlString(),
+      "needs:\n      - build",
+    );
+  }
+
+  // strictly-more-terms applyAbsorption + extractCommonFactors early return +
+  // simplifyOrConditions fallback preserve wrapper-only Step sources
+  for (
+    const steps of [
+      // multi-term strict absorption
+      [
+        step.if(untypedTagCheck)(target),
+        step.if(untypedTagCheck.and(x))(target),
+        step.if(
+          new ExpressionValue(untypedTagCheck.and(x).toExpression(), check),
+        )(target),
+      ],
+      // single-term strict absorption hitting deduplicatedLogical fallback
+      [
+        step.if(untypedCheck)(target),
+        step.if(untypedCheck.and(x))(target),
+        step.if(
+          new ExpressionValue(untypedCheck.and(x).toExpression(), check),
+        )(target),
+      ],
+      // reordered equal-term-set transitivity before strict absorption
+      [
+        step.if(reorderedTagCheck)(target),
+        step.if(untypedTagCheck)(target),
+        step.if(rawTagCheck)(target),
+        step.if(untypedCheck)(target),
+      ],
+      // NotCondition.not()-produced wrapper-only Step source
+      [
+        step.if(
+          untypedTagCheck.not().and(
+            new ExpressionValue(untypedTagCheck.toExpression(), check).not(),
+          ).not(),
+        )(target),
+        step.if(isTag().and(x))(target),
+      ],
+      // effectiveConditionOf (ctx.and(configIf)) on extractCommonFactors output
+      [
+        step.if(untypedTagCheck)(targetWithUntypedIf),
+        step.if(rawTagCheck)(targetWithUntypedIf),
+        step.if(isTag().and(x))(targetWithUntypedIf),
+      ],
+      // effectiveConditionOf (ctx.and(configIf)) on deduplicated OR wrapper
+      [
+        step.if(y.or(untypedCheck))(targetWithUntypedIf),
+        step.if(
+          new ExpressionValue(y.or(untypedCheck).toExpression(), check),
+        )(targetWithUntypedIf),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(steps);
+    assertStringIncludes(out, "- name: Check\n        id: check");
+    assertEquals(
+      out.indexOf("- name: Check\n") < out.indexOf("- name: Target\n"),
+      true,
+    );
+  }
+
+  // extractCommonFactors skips factoring when .or() would absorb a remainder
+  // from a branch with wrapper-only sources, avoiding phantom source leaks
+  const b1 = x.and(y.or(z));
+  const b2 = x.and(y).and(untypedOther);
+  const noLeakOut = stepsYaml([
+    step.if(b1)(target),
+    step.if(b2)(target),
+    step.if(new ExpressionValue(b2.toExpression(), other))(target),
+  ]);
+  assertStringIncludes(noLeakOut, "- name: Other\n        id: other");
+  assertStringIncludes(noLeakOut, "steps.other.outputs.v == '1'");
 });
 
 Deno.test("the same step in two jobs resolves conditions independently", () => {

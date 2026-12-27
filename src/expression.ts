@@ -875,14 +875,19 @@ function deduplicatedLogical(
 
   const termIndexByExpr = new Map<string, number>();
   const allTerms: Condition[] = [];
+  const fromLeft: boolean[] = [];
+  const fromRight: boolean[] = [];
   for (const term of leftTerms) {
     const expr = term.toExpression();
     const existing = termIndexByExpr.get(expr);
     if (existing !== undefined) {
       allTerms[existing] = mergeDuplicateSources(allTerms[existing], term);
+      fromLeft[existing] = true;
     } else {
       termIndexByExpr.set(expr, allTerms.length);
       allTerms.push(term);
+      fromLeft.push(true);
+      fromRight.push(false);
     }
   }
   let uniqueCount = 0;
@@ -891,21 +896,31 @@ function deduplicatedLogical(
     const existing = termIndexByExpr.get(expr);
     if (existing !== undefined) {
       allTerms[existing] = mergeDuplicateSources(allTerms[existing], term);
+      fromRight[existing] = true;
     } else {
       termIndexByExpr.set(expr, allTerms.length);
       allTerms.push(term);
+      fromLeft.push(false);
+      fromRight.push(true);
       uniqueCount++;
     }
   }
 
   // absorption: for &&, drop any OR compound whose child appears as a sibling
-  // term (e.g. (A || B) && B → B). Symmetrically for ||.
+  // term (e.g. (A || B) && B → B). Symmetrically for ||. Skip absorbing a term
+  // when wrapper-only sources on that term or its enclosing operand cannot be
+  // attributed between surviving and dropped children.
+  const leftHasWrapperOnly = hasWrapperOnlySources(left, leftTerms);
+  const rightHasWrapperOnly = hasWrapperOnlySources(right, rightTerms);
   const childLists = allTerms.map((term) =>
     op === "&&" ? term[internal.flattenOr]() : term[internal.flattenAnd]()
   );
-  const isAbsorbed = childLists.map((children) =>
+  const isAbsorbed = childLists.map((children, i) =>
     children.length > 1 &&
-    children.some((c) => termIndexByExpr.has(c.toExpression()))
+    children.some((c) => termIndexByExpr.has(c.toExpression())) &&
+    !hasWrapperOnlySources(allTerms[i], children) &&
+    !(leftHasWrapperOnly && fromLeft[i]) &&
+    !(rightHasWrapperOnly && fromRight[i])
   );
   const survivingHasStatusCheck = allTerms.some(
     (term, i) => !isAbsorbed[i] && containsStatusCheck(term),
@@ -1037,6 +1052,20 @@ export function mergeMatchingAndChildSources(
   });
   if (!anyChanged) return target;
   return rebuildLogical("&&", mergedChildren, target.sources);
+}
+
+/**
+ * Checks whether `parent` carries any source not tracked on any of its direct
+ * `children`, meaning the source cannot be attributed to a single child term.
+ */
+export function hasWrapperOnlySources(
+  parent: Condition,
+  children: readonly Condition[],
+): boolean {
+  for (const source of parent.sources) {
+    if (!children.some((c) => c.sources.has(source))) return true;
+  }
+  return false;
 }
 
 function rebuildLogical(
