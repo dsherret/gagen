@@ -111,6 +111,47 @@ Deno.test("names that kebab-case to the same id are rejected as duplicates", () 
   );
 });
 
+Deno.test("job ids that differ only in casing are rejected as duplicates", () => {
+  setup();
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: ["push"],
+        jobs: [
+          { id: "Build", runsOn: "ubuntu-latest", steps: [step({ run: "a" })] },
+          {
+            name: "Build",
+            runsOn: "ubuntu-latest",
+            steps: [step({ run: "b" })],
+          },
+        ],
+      }),
+    Error,
+    'Duplicate job id: "build" conflicts with "Build"',
+  );
+
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: ["push"],
+        jobs: [
+          job("Build", {
+            runsOn: "ubuntu-latest",
+            steps: [step({ run: "a" })],
+          }),
+          job("build", {
+            runsOn: "ubuntu-latest",
+            steps: [step({ run: "b" })],
+          }),
+        ],
+      }),
+    Error,
+    'Duplicate job id: "build" conflicts with "Build"',
+  );
+});
+
 // --- needs inference ---
 
 Deno.test("needs inferred from a plain object matrix referencing a job output", () => {
@@ -1009,6 +1050,89 @@ Deno.test("pull_request with both paths and pathsIgnore throws", () => {
       }).toYamlString(),
     Error,
     'The "pull_request" trigger cannot use both `paths` and `pathsIgnore`',
+  );
+});
+
+Deno.test("triggers reject mutually exclusive kebab-case ignore filters and duplicate camel/kebab keys", () => {
+  setup();
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: {
+          pull_request_target: {
+            branches: ["main"],
+            "branches-ignore": ["dev"],
+          },
+        },
+        jobs: [{
+          id: "a",
+          runsOn: "ubuntu-latest",
+          steps: [step({ run: "x" })],
+        }],
+      }).toYamlString(),
+    Error,
+    'The "pull_request_target" trigger cannot use both `branches` and `branches-ignore`',
+  );
+
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: {
+          pull_request_target: {
+            paths: ["src/**"],
+            "paths-ignore": ["docs/**"],
+          },
+        },
+        jobs: [{
+          id: "a",
+          runsOn: "ubuntu-latest",
+          steps: [step({ run: "x" })],
+        }],
+      }).toYamlString(),
+    Error,
+    'The "pull_request_target" trigger cannot use both `paths` and `paths-ignore`',
+  );
+
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: {
+          custom_event: {
+            tags: ["v*"],
+            "tags-ignore": ["v0*"],
+          },
+        },
+        jobs: [{
+          id: "a",
+          runsOn: "ubuntu-latest",
+          steps: [step({ run: "x" })],
+        }],
+      }).toYamlString(),
+    Error,
+    'The "custom_event" trigger cannot use both `tags` and `tags-ignore`',
+  );
+
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: {
+          pull_request_target: {
+            branchesIgnore: ["dev"],
+            "branches-ignore": ["wip"],
+          },
+        },
+        jobs: [{
+          id: "a",
+          runsOn: "ubuntu-latest",
+          steps: [step({ run: "x" })],
+        }],
+      }).toYamlString(),
+    Error,
+    'The "pull_request_target" trigger specifies duplicate key `branches-ignore`',
   );
 });
 
