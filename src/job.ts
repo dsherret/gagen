@@ -198,11 +198,12 @@ function combineAndConditions(
  * unconditional encounter). When a condition references step outputs (which
  * would create circular condition dependencies — a dependency cannot be gated
  * on an output produced by a step that runs after it), strips only the
- * top-level AND-terms that reference step outputs so outer guards and explicit
- * status checks still propagate. If a dropped term contained a status check and
- * the surviving terms do not, prepends `always()`. If no terms survive — or if
- * a `Step` source lives only on an outer wrapper and cannot be attributed to a
- * single AND-term — falls back to `always()` (when a status check is present)
+ * top-level AND-terms that reference step outputs (distributing across OR
+ * branches when a term is a disjunction) so outer guards and explicit status
+ * checks still propagate. If a dropped term contained a status check and the
+ * surviving terms do not, prepends `always()`. If no terms survive — or if a
+ * `Step` source lives only on an outer wrapper and cannot be attributed to a
+ * single child term — falls back to `always()` (when a status check is present)
  * or `conditions.isTrue()`, keeping the dependency ungated without erasing
  * status checks from other dependents.
  */
@@ -215,17 +216,40 @@ function propagatableCondition(
   if (!hasStepSource(cond)) return condition;
 
   const terms = cond[internal.flattenAnd]();
-  const wrapperOnlyNonStepSources = new Set<ExpressionSource>();
-  for (const source of cond.sources) {
-    if (terms.some((t) => t.sources.has(source))) continue;
-    if (source instanceof Step) {
-      // a Step source on the outer wrapper cannot be attributed to a specific
-      // AND-term, so fall back to widening the whole condition
-      return containsStatusCheck(cond)
-        ? conditions.status.always()
-        : conditions.isTrue();
+  if (terms.length === 1) {
+    const orTerms = cond[internal.flattenOr]();
+    if (orTerms.length > 1) {
+      const orWrapperSources = collectWrapperOnlyNonStepSources(cond, orTerms);
+      if (orWrapperSources === "step") {
+        return containsStatusCheck(cond)
+          ? conditions.status.always()
+          : conditions.isTrue();
+      }
+      const propagatedBranches = orTerms.map((branch) =>
+        toCondition(propagatableCondition(branch)!)
+      );
+      let result = simplifyOrConditions(propagatedBranches)!;
+      if (
+        orWrapperSources.size > 0 &&
+        !isAlwaysTrue(result) &&
+        result.toExpression() !== "always()"
+      ) {
+        result = result[internal.withSources](orWrapperSources);
+      }
+      return result;
     }
-    wrapperOnlyNonStepSources.add(source);
+    return containsStatusCheck(cond)
+      ? conditions.status.always()
+      : conditions.isTrue();
+  }
+
+  const wrapperSources = collectWrapperOnlyNonStepSources(cond, terms);
+  if (wrapperSources === "step") {
+    // a Step source on the outer wrapper cannot be attributed to a specific
+    // AND-term, so fall back to widening the whole condition
+    return containsStatusCheck(cond)
+      ? conditions.status.always()
+      : conditions.isTrue();
   }
 
   // strip only the AND-terms that reference step outputs so outer guards
@@ -234,11 +258,21 @@ function propagatableCondition(
   const kept: Condition[] = [];
   let droppedHadStatusCheck = false;
   for (const term of terms) {
-    if (hasStepSource(term)) {
-      if (containsStatusCheck(term)) droppedHadStatusCheck = true;
-    } else {
+    if (!hasStepSource(term)) {
       kept.push(term);
+      continue;
     }
+    if (term[internal.flattenOr]().length > 1) {
+      const propagated = toCondition(propagatableCondition(term)!);
+      if (isAlwaysTrue(propagated)) continue;
+      if (propagated.toExpression() === "always()") {
+        droppedHadStatusCheck = true;
+        continue;
+      }
+      kept.push(propagated);
+      continue;
+    }
+    if (containsStatusCheck(term)) droppedHadStatusCheck = true;
   }
   if (kept.length === 0) {
     return droppedHadStatusCheck
@@ -252,10 +286,27 @@ function propagatableCondition(
   if (droppedHadStatusCheck && !containsStatusCheck(result)) {
     result = conditions.status.always().and(result);
   }
-  if (wrapperOnlyNonStepSources.size > 0) {
-    result = result[internal.withSources](wrapperOnlyNonStepSources);
+  if (
+    wrapperSources.size > 0 &&
+    !isAlwaysTrue(result) &&
+    result.toExpression() !== "always()"
+  ) {
+    result = result[internal.withSources](wrapperSources);
   }
   return result;
+}
+
+function collectWrapperOnlyNonStepSources(
+  parent: Condition,
+  children: readonly Condition[],
+): Set<ExpressionSource> | "step" {
+  const nonStepSources = new Set<ExpressionSource>();
+  for (const source of parent.sources) {
+    if (children.some((c) => c.sources.has(source))) continue;
+    if (source instanceof Step) return "step";
+    nonStepSources.add(source);
+  }
+  return nonStepSources;
 }
 
 function hasStepSource(condition: Condition): boolean {
@@ -589,33 +640,399 @@ function flattenDep(
 }
 
 /**
- * Adds condition-source steps as deps in the graph. Iterates until stable
- * because condition sources may bring in new steps whose own conditions
- * reference additional steps.
+ * Adds condition-source steps as deps in the graph and propagates each
+ * consumer's propagatable condition (including status checks) to those source
+ * steps and their transitive dependencies.
+ *
+ * Processes steps in reverse topological order (consumers before dependencies)
+ * so each step receives its complete widened context before deciding which
+ * condition sources remain live and what condition to propagate downward. Any
+ * steps left blocked once the ready queue drains belong to a cycle and have
+ * their live condition-source edges added directly without widening each other,
+ * letting the topological sort report the cycle deterministically.
  */
 function addConditionSourceDeps(
   graph: Map<Step<string>, GraphEntry>,
 ): void {
-  const queue = [...graph.keys()];
-  for (let i = 0; i < queue.length; i++) {
-    const step = queue[i];
-    const entry = graph.get(step)!;
-    const effective = effectiveConditionOf(step, entry);
-    if (
-      effective == null || isAlwaysFalse(effective) || isAlwaysTrue(effective)
-    ) {
-      continue;
+  const candidateSteps = new Set<Step<string>>(graph.keys());
+  const discoverQueue = [...graph.keys()];
+  const candCondTargets = new Map<Step<string>, Set<Step<string>>>();
+  const upstreamCount = new Map<Step<string>, number>();
+
+  for (const s of candidateSteps) {
+    upstreamCount.set(s, 0);
+  }
+
+  const ensureCandidate = (s: Step<string>) => {
+    if (!candidateSteps.has(s)) {
+      candidateSteps.add(s);
+      upstreamCount.set(s, 0);
+      discoverQueue.push(s);
     }
-    for (const source of effective.sources) {
-      if (!(source instanceof Step)) continue;
-      const srcStep = source as Step<string>;
-      if (!graph.has(srcStep)) {
-        ensureEntry(graph, srcStep);
-        queue.push(srcStep);
-      }
-      entry.deps.add(srcStep);
+  };
+
+  for (let i = 0; i < discoverQueue.length; i++) {
+    const step = discoverQueue[i];
+    const entry = graph.get(step);
+    const condTargets = potentialCondSources(step, entry);
+    candCondTargets.set(step, condTargets);
+
+    const allTargets = new Set<Step<string>>(condTargets);
+    if (entry) {
+      for (const dep of entry.deps) allTargets.add(dep);
+    }
+    for (const target of allTargets) {
+      ensureCandidate(target);
+      upstreamCount.set(target, upstreamCount.get(target)! + 1);
     }
   }
+
+  const ready: Step<string>[] = [];
+  for (const s of candidateSteps) {
+    if (upstreamCount.get(s) === 0) ready.push(s);
+  }
+
+  const processed = new Set<Step<string>>();
+  const propagatedToNode = new Map<Step<string>, Condition[]>();
+
+  const decrementUpstream = (target: Step<string>) => {
+    const next = upstreamCount.get(target)! - 1;
+    upstreamCount.set(target, next);
+    if (next === 0 && !processed.has(target)) {
+      ready.push(target);
+    }
+  };
+
+  const applyToTarget = (target: Step<string>, cond: Condition) => {
+    if (isDeadCondition(cond)) return;
+    const targetEntry = ensureEntry(graph, target);
+    if (targetEntry.hasUnconditionalContext) return;
+
+    const branches = splitPropagatedOrBranches(cond);
+    let extra = propagatedToNode.get(target);
+    if (!extra) {
+      extra = [];
+      propagatedToNode.set(target, extra);
+    }
+    for (const branch of branches) {
+      applyContextCondition(targetEntry, branch);
+      extra.push(branch);
+    }
+
+    // if widening target simplified away a candidate condition-source edge,
+    // drop it immediately so downstream steps aren't spuriously blocked
+    if (!processed.has(target)) {
+      const prevCondTargets = candCondTargets.get(target);
+      if (prevCondTargets && prevCondTargets.size > 0) {
+        const nextCondTargets = potentialCondSources(target, targetEntry);
+        for (const dep of [...prevCondTargets]) {
+          if (!nextCondTargets.has(dep)) {
+            prevCondTargets.delete(dep);
+            if (!targetEntry.deps.has(dep)) {
+              decrementUpstream(dep);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  const drainReady = () => {
+    let head = 0;
+    while (head < ready.length) {
+      const step = ready[head++];
+      if (processed.has(step)) continue;
+      processed.add(step);
+
+      const entry = graph.get(step);
+      const initialDeps = entry ? [...entry.deps] : [];
+      const liveSrcSet = new Set<Step<string>>();
+
+      if (entry) {
+        const effective = effectiveConditionOf(step, entry);
+        if (
+          effective != null &&
+          !isAlwaysFalse(effective) &&
+          !isAlwaysTrue(effective)
+        ) {
+          for (const source of effective.sources) {
+            if (source instanceof Step) liveSrcSet.add(source as Step<string>);
+          }
+          if (liveSrcSet.size > 0) {
+            const depContext = toCondition(propagatableCondition(effective)!);
+            for (const srcStep of liveSrcSet) {
+              ensureEntry(graph, srcStep);
+              entry.deps.add(srcStep);
+              applyToTarget(srcStep, depContext);
+            }
+          }
+        }
+
+        // forward newly propagated contexts down existing dependsOn deps
+        const extra = propagatedToNode.get(step);
+        if (extra && extra.length > 0 && !isDeadCondition(step.config.if)) {
+          const mergedExtra = simplifyOrConditions(extra)!;
+          const branches = splitPropagatedOrBranches(mergedExtra);
+          const cfgIf = propagatableConfigIf(step);
+          for (const dep of initialDeps) {
+            if (liveSrcSet.has(dep)) continue;
+            for (const branch of branches) {
+              const childCtx = toCondition(
+                combineAndConditions(branch, cfgIf)!,
+              );
+              applyToTarget(dep, childCtx);
+            }
+          }
+        }
+      }
+
+      const released = new Set<Step<string>>(initialDeps);
+      const condTargets = candCondTargets.get(step);
+      if (condTargets) {
+        for (const t of condTargets) released.add(t);
+      }
+      for (const target of released) {
+        decrementUpstream(target);
+      }
+    }
+    ready.length = 0;
+  };
+
+  // if unprocessed steps remain, first prune any unreachable dead candidate
+  // cycles (not in graph and unreachable from any unprocessed graph step), then
+  // drop inactive config.if edges only from source SCCs of the unprocessed
+  // subgraph so upstream cycles finish widening downstream steps first
+  while (true) {
+    drainReady();
+
+    const liveUnprocessed = collectReachableUnprocessed(
+      candidateSteps,
+      graph,
+      candCondTargets,
+      processed,
+    );
+    let prunedDead = false;
+    for (const step of candidateSteps) {
+      if (processed.has(step) || liveUnprocessed.has(step)) continue;
+      processed.add(step);
+      const condTargets = candCondTargets.get(step);
+      if (condTargets) {
+        for (const dep of condTargets) {
+          decrementUpstream(dep);
+        }
+      }
+      prunedDead = true;
+    }
+    if (prunedDead) continue;
+
+    if (liveUnprocessed.size === 0) break;
+
+    const { forwardAdj, reverseAdj } = buildUnprocessedAdjacency(
+      liveUnprocessed,
+      graph,
+      candCondTargets,
+    );
+    let droppedAny = false;
+    for (const step of liveUnprocessed) {
+      const entry = graph.get(step);
+      if (!entry) continue;
+      const prevCondTargets = candCondTargets.get(step);
+      if (!prevCondTargets || prevCondTargets.size === 0) continue;
+      const live = liveCondSources(step, entry);
+      let hasInactive = false;
+      for (const dep of prevCondTargets) {
+        if (!live.has(dep)) {
+          hasInactive = true;
+          break;
+        }
+      }
+      if (!hasInactive) continue;
+
+      const fwd = reachableInAdjacency(step, forwardAdj);
+      const rev = reachableInAdjacency(step, reverseAdj);
+      let isSourceScc = true;
+      for (const u of rev) {
+        if (!fwd.has(u)) {
+          isSourceScc = false;
+          break;
+        }
+      }
+      if (!isSourceScc) continue;
+
+      for (const dep of [...prevCondTargets]) {
+        if (!live.has(dep) && rev.has(dep)) {
+          prevCondTargets.delete(dep);
+          if (!entry.deps.has(dep)) {
+            decrementUpstream(dep);
+          }
+          droppedAny = true;
+        }
+      }
+    }
+    if (!droppedAny) break;
+  }
+
+  // remaining unprocessed steps belong to (or sit downstream of) a real cycle;
+  // add their live condition-source edges directly via a worklist without
+  // widening cycle members so topoSort reports the cycle deterministically
+  const cycleQueue: Step<string>[] = [];
+  const cycleQueued = new Set<Step<string>>();
+  for (const step of candidateSteps) {
+    if (!processed.has(step) && graph.has(step)) {
+      cycleQueue.push(step);
+      cycleQueued.add(step);
+    }
+  }
+  for (let i = 0; i < cycleQueue.length; i++) {
+    const step = cycleQueue[i];
+    const entry = graph.get(step)!;
+    for (const srcStep of liveCondSources(step, entry)) {
+      ensureEntry(graph, srcStep);
+      entry.deps.add(srcStep);
+      if (!processed.has(srcStep) && !cycleQueued.has(srcStep)) {
+        cycleQueued.add(srcStep);
+        cycleQueue.push(srcStep);
+      }
+    }
+  }
+}
+
+function potentialCondSources(
+  step: Step<string>,
+  entry?: GraphEntry,
+): Set<Step<string>> {
+  const result = new Set<Step<string>>();
+  if (entry) {
+    const ctx = combineContexts(entry);
+    if (ctx != null && !isAlwaysFalse(ctx) && !isAlwaysTrue(ctx)) {
+      for (const s of ctx.sources) {
+        if (s instanceof Step) result.add(s as Step<string>);
+      }
+    }
+  }
+  if (step.config.if != null && !isDeadCondition(step.config.if)) {
+    const cfg = toCondition(step.config.if);
+    if (!isAlwaysTrue(cfg)) {
+      for (const s of cfg.sources) {
+        if (s instanceof Step) result.add(s as Step<string>);
+      }
+    }
+  }
+  return result;
+}
+
+function liveCondSources(
+  step: Step<string>,
+  entry: GraphEntry,
+): Set<Step<string>> {
+  const result = new Set<Step<string>>();
+  const effective = effectiveConditionOf(step, entry);
+  if (
+    effective == null || isAlwaysFalse(effective) || isAlwaysTrue(effective)
+  ) {
+    return result;
+  }
+  for (const s of effective.sources) {
+    if (s instanceof Step) result.add(s as Step<string>);
+  }
+  return result;
+}
+
+function splitPropagatedOrBranches(cond: Condition): Condition[] {
+  const branches = cond[internal.flattenOr]();
+  if (branches.length > 1 && !hasWrapperOnlySources(cond, branches)) {
+    return branches;
+  }
+  return [cond];
+}
+
+function collectReachableUnprocessed(
+  candidateSteps: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  candCondTargets: Map<Step<string>, Set<Step<string>>>,
+  processed: ReadonlySet<Step<string>>,
+): Set<Step<string>> {
+  const reachable = new Set<Step<string>>();
+  const queue: Step<string>[] = [];
+  for (const step of candidateSteps) {
+    if (!processed.has(step) && graph.has(step)) {
+      reachable.add(step);
+      queue.push(step);
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i];
+    const entry = graph.get(cur);
+    if (entry) {
+      for (const dep of entry.deps) {
+        if (!processed.has(dep) && !reachable.has(dep)) {
+          reachable.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    const condTargets = candCondTargets.get(cur);
+    if (condTargets) {
+      for (const dep of condTargets) {
+        if (!processed.has(dep) && !reachable.has(dep)) {
+          reachable.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+  }
+  return reachable;
+}
+
+function buildUnprocessedAdjacency(
+  nodes: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  candCondTargets: Map<Step<string>, Set<Step<string>>>,
+): {
+  forwardAdj: Map<Step<string>, Set<Step<string>>>;
+  reverseAdj: Map<Step<string>, Set<Step<string>>>;
+} {
+  const forwardAdj = new Map<Step<string>, Set<Step<string>>>();
+  const reverseAdj = new Map<Step<string>, Set<Step<string>>>();
+  for (const node of nodes) {
+    forwardAdj.set(node, new Set());
+    reverseAdj.set(node, new Set());
+  }
+  const addEdge = (from: Step<string>, to: Step<string>) => {
+    if (!nodes.has(to)) return;
+    forwardAdj.get(from)!.add(to);
+    reverseAdj.get(to)!.add(from);
+  };
+  for (const node of nodes) {
+    const entry = graph.get(node);
+    if (entry) {
+      for (const dep of entry.deps) addEdge(node, dep);
+    }
+    const condTargets = candCondTargets.get(node);
+    if (condTargets) {
+      for (const dep of condTargets) addEdge(node, dep);
+    }
+  }
+  return { forwardAdj, reverseAdj };
+}
+
+function reachableInAdjacency(
+  start: Step<string>,
+  adj: Map<Step<string>, Set<Step<string>>>,
+): Set<Step<string>> {
+  const visited = new Set<Step<string>>([start]);
+  const queue = [start];
+  for (let i = 0; i < queue.length; i++) {
+    const neighbors = adj.get(queue[i]);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return visited;
 }
 
 // --- Job class ---
