@@ -13060,3 +13060,162 @@ Deno.test("unconditional target blocks Phase-2 status-check forwarding in propag
     }
   }
 });
+
+Deno.test("coversCondition handles expression-wide status checks and compound always()", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const c = expr("matrix.c").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+  const always = conditions.status.always();
+
+  const stepA = step({ id: "csa_a", name: "CSA_A", run: "a", outputs: ["a"] });
+  const stepB = step({
+    id: "csa_b",
+    name: "CSA_B",
+    if: stepA.outputs.a.equals("1"),
+    run: "b",
+    outputs: ["b"],
+  });
+  const stepD = step({ id: "csa_d", name: "CSA_D", run: "d", outputs: ["d"] });
+  const dRef = step.if(stepB.outputs.b.equals("1"))(stepD);
+  const stepC = step({
+    id: "csa_c",
+    name: "CSA_C",
+    if: dRef.outputs.d.equals("1"),
+    run: "c",
+    outputs: ["c"],
+  });
+  const stepE = step({
+    id: "csa_e",
+    name: "CSA_E",
+    if: stepD.outputs.d.equals("1"),
+    run: "e",
+    outputs: ["e"],
+  });
+
+  // 32-branch factored conjunction so `bigAnd && (always() || b)` exceeds
+  // expandOrBranches's 32-branch cap and exercises disjunctive tautology stripping
+  let bigAnd = expr("matrix.p0").equals("1").or(expr("matrix.q0").equals("1"));
+  for (let i = 1; i < 5; i++) {
+    bigAnd = bigAnd.and(
+      expr(`matrix.p${i}`).equals("1").or(expr(`matrix.q${i}`).equals("1")),
+    );
+  }
+
+  // acyclic:
+  // 1. a || (b && failure()) covers a && failure() via unabsorbed status check
+  // 2. (a && failure()) || (a && !failure()) -> always() && a covers a && failure()
+  // 3. (a && cancelled()) || (a && !cancelled()) -> always() && a covers a && cancelled()
+  // 4. (a && !failure()) || (a && failure()) -> always() && a covers a && !failure()
+  // 5. (c && a && failure()) || (c && !a && failure()) || (c && !failure()) ->
+  //    always() && c covers narrower c && a && failure()
+  // 6. bare always() (from complement merge) covers a && failure()
+  // 7. over-cap bigAnd && (always() || b) strips disjunctive tautology conjunct
+  //    to cover bigAnd && a && failure()
+  const stepCPlain = step({
+    id: "csa_cp",
+    name: "CSA_CP",
+    if: dRef.outputs.d.equals("1"),
+    run: "cp",
+  });
+  for (
+    const list of [
+      [
+        step.if(a.and(failure)).dependsOn(stepC, stepE)(stepA),
+        step.if(a).dependsOn(stepE)(stepA),
+        step.if(b.and(failure)).dependsOn(stepE)(stepA),
+      ],
+      [
+        step.if(a.and(failure)).dependsOn(stepC, stepE)(stepA),
+        step.if(a.and(failure.not()))(stepA),
+      ],
+      [
+        step.if(a.and(cancelled)).dependsOn(stepC, stepE)(stepA),
+        step.if(a.and(cancelled.not()))(stepA),
+      ],
+      [
+        step.if(a.and(failure.not())).dependsOn(stepC, stepE)(stepA),
+        step.if(a.and(failure))(stepA),
+      ],
+      [
+        step.if(c.and(a).and(failure)).dependsOn(stepC, stepE)(stepA),
+        step.if(c.and(a.not()).and(failure))(stepA),
+        step.if(c.and(failure.not()))(stepA),
+      ],
+      [
+        step.if(a.and(failure)).dependsOn(stepC, stepE)(stepA),
+        step.if(a.not().and(failure))(stepA),
+        step.if(failure.not())(stepA),
+      ],
+      [
+        step.if(bigAnd.and(a).and(failure)).dependsOn(stepCPlain, stepE)(stepA),
+        step.if(bigAnd.and(always.or(b)))(stepA),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: CSA_B\n"), false);
+    assertEquals(out.includes("steps.csa_b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: CSA_D\n") < out.indexOf("- name: CSA_E\n") &&
+        out.indexOf("- name: CSA_E\n") < out.indexOf("- name: CSA_A\n"),
+      true,
+    );
+  }
+
+  // non-vacuous cyclic counterparts: `stepB` drives `stepM -> {stepC, stepE}`
+  // under `a && failure()` while `stepA` is a candidate predecessor of `stepM`
+  // whose condition does NOT cover `a && failure()` (so `coversCondition` is
+  // evaluated and must return false to keep `stepA` and `stepE` in avoidCycle)
+  const stepM = step({ id: "csa_m", name: "CSA_M", run: "m" });
+  for (
+    const rootCond of [
+      a.and(always.not()),
+      a.and(cancelled),
+      always.and(b),
+    ]
+  ) {
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(a.and(failure)).dependsOn(step.dependsOn(stepC)(stepM))(
+            stepB,
+          ),
+          step.if(rootCond).dependsOn(stepM)(stepA),
+          step.if(y).dependsOn(stepE)(stepA),
+          step.if(a.and(failure))(stepE),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // over-cap OR-covered absorbed status check: 32 plain branches plus an
+  // unexpanded `(z0 || z1) && failure()` must set hasUnabsorbedStatusCover =
+  // false (matching applyAbsorption) so `a` does not cover `a && failure()`
+  const z0 = expr("matrix.z0").equals("1");
+  const z1 = expr("matrix.z1").equals("1");
+  const extraBranches = [
+    step.if(z0)(stepA),
+    step.if(z1)(stepA),
+  ];
+  for (let i = 2; i < 32; i++) {
+    extraBranches.push(step.if(expr(`matrix.z${i}`).equals("1"))(stepA));
+  }
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(a.and(failure)).dependsOn(step.dependsOn(stepC)(stepM))(stepB),
+        step.if(a).dependsOn(stepM)(stepA),
+        ...extraBranches,
+        step.if(z0.or(z1).and(failure))(stepA),
+        step.if(y).dependsOn(stepE)(stepA),
+        step.if(a.and(failure))(stepE),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
+});
