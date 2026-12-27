@@ -17,6 +17,7 @@ import {
   isAlwaysTrue,
   join,
   literal,
+  mergeDuplicateSources,
   RawCondition,
   sourcesFrom,
   toJSON,
@@ -2346,4 +2347,18 @@ Deno.test("mergeDuplicateSources prefers structured AST over identically-rendere
   const mergedNot = notRaw.and(notStruct).not();
   assertEquals(mergedNot[internal.flattenAnd]().length, 2);
   assertEquals(mergedNot.sources.has(s1), true);
+
+  // NotCondition with wrapper-only sources returns target unchanged when donor adds nothing
+  const notWithWrapper = mergeDuplicateSources(
+    notStruct,
+    new RawCondition(notStruct.toExpression(), new Set([s2])),
+  );
+  assertStrictEquals(
+    mergeDuplicateSources(notWithWrapper, notStruct),
+    notWithWrapper,
+  );
+  assertStrictEquals(
+    mergeDuplicateSources(notWithWrapper, structured.not()),
+    notWithWrapper,
+  );
 });

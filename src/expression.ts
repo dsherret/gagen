@@ -1092,14 +1092,13 @@ export function mergeDuplicateSources(
   ) {
     const updatedInner = mergeDuplicateSources(target.inner, donor.inner);
     const wrapper = mergeSources(target.wrapperSources, donor.wrapperSources);
-    const merged = mergeSources(updatedInner.sources, wrapper);
     if (
       updatedInner === target.inner &&
-      wrapper === target.wrapperSources &&
-      merged === target.sources
+      wrapper === target.wrapperSources
     ) {
       return target;
     }
+    const merged = mergeSources(updatedInner.sources, wrapper);
     return new NotCondition(updatedInner, merged, wrapper);
   }
   if (donor.sources.size === 0) return target;
