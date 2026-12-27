@@ -5,7 +5,7 @@ import {
   artifact,
   conditions,
   expr,
-  type ExpressionValue,
+  ExpressionValue,
   job,
   Step,
   step,
@@ -866,6 +866,296 @@ jobs:
         if: steps.check.outputs.run == 'true' && failure()
         run: b
 `,
+  );
+});
+
+Deno.test("step-output condition propagation preserves non-step AND terms and exact status checks", () => {
+  setup();
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const prep = step({ name: "Prep", run: "prep" });
+
+  // outer step.if(isTag()) guard survives on dependency alongside step-output condition
+  const publish = step.dependsOn(prep).if(check.outputs.ok.equals("true"))({
+    name: "Publish",
+    run: "publish",
+  });
+  assertEquals(
+    stepsYaml([step.if(isTag())(check, publish)]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        if: 'startsWith(github.ref, ''refs/tags/'')'
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: 'startsWith(github.ref, ''refs/tags/'')'
+        run: prep
+      - name: Publish
+        if: 'startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'''
+        run: publish
+`,
+  );
+
+  // status.success() ANDed with a step output stays success() instead of widening to always()
+  assertEquals(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(
+        conditions.status.success().and(check.outputs.ok.equals("true")),
+      )({ name: "Deploy", run: "deploy" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: success()
+        run: prep
+      - name: Deploy
+        if: success() && steps.check.outputs.ok == 'true'
+        run: deploy
+`,
+  );
+
+  // status.failure() && isTag() && step output keeps failure() && isTag()
+  assertEquals(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(
+        conditions.status.failure().and(isTag()).and(
+          check.outputs.ok.equals("true"),
+        ),
+      )({ name: "Rollback", run: "rollback" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: 'failure() && startsWith(github.ref, ''refs/tags/'')'
+        run: prep
+      - name: Rollback
+        if: 'failure() && startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'''
+        run: rollback
+`,
+  );
+
+  // status check inside an OR with a step output ANDed with isTag() widens the
+  // OR term to always() while keeping isTag()
+  assertEquals(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(
+        isTag().and(
+          conditions.status.failure().or(check.outputs.ok.equals("true")),
+        ),
+      )({ name: "Notify", run: "notify" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: 'always() && startsWith(github.ref, ''refs/tags/'')'
+        run: prep
+      - name: Notify
+        if: 'startsWith(github.ref, ''refs/tags/'') && (failure() || steps.check.outputs.ok == ''true'')'
+        run: notify
+`,
+  );
+
+  // negated compound with step output is not split — stays ungated on Prep
+  assertEquals(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(
+        isTag().and(check.outputs.ok.equals("true")).not(),
+      )({ name: "Fallback", run: "fallback" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Prep
+        run: prep
+      - name: Fallback
+        if: '!(startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'')'
+        run: fallback
+`,
+  );
+
+  // when a surviving term already carries a status check, dropping a status-check
+  // step-output term does not needlessly prepend always()
+  assertEquals(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(
+        conditions.status.failure().and(
+          conditions.status.always().or(check.outputs.ok.equals("true")),
+        ),
+      )({ name: "OnFail", run: "onfail" }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: failure()
+        run: prep
+      - name: OnFail
+        if: failure() && (always() || steps.check.outputs.ok == 'true')
+        run: onfail
+`,
+  );
+
+  // composite under outer isTag() && step output keeps isTag() and member status check
+  assertEquals(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(isTag().and(check.outputs.ok.equals("true")))(
+        { name: "A", run: "a" },
+        step.if(conditions.status.failure())({ name: "B", run: "b" }),
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: 'startsWith(github.ref, ''refs/tags/'') || (startsWith(github.ref, ''refs/tags/'') && failure())'
+        run: prep
+      - name: A
+        if: 'startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'''
+        run: a
+      - name: B
+        if: 'startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'' && failure()'
+        run: b
+`,
+  );
+
+  // wrapper-only Step source alongside another child Step source falls back to
+  // widening instead of leaking the unattributed step-output term onto Prep
+  const other = step({
+    id: "other",
+    name: "Other",
+    run: "echo v=1 >> $GITHUB_OUTPUT",
+    outputs: ["v"],
+  });
+  const untypedStep = isTag().and(
+    expr("steps.check.outputs.ok").equals("true"),
+  );
+  const rawNegatedStep = new ExpressionValue(untypedStep.toExpression(), check)
+    .not();
+  const wrapperStep = untypedStep.not().and(rawNegatedStep).not();
+  assertEquals(
+    stepsYaml([
+      check,
+      other,
+      step.dependsOn(prep).if(wrapperStep.and(other.outputs.v.equals("1")))({
+        name: "UseBoth",
+        run: "useboth",
+      }),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Other
+        id: other
+        run: echo v=1 >> $GITHUB_OUTPUT
+      - name: Prep
+        run: prep
+      - name: UseBoth
+        if: 'startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'' && steps.other.outputs.v == ''1'''
+        run: useboth
+`,
+  );
+
+  // wrapper-only Job source survives when a sibling child Step term is stripped
+  const producer = job("build", {
+    runsOn: "ubuntu-latest",
+    steps: [
+      step({
+        id: "out",
+        run: "echo ok=true >> $GITHUB_OUTPUT",
+        outputs: ["ok"],
+      }),
+    ],
+    outputs: { ok: expr("steps.out.outputs.ok") },
+  });
+  const untypedJob = isTag().and(expr("needs.build.outputs.ok").equals("true"));
+  const rawNegatedJob = new ExpressionValue(
+    untypedJob.toExpression(),
+    producer,
+  ).not();
+  const wrapperJob = untypedJob.not().and(rawNegatedJob).not();
+  const consumer = step({ name: "Consumer", run: "consume" });
+  const wfWithWrapperJob = workflow({
+    name: "test",
+    on: {},
+    jobs: [
+      producer,
+      job("deploy", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          other,
+          step.dependsOn(prep).if(wrapperJob.and(other.outputs.v.equals("1")))(
+            consumer,
+          ),
+          // unconditional encounter clears consumer's own if, so deploy's needs
+          // depends solely on prep retaining the wrapper-only Job source
+          consumer,
+        ],
+      }),
+    ],
+  });
+  assertStringIncludes(
+    wfWithWrapperJob.toYamlString(),
+    "needs:\n      - build",
   );
 });
 

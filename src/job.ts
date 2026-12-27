@@ -197,42 +197,72 @@ function combineAndConditions(
  * Returns `undefined` only when `condition` is `undefined` (a genuinely
  * unconditional encounter). When a condition references step outputs (which
  * would create circular condition dependencies — a dependency cannot be gated
- * on an output produced by a step that runs after it), returns `always()` if
- * the condition contains a status check or `conditions.isTrue()` otherwise, so
- * the dependency stays ungated without erasing status checks from other
- * dependents.
+ * on an output produced by a step that runs after it), strips only the
+ * top-level AND-terms that reference step outputs so outer guards and explicit
+ * status checks still propagate. If a dropped term contained a status check and
+ * the surviving terms do not, prepends `always()`. If no terms survive — or if
+ * a `Step` source lives only on an outer wrapper and cannot be attributed to a
+ * single AND-term — falls back to `always()` (when a status check is present)
+ * or `conditions.isTrue()`, keeping the dependency ungated without erasing
+ * status checks from other dependents.
  */
 function propagatableCondition(
   condition: ConditionLike | undefined,
 ): ConditionLike | undefined {
   if (condition == null) return undefined;
   if (isDeadCondition(condition)) return conditions.isFalse();
-  let hasStepSource = false;
-  if (condition instanceof Condition) {
-    for (const source of condition.sources) {
-      if (source instanceof Step) {
-        hasStepSource = true;
-        break;
-      }
+  const cond = toCondition(condition);
+  if (!hasStepSource(cond)) return condition;
+
+  const terms = cond[internal.flattenAnd]();
+  const wrapperOnlyNonStepSources = new Set<ExpressionSource>();
+  for (const source of cond.sources) {
+    if (terms.some((t) => t.sources.has(source))) continue;
+    if (source instanceof Step) {
+      // a Step source on the outer wrapper cannot be attributed to a specific
+      // AND-term, so fall back to widening the whole condition
+      return containsStatusCheck(cond)
+        ? conditions.status.always()
+        : conditions.isTrue();
     }
-  } else if (condition instanceof ExpressionValue) {
-    for (const source of condition[internal.allSources]) {
-      if (source instanceof Step) {
-        hasStepSource = true;
-        break;
-      }
+    wrapperOnlyNonStepSources.add(source);
+  }
+
+  // strip only the AND-terms that reference step outputs so outer guards
+  // (like isTag()) and explicit status checks (like failure() / success())
+  // still propagate to dependencies
+  const kept: Condition[] = [];
+  let droppedHadStatusCheck = false;
+  for (const term of terms) {
+    if (hasStepSource(term)) {
+      if (containsStatusCheck(term)) droppedHadStatusCheck = true;
+    } else {
+      kept.push(term);
     }
   }
-  if (hasStepSource) {
-    // dropping a step-output condition leaves the dependency ungated; if the
-    // original condition had a status check, emit always() so GitHub does not
-    // inject an implicit success() check. otherwise return isTrue() rather
-    // than undefined so another dependent's status check is not erased.
-    return containsStatusCheck(toCondition(condition))
+  if (kept.length === 0) {
+    return droppedHadStatusCheck
       ? conditions.status.always()
       : conditions.isTrue();
   }
-  return condition;
+  let result = kept[0];
+  for (let i = 1; i < kept.length; i++) {
+    result = result.and(kept[i]);
+  }
+  if (droppedHadStatusCheck && !containsStatusCheck(result)) {
+    result = conditions.status.always().and(result);
+  }
+  if (wrapperOnlyNonStepSources.size > 0) {
+    result = result[internal.withSources](wrapperOnlyNonStepSources);
+  }
+  return result;
+}
+
+function hasStepSource(condition: Condition): boolean {
+  for (const source of condition.sources) {
+    if (source instanceof Step) return true;
+  }
+  return false;
 }
 
 /** Returns a step's config.if if it is safe to propagate to dependencies. */
