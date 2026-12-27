@@ -79,7 +79,7 @@ export function resetStepCounter(): void {
 }
 
 /** Anything accepted where a step is expected. */
-export type StepLike = Step<string> | StepRef<string> | StepConfig;
+export type StepLike = Step<string> | StepRef<string> | StepConfig<string>;
 
 /**
  * How a composite step's children relate to each other. "sequential" children
@@ -295,7 +295,7 @@ export interface StepBuilder {
   comesAfter(...deps: StepLike[]): StepBuilder;
   /** Builds a parallel group from the args, carrying this builder's deps/condition. */
   parallel(
-    ...args: (StepConfig | Step<string> | StepRef<string>)[]
+    ...args: (StepConfig<string> | Step<string> | StepRef<string>)[]
   ): StepRef;
 }
 
@@ -319,7 +319,7 @@ function buildStepFromArgs(...args: unknown[]): Step<string> {
       // condition/deps/afterDeps (unwrapping to arg.step would discard them)
       return new Step([arg]);
     }
-    return stepFromConfig(arg as StepConfig);
+    return stepFromConfig(arg as StepConfig<string>);
   }
   return new Step(args.map((item) => normalizeStepLike(item as StepLike)));
 }
@@ -408,7 +408,7 @@ export interface StepFunction {
    * (pulled in via `dependsOn`) are hoisted to run before the block.
    */
   parallel(
-    ...args: (StepConfig | Step<string> | StepRef<string>)[]
+    ...args: (StepConfig<string> | Step<string> | StepRef<string>)[]
   ): Step;
   /**
    * Creates a `wait` step that blocks until the given background step(s)
@@ -698,7 +698,7 @@ export function crossJobDepsOf(step: Step<string>): readonly Step<string>[] {
  * graph is built, so creating a fresh Step per use would emit duplicates and
  * silently drop ordering edges.
  */
-function stepFromConfig(config: StepConfig): Step<string> {
+function stepFromConfig(config: StepConfig<string>): Step<string> {
   // the Step constructor registers itself, so constructing is enough to memoize
   return stepsByConfig.get(config) ?? new Step(config);
 }
