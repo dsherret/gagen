@@ -1387,7 +1387,7 @@ Deno.test("ternary with truthy number and boolean values", () => {
 
 Deno.test("ternary rejects falsy then values", () => {
   // `cond && '' || 'x'` would always produce 'x'
-  for (const value of [false, 0, ""] as const) {
+  for (const value of [false, 0, -0, NaN, ""] as const) {
     assertThrows(
       () => cmp("a", "1").then(value),
       Error,
@@ -1399,15 +1399,43 @@ Deno.test("ternary rejects falsy then values", () => {
 Deno.test("ternary rejects falsy literal expression values", () => {
   assertThrows(() => cmp("a", "1").then(literal("")), Error, "must not be");
   assertThrows(() => cmp("a", "1").then(literal(0)), Error, "must not be");
-  assertThrows(() => cmp("a", "1").then(expr("false")), Error, "must not be");
+  assertThrows(() => cmp("a", "1").then(literal(NaN)), Error, "must not be");
+  for (
+    const rawExpr of [
+      "false",
+      " false ",
+      "null",
+      " null ",
+      "NaN",
+      "0",
+      " 0 ",
+      "-0",
+      "0.0",
+      "-0.0",
+      "0x0",
+      "0o0",
+      "0e0",
+      "0.0e-2",
+      "''",
+      " '' ",
+    ]
+  ) {
+    assertThrows(
+      () => cmp("a", "1").then(expr(rawExpr)),
+      Error,
+      "A ternary value must not be falsy",
+    );
+  }
 });
 
 Deno.test("ternary rejects falsy values in elseIf branches", () => {
-  assertThrows(
-    () => cmp("a", "1").then("x").elseIf(cmp("b", "2")).then(""),
-    Error,
-    "A ternary value must not be falsy",
-  );
+  for (const value of ["", NaN, expr("null"), expr("-0"), expr("0.0")]) {
+    assertThrows(
+      () => cmp("a", "1").then("x").elseIf(cmp("b", "2")).then(value),
+      Error,
+      "A ternary value must not be falsy",
+    );
+  }
 });
 
 Deno.test("ternary allows falsy else values and dynamic then values", () => {
@@ -1420,10 +1448,37 @@ Deno.test("ternary allows falsy else values and dynamic then values", () => {
     cmp("a", "1").then(true).else(false).expression.endsWith("false"),
     true,
   );
-  // a dynamic value can't be checked, so it is allowed through
+  assertEquals(
+    cmp("a", "1").then("x").else(expr("null")).expression,
+    "a == '1' && 'x' || null",
+  );
+  // truthy literals and dynamic values are allowed
   assertEquals(
     cmp("a", "1").then(expr("matrix.value")).else("x").expression,
     "a == '1' && matrix.value || 'x'",
+  );
+  for (
+    const truthy of [
+      "1",
+      "0.1",
+      "0x1",
+      "Infinity",
+      "'0'",
+      "'false'",
+      "'null'",
+      "' '",
+      "",
+      "   ",
+    ]
+  ) {
+    assertEquals(
+      cmp("a", "1").then(expr(truthy)).else("x").expression,
+      `a == '1' && ${truthy} || 'x'`,
+    );
+  }
+  assertEquals(
+    cmp("a", "1").then(expr("false || 'y'")).else("x").expression,
+    "a == '1' && (false || 'y') || 'x'",
   );
 });
 
