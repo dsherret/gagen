@@ -35,15 +35,6 @@ import {
   unwrapSteps,
 } from "./step.ts";
 
-interface CommonJobFields {
-  name?: string | ExpressionValue;
-  needs?: Job[];
-  if?: ConditionLike;
-  permissions?: Permissions;
-  concurrency?: { group: string; cancelInProgress?: boolean | string };
-  continueOnError?: boolean | string;
-}
-
 /** A Docker container used as a job `container` or as a job service. */
 export interface ServiceContainer {
   image: string;
@@ -67,7 +58,13 @@ export interface JobDefaults {
 }
 
 /** Configuration shared by every job that runs its own steps. */
-export interface StepsJobConfig extends CommonJobFields {
+export interface StepsJobConfig {
+  name?: string | ExpressionValue;
+  needs?: Job[];
+  if?: ConditionLike;
+  permissions?: Permissions;
+  concurrency?: { group: string; cancelInProgress?: boolean | string };
+  continueOnError?: boolean | string;
   runsOn: RunsOn;
   strategy?: {
     matrix?: unknown;
@@ -86,7 +83,13 @@ export interface StepsJobConfig extends CommonJobFields {
 }
 
 /** Configuration for a job that calls a reusable workflow. */
-export interface ReusableJobConfig extends CommonJobFields {
+export interface ReusableJobConfig {
+  name?: string | ExpressionValue;
+  needs?: Job[];
+  if?: ConditionLike;
+  permissions?: Permissions;
+  concurrency?: { group: string; cancelInProgress?: boolean | string };
+  continueOnError?: boolean | string;
   uses: string;
   with?: Record<string, ConfigValue>;
   secrets?: "inherit" | Record<string, ConfigValue>;

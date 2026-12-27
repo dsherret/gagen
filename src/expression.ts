@@ -1069,7 +1069,7 @@ export class ThenBuilder {
   readonly #sources: Set<ExpressionSource>;
 
   constructor(
-    branches: TernaryBranch[],
+    branches: { condition: Condition; value: TernaryValue }[],
     sources: ReadonlySet<ExpressionSource>,
   ) {
     this.#branches = branches;
@@ -1119,7 +1119,7 @@ export class ElseIfBuilder {
   readonly #condition: Condition;
 
   constructor(
-    branches: TernaryBranch[],
+    branches: { condition: Condition; value: TernaryValue }[],
     sources: ReadonlySet<ExpressionSource>,
     condition: Condition,
   ) {
