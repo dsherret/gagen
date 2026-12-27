@@ -4991,18 +4991,16 @@ function coversCondition(
     containsStatusCheck(merged);
   const needHasStatus = containsStatusCheck(need);
   if (needHasStatus && !mergedHasStatus) return false;
-  if (
-    rawMerged.toExpression() === "always()" ||
-    merged.toExpression() === "always()"
-  ) {
-    return true;
-  }
   if (isAlwaysTrue(rawMerged) || isAlwaysTrue(merged)) return !needHasStatus;
-  if (isAlwaysTrue(need)) return false;
 
   // retain both unexpanded (factored) and expanded branches so expanding
   // `forwarded` can only strengthen coverage and never regress when a narrower
-  // `need` overflows `expandOrBranches`'s branch cap
+  // `need` overflows `expandOrBranches`'s branch cap; strip tautology conjuncts
+  // (`"always()"`, `"true"`, or an OR containing one) from cover terms.
+  const isTautologyConjunct = (term: Condition): boolean =>
+    term[internal.flattenOr]().some(
+      (b) => isAlwaysTrue(b) || b.toExpression() === "always()",
+    );
   const coverEntries: { terms: Set<string>; hasStatus: boolean }[] = [];
   const seenCoverExprs = new Set<string>();
   const addCover = (cond: Condition) => {
@@ -5010,8 +5008,14 @@ function coversCondition(
     const expr = cond.toExpression();
     if (seenCoverExprs.has(expr)) return;
     seenCoverExprs.add(expr);
+    const terms = new Set<string>();
+    for (const child of cond[internal.flattenAnd]()) {
+      if (!isTautologyConjunct(child)) {
+        terms.add(child.toExpression());
+      }
+    }
     coverEntries.push({
-      terms: new Set(cond[internal.getAndTerms]()),
+      terms,
       hasStatus: containsStatusCheck(cond),
     });
   };
@@ -5024,12 +5028,71 @@ function coversCondition(
     addCover(deduplicateAndTerms(c));
   }
 
+  // mirror `applyAbsorption` (including OR-cover subsumption when a status
+  // branch stays unexpanded under the branch cap): a non-status-check branch
+  // only covers a status-check need when `merged` has an unabsorbed
+  // status-check branch
+  let hasUnabsorbedStatusCover = false;
+  if (mergedHasStatus) {
+    const mergedExpanded = expandOrBranches(merged)
+      .map(deduplicateAndTerms)
+      .filter((c) => !isAlwaysFalse(c));
+    const nonStatusTerms: Set<string>[] = [];
+    const statusConds: Condition[] = [];
+    for (const c of mergedExpanded) {
+      if (containsStatusCheck(c)) statusConds.push(c);
+      else nonStatusTerms.push(new Set(c[internal.getAndTerms]()));
+    }
+    const isSubsumedByNonStatus = (cond: Condition): boolean => {
+      const rawTerms = new Set(cond[internal.getAndTerms]());
+      if (nonStatusTerms.some((uTerms) => isSubsetOf(uTerms, rawTerms))) {
+        return true;
+      }
+      const children = cond[internal.flattenAnd]();
+      for (const disjunct of children) {
+        const disjunctBranches = disjunct[internal.flattenOr]();
+        if (disjunctBranches.length <= 1) continue;
+        const disjunctExpr = disjunct.toExpression();
+        let allSubCovered = true;
+        for (const sub of disjunctBranches) {
+          const subTerms = new Set<string>();
+          for (const t of rawTerms) {
+            if (t !== disjunctExpr) subTerms.add(t);
+          }
+          for (const t of sub[internal.getAndTerms]()) subTerms.add(t);
+          if (!nonStatusTerms.some((uTerms) => isSubsetOf(uTerms, subTerms))) {
+            allSubCovered = false;
+            break;
+          }
+        }
+        if (allSubCovered) return true;
+      }
+      return false;
+    };
+    hasUnabsorbedStatusCover = statusConds.some((c) =>
+      !isSubsumedByNonStatus(c)
+    );
+  }
+
+  if (
+    coverEntries.some(
+      (cover) =>
+        cover.terms.size === 0 &&
+        (!needHasStatus || hasUnabsorbedStatusCover || cover.hasStatus),
+    )
+  ) {
+    return true;
+  }
+  if (isAlwaysTrue(need)) return false;
+
   const termsCovered = (
     nbTerms: Set<string>,
     requireStatus: boolean,
   ): boolean =>
-    coverEntries.some((cover) =>
-      (!requireStatus || cover.hasStatus) && isSubsetOf(cover.terms, nbTerms)
+    coverEntries.some(
+      (cover) =>
+        (!requireStatus || hasUnabsorbedStatusCover || cover.hasStatus) &&
+        isSubsetOf(cover.terms, nbTerms),
     );
 
   const isBranchCovered = (rawNb: Condition): boolean => {
@@ -5066,6 +5129,7 @@ function coversCondition(
     return false;
   };
 
+  if (need[internal.flattenOr]().every(isBranchCovered)) return true;
   for (const nb of expandOrBranches(need)) {
     if (!isBranchCovered(nb)) return false;
   }
