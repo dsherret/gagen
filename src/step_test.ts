@@ -8129,4 +8129,151 @@ jobs:
       true,
     );
   }
+
+  // 13. resurrected and Phase-2-activated StepRef cycles throw instead of
+  //     widening cycle ancestors or dropping stalled cycle edges
+  {
+    // 3-step mixed dependsOn + condition-source cycle C -> A -> B -> C (both orders)
+    const b = step({ id: "cb", name: "CB", run: "b", outputs: ["b"] });
+    const c = step({ id: "cc", name: "CC", run: "c" });
+    const bRef = step.dependsOn(c)(b);
+    const a = step({
+      id: "ca",
+      name: "CA",
+      if: x.or(bRef.outputs.b.equals("1")),
+      run: "a",
+      outputs: ["a"],
+    });
+    for (
+      const list of [
+        [step.if(x)(a), step.if(y.and(a.outputs.a.equals("1")))(c)],
+        [step.if(y.and(a.outputs.a.equals("1")))(c), step.if(x)(a)],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // multi-hop resurrected StepRef.dependencies cycle C -> A -> B -> M -> C
+    // (direct leaf dep, multi-child composite dep, and composite whose children
+    // all hit shouldSkipWiden)
+    const m = step({ id: "cm", name: "CM", run: "m" });
+    const m2 = step({ id: "cm2", name: "CM2", run: "m2" });
+    const c2 = step({ id: "cc2", name: "CC2", run: "c2" });
+    for (
+      const [bMultiRef, extraSteps] of [
+        [step.dependsOn(m.dependsOn(c))(b), []],
+        [step.dependsOn(step.dependsOn(c)(m, m2))(b), []],
+        [step.dependsOn(step.dependsOn(m)(c, c2))(b), [c2]],
+      ] as const
+    ) {
+      const aMulti = step({
+        id: "ca_multi",
+        name: "CAMulti",
+        if: x.or(bMultiRef.outputs.b.equals("1")),
+        run: "a",
+        outputs: ["a"],
+      });
+      assertThrows(
+        () =>
+          stepsYaml([
+            step.if(x)(aMulti),
+            step.if(y.and(aMulti.outputs.a.equals("1")))(c),
+            ...extraSteps.map((s) =>
+              step.if(y.and(aMulti.outputs.a.equals("1")))(s)
+            ),
+          ]),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // 6-step chained resurrected StepRef cycle E -> D -> C -> M -> A -> B -> E
+    const w = expr("matrix.w").equals("1");
+    const cb6 = step({ id: "cb6", name: "CB6", run: "b", outputs: ["b"] });
+    const cc6 = step({ id: "cc6", name: "CC6", run: "c", outputs: ["c"] });
+    const cm6 = step({ id: "cm6", name: "CM6", run: "m" });
+    const ce6 = step({ id: "ce6", name: "CE6", run: "e" });
+    const bRef6 = step.dependsOn(ce6)(cb6);
+    const ca6 = step({
+      id: "ca6",
+      name: "CA6",
+      if: x.or(bRef6.outputs.b.equals("1")),
+      run: "a",
+    });
+    const cRef6 = step.dependsOn(cm6.dependsOn(ca6))(cc6);
+    const cd6 = step({
+      id: "cd6",
+      name: "CD6",
+      if: w.or(cRef6.outputs.c.equals("1")),
+      run: "d",
+      outputs: ["d"],
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x)(ca6),
+          step.if(w)(cd6),
+          step.if(y.and(cd6.outputs.d.equals("1")))(ce6),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    // stalled 4-step cycle D -> G -> A -> B -> D where Phase-2 widening from G
+    // resurrects refB on A (both StepRef.dependsOn and un-entered StepRef.if)
+    const z = expr("matrix.z").equals("1");
+    const q = expr("matrix.q").equals("1");
+    const failure = conditions.status.failure();
+
+    const d1 = step({ id: "sd1", name: "SD1", run: "d", outputs: ["d"] });
+    const b1 = step({ id: "sb1", name: "SB1", run: "b", outputs: ["b"] });
+    const refB1 = step.dependsOn(d1)(b1);
+    const a1 = step({ id: "sa1", name: "SA1", run: "a", outputs: ["a"] });
+    const g1 = step({
+      id: "sg1",
+      name: "SG1",
+      if: y.and(a1.outputs.a.equals("1")),
+      run: "g",
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.dependsOn(g1)(d1),
+          g1,
+          step.if(x.and(z)).dependsOn(b1)(a1),
+          step.if(x.and(z).and(failure).and(refB1.outputs.b.equals("1")))(a1),
+          step.if(y.and(failure))(a1),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    const d2 = step({ id: "sd2", name: "SD2", run: "d", outputs: ["d"] });
+    const b2 = step({ id: "sb2", name: "SB2", run: "b", outputs: ["b"] });
+    const refB2 = step.if(d2.outputs.d.equals("1"))(b2);
+    const a2 = step({ id: "sa2", name: "SA2", run: "a", outputs: ["a"] });
+    const g2 = step({
+      id: "sg2",
+      name: "SG2",
+      if: y.and(a2.outputs.a.equals("1")),
+      run: "g",
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.dependsOn(g2)(d2),
+          g2,
+          step.if(x.and(z))(a2),
+          step.if(q.and(b2.outputs.b.equals("1")))(a2),
+          step.if(x.and(z).and(failure).and(refB2.outputs.b.equals("1")))(a2),
+          step.if(y.and(failure))(a2),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
 });
