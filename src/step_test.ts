@@ -6968,3 +6968,188 @@ Deno.test("stale pinned edges from earlier passes are unpinned once upstream wid
     );
   }
 });
+
+Deno.test("mutually-resurrected edges in a source SCC resolve without phantom cycles", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const ok = conditions.status.success();
+  const notOk = ok.not();
+
+  // 1. two live chains (A -> B and D -> C) separated by two absorbed edges
+  //    (B -> D and C -> A) resolve to the unique acyclic order in every input order
+  {
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const C = step({ id: "c", name: "C", run: "c", outputs: ["c"] });
+    const D = step({ id: "d", name: "D", run: "d", outputs: ["d"] });
+
+    const aItems = [step.if(x.and(notOk).and(B.outputs.b.equals("1")))(A)];
+    const bItems = [
+      step.if(x.and(ok))(B),
+      step.if(x.and(ok).and(D.outputs.d.equals("1")))(B),
+    ];
+    const cItems = [
+      step.if(w.and(ok))(C),
+      step.if(w.and(ok).and(A.outputs.a.equals("1")))(C),
+      step.if(x.and(notOk))(C),
+    ];
+    const dItems = [step.if(w.and(notOk).and(C.outputs.c.equals("1")))(D)];
+
+    for (
+      const steps of [
+        [...aItems, ...bItems, ...cItems, ...dItems],
+        [...aItems, ...cItems, ...bItems, ...dItems],
+        [...dItems, ...cItems, ...bItems, ...aItems],
+        [...bItems, ...dItems, ...aItems, ...cItems],
+      ]
+    ) {
+      const out = stepsYaml(steps);
+      assertStringIncludes(
+        out,
+        `- name: A\n        id: a\n        if: (always() && matrix.w == '1') || (matrix.w == '1' && success()) || (matrix.x == '1' && !success())`,
+      );
+      assertStringIncludes(
+        out,
+        `- name: B\n        id: b\n        if: matrix.x == '1' && success()`,
+      );
+      assertEquals(out.includes("steps.b.outputs.b"), false);
+      assertEquals(out.includes("steps.d.outputs.d"), false);
+      assertEquals(
+        out.indexOf("- name: A\n") < out.indexOf("- name: C\n") &&
+          out.indexOf("- name: C\n") < out.indexOf("- name: D\n"),
+        true,
+      );
+    }
+  }
+
+  // 2. re-activated dropped edge B -> D firing before D is processed still
+  //    resolves via dropped-cycle candidate branching
+  {
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const C = step({ id: "c", name: "C", run: "c", outputs: ["c"] });
+    const D = step({ id: "d", name: "D", run: "d", outputs: ["d"] });
+    const D0 = step({
+      id: "d0",
+      name: "D0",
+      if: y.and(D.outputs.d.equals("1")),
+      run: "d0",
+      outputs: ["d0"],
+    });
+
+    const out = stepsYaml([
+      step.if(x.and(notOk).and(B.outputs.b.equals("1")))(A),
+      D0,
+      step.if(x.and(ok))(B),
+      step.if(x.and(ok).and(D.outputs.d.equals("1")))(B),
+      step.if(x.and(ok).and(D0.outputs.d0.equals("1")))(B),
+      step.if(w.and(ok))(C),
+      step.if(w.and(ok).and(A.outputs.a.equals("1")))(C),
+      step.if(x.and(notOk))(C),
+      step.if(w.and(notOk).and(C.outputs.c.equals("1")))(D),
+    ]);
+    assertStringIncludes(
+      out,
+      `- name: B\n        id: b\n        if: matrix.x == '1' && success()`,
+    );
+    assertEquals(out.includes("steps.b.outputs.b"), false);
+    assertEquals(out.includes("steps.d0.outputs.d0"), false);
+    assertEquals(
+      out.indexOf("- name: A\n") < out.indexOf("- name: C\n") &&
+        out.indexOf("- name: C\n") < out.indexOf("- name: D\n") &&
+        out.indexOf("- name: D\n") < out.indexOf("- name: D0\n"),
+      true,
+    );
+  }
+
+  // 3. genuine 4-cycle counterpart (without x && !success() on C to absorb A -> B)
+  //    throws Cycle detected in both input orders
+  {
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const C = step({ id: "c", name: "C", run: "c", outputs: ["c"] });
+    const D = step({ id: "d", name: "D", run: "d", outputs: ["d"] });
+
+    const aItems = [step.if(x.and(notOk).and(B.outputs.b.equals("1")))(A)];
+    const bItems = [
+      step.if(x.and(ok))(B),
+      step.if(x.and(ok).and(D.outputs.d.equals("1")))(B),
+    ];
+    const cItems = [
+      step.if(w.and(ok))(C),
+      step.if(w.and(ok).and(A.outputs.a.equals("1")))(C),
+    ];
+    const dItems = [step.if(w.and(notOk).and(C.outputs.c.equals("1")))(D)];
+
+    for (
+      const steps of [
+        [...aItems, ...bItems, ...cItems, ...dItems],
+        [...aItems, ...cItems, ...bItems, ...dItems],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(steps),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 4. phantom non-cycle resurrection into an un-entered chain (B -> E -> F -> C)
+  //    still falls back to dropped-cycle candidates (C -> A) instead of throwing
+  {
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const C = step({ id: "c", name: "C", run: "c", outputs: ["c"] });
+    const D = step({ id: "d", name: "D", run: "d", outputs: ["d"] });
+    const D0 = step({
+      id: "d0",
+      name: "D0",
+      if: y.and(D.outputs.d.equals("1")),
+      run: "d0",
+      outputs: ["d0"],
+    });
+    const F = step({
+      id: "f",
+      name: "F",
+      if: C.outputs.c.equals("1"),
+      run: "f",
+      outputs: ["f"],
+    });
+    const E = step({
+      id: "e",
+      name: "E",
+      if: F.outputs.f.equals("1"),
+      run: "e",
+      outputs: ["e"],
+    });
+
+    const out = stepsYaml([
+      step.if(x.and(notOk).and(B.outputs.b.equals("1")))(A),
+      step.if(w.and(ok))(C),
+      step.if(w.and(ok).and(A.outputs.a.equals("1")))(C),
+      step.if(x.and(notOk))(C),
+      D0,
+      step.if(x.and(ok))(B),
+      step.if(x.and(ok).and(E.outputs.e.equals("1")))(B),
+      step.if(x.and(ok).and(D.outputs.d.equals("1")))(B),
+      step.if(x.and(ok).and(D0.outputs.d0.equals("1")))(B),
+      step.if(w.and(notOk).and(C.outputs.c.equals("1")))(D),
+    ]);
+    assertStringIncludes(
+      out,
+      `- name: B\n        id: b\n        if: matrix.x == '1' && success()`,
+    );
+    assertEquals(out.includes("- name: E\n"), false);
+    assertEquals(out.includes("- name: F\n"), false);
+    assertEquals(out.includes("steps.b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: A\n") < out.indexOf("- name: C\n") &&
+        out.indexOf("- name: C\n") < out.indexOf("- name: D\n") &&
+        out.indexOf("- name: D\n") < out.indexOf("- name: D0\n"),
+      true,
+    );
+  }
+});

@@ -681,6 +681,11 @@ function flattenDep(
   }
 }
 
+interface StepEdge {
+  from: Step<string>;
+  to: Step<string>;
+}
+
 /**
  * Adds condition-source steps as deps in the graph and propagates each
  * consumer's propagatable condition (including status checks) to those source
@@ -690,10 +695,11 @@ function flattenDep(
  * so each step receives its complete widened context before deciding which
  * condition sources remain live and what condition to propagate downward.
  * Inactive candidate edges inside source SCCs are dropped to break false
- * cycles; if widening later resurrects a dropped edge into an already-processed
- * target without closing a live cycle, that edge is pinned and the pass
- * replays from the base graph. Any genuine cycle has its live condition-source
- * edges registered directly so the topological sort reports it deterministically.
+ * cycles; if widening later resurrects dropped edges into already-processed
+ * targets, the pass replays from the base graph with pinned edges (branching
+ * across mutually-conflicting candidate edges in the same SCC when needed).
+ * Any genuine cycle has its live condition-source edges registered directly so
+ * the topological sort reports it deterministically.
  */
 function addConditionSourceDeps(
   graph: Map<Step<string>, GraphEntry>,
@@ -703,7 +709,6 @@ function addConditionSourceDeps(
   for (const [step, entry] of baseSnapshot) {
     initialDepsMap.set(step, entry.deps);
   }
-  const pinnedEdges = new Map<Step<string>, Set<Step<string>>>();
   const stepIds = new Map<Step<string>, number>();
   const getStepId = (step: Step<string>): number => {
     let id = stepIds.get(step);
@@ -713,9 +718,11 @@ function addConditionSourceDeps(
     }
     return id;
   };
-  const pinStateKey = (): string => {
+  const pinStateKey = (
+    pins: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  ): string => {
     const pairs: string[] = [];
-    for (const [from, tos] of pinnedEdges) {
+    for (const [from, tos] of pins) {
       const fromId = getStepId(from);
       for (const to of tos) {
         pairs.push(`${fromId}:${getStepId(to)}`);
@@ -724,70 +731,222 @@ function addConditionSourceDeps(
     pairs.sort();
     return pairs.join(",");
   };
-  const seenPinStates = new Set<string>([""]);
 
-  while (true) {
-    const { resurrected, unpinned } = runConditionSourceDeps(
-      graph,
-      initialDepsMap,
-      pinnedEdges,
-    );
+  const stack: Map<Step<string>, Set<Step<string>>>[] = [new Map()];
+  const seenPinStates = new Set<string>([""]);
+  const pushPinState = (
+    pins: Map<Step<string>, Set<Step<string>>>,
+  ): boolean => {
+    const key = pinStateKey(pins);
+    if (seenPinStates.has(key)) return false;
+    seenPinStates.add(key);
+    stack.push(pins);
+    return true;
+  };
+
+  const maxPasses = Math.max(64, baseSnapshot.size * 16);
+  let passes = 0;
+  let fallbackCycleGraph: Map<Step<string>, GraphEntry> | undefined;
+
+  while (stack.length > 0 && passes < maxPasses) {
+    const currentPins = stack.pop()!;
+    if (passes > 0) {
+      restoreGraph(graph, baseSnapshot);
+    }
+    passes++;
+
+    const {
+      resurrected,
+      unpinned,
+      stalledSteps,
+      droppedEdges,
+      taintedSteps,
+      baseCandidateAdj,
+    } = runConditionSourceDeps(graph, initialDepsMap, currentPins);
+
     const stillLive = resurrected.filter(({ from, to }) => {
       const entry = graph.get(from);
       return entry != null && liveCondSources(from, entry).has(to);
     });
-    if (stillLive.length === 0) break;
+    if (stillLive.length === 0 && stalledSteps.length === 0) return;
 
-    const nonCycleResurrected = stillLive.filter(({ from, to }) =>
-      !canReachViaLiveDeps(to, from, graph, initialDepsMap)
-    );
-    if (nonCycleResurrected.length === 0) {
-      // every resurrected edge closes a live cycle; flush live condition
-      // sources onto graph.deps so topoSort reports the full cycle cleanly
+    if (stillLive.length === 0) {
+      fallbackCycleGraph ??= cloneGraph(graph);
+      continue;
+    }
+
+    const excludedForHardCheck = new Map<Step<string>, Set<Step<string>>>();
+    for (const [from, tos] of droppedEdges) {
+      excludedForHardCheck.set(from, new Set(tos));
+    }
+    for (const edge of stillLive) {
+      addPin(excludedForHardCheck, edge);
+    }
+
+    const nonCycleResurrected: StepEdge[] = [];
+    const droppedCycleResurrected: StepEdge[] = [];
+    const hardCycleResurrected: StepEdge[] = [];
+    for (const edge of stillLive) {
+      if (!canReachViaLiveDeps(edge.to, edge.from, graph, initialDepsMap)) {
+        nonCycleResurrected.push(edge);
+      } else if (
+        !canReachViaLiveDeps(
+          edge.to,
+          edge.from,
+          graph,
+          initialDepsMap,
+          excludedForHardCheck,
+        )
+      ) {
+        droppedCycleResurrected.push(edge);
+      } else {
+        hardCycleResurrected.push(edge);
+      }
+    }
+
+    const hasActionable = nonCycleResurrected.length > 0 ||
+      droppedCycleResurrected.length > 0;
+    if (!hasActionable) {
       flushLiveCondSourceDeps(graph);
-      break;
+      fallbackCycleGraph ??= cloneGraph(graph);
+      continue;
+    }
+
+    if (hardCycleResurrected.length > 0 || stalledSteps.length > 0) {
+      const seeds: Step<string>[] = [
+        ...nonCycleResurrected.map((e) => e.to),
+        ...droppedCycleResurrected.map((e) => e.to),
+      ];
+      for (const e of unpinned) {
+        seeds.push(e.from, e.to);
+      }
+      const reachableFromActionable = reachableFromMany(
+        seeds,
+        baseCandidateAdj,
+      );
+      const hasUnreachableBlocker = hardCycleResurrected.some((h) =>
+        !reachableFromActionable.has(h.from)
+      ) ||
+        stalledSteps.some((s) =>
+          !reachableFromActionable.has(s)
+        );
+      if (hasUnreachableBlocker) {
+        flushLiveCondSourceDeps(graph);
+        fallbackCycleGraph ??= cloneGraph(graph);
+        continue;
+      }
     }
 
     // drop stale pins discovered in this pass before pinning newly resurrected
     // upstream-most edges (leaving downstream tentative edges for later passes
     // once upstream widening has settled)
-    for (const { from, to } of unpinned) {
-      const pinned = pinnedEdges.get(from);
-      if (pinned) {
-        pinned.delete(to);
-        if (pinned.size === 0) pinnedEdges.delete(from);
+    const baseNextPins = clonePinMap(currentPins);
+    for (const edge of unpinned) {
+      removePin(baseNextPins, edge);
+    }
+
+    const nextStates: Map<Step<string>, Set<Step<string>>>[] = [];
+    if (nonCycleResurrected.length > 0) {
+      const untainted = nonCycleResurrected.filter((e) =>
+        !taintedSteps.has(e.from)
+      );
+      const pool = untainted.length > 0 ? untainted : nonCycleResurrected;
+      const upstream = pool.filter((edge, i) =>
+        !pool.some((other, j) =>
+          i !== j &&
+          canReachViaLiveDeps(other.to, edge.from, graph, initialDepsMap) &&
+          !canReachInAdj(edge.to, other.from, baseCandidateAdj)
+        )
+      );
+      const chosen = upstream.length > 0 ? upstream : pool;
+      const groups = groupEdgesByCandidateScc(chosen, baseCandidateAdj);
+      const multiGroups = groups.filter((g) => g.length > 1);
+
+      if (multiGroups.length === 0) {
+        const primary = clonePinMap(baseNextPins);
+        for (const edge of chosen) addPin(primary, edge);
+        nextStates.push(primary);
+        if (chosen.length > 1) {
+          for (const edge of chosen) {
+            const single = clonePinMap(baseNextPins);
+            addPin(single, edge);
+            nextStates.push(single);
+          }
+        }
+      } else {
+        const upstreamGroup = pickUpstreamSccGroup(groups, baseCandidateAdj);
+        for (const edge of upstreamGroup) {
+          const branch = clonePinMap(baseNextPins);
+          addPin(branch, edge);
+          nextStates.push(branch);
+        }
+        // if upstreamGroup was a singleton, also include the upstream-most
+        // conflicting SCC group as fallback branches in case that singleton is
+        // phantom
+        if (upstreamGroup.length === 1) {
+          const conflictGroup = pickUpstreamSccGroup(
+            multiGroups,
+            baseCandidateAdj,
+          );
+          for (const edge of conflictGroup) {
+            const branch = clonePinMap(baseNextPins);
+            addPin(branch, edge);
+            nextStates.push(branch);
+          }
+        }
+      }
+
+      if (
+        untainted.length > 0 && untainted.length < nonCycleResurrected.length
+      ) {
+        for (const edge of nonCycleResurrected) {
+          if (!taintedSteps.has(edge.from)) continue;
+          const fallback = clonePinMap(baseNextPins);
+          addPin(fallback, edge);
+          nextStates.push(fallback);
+        }
       }
     }
-    const upstreamResurrected = nonCycleResurrected.filter((edge, i) =>
-      !nonCycleResurrected.some((other, j) =>
-        i !== j &&
-        canReachViaLiveDeps(other.to, edge.from, graph, initialDepsMap)
-      )
+
+    if (droppedCycleResurrected.length > 0) {
+      const groups = groupEdgesByCandidateScc(
+        droppedCycleResurrected,
+        baseCandidateAdj,
+      );
+      const targetGroup = pickUpstreamSccGroup(groups, baseCandidateAdj);
+      const ordered = [
+        ...targetGroup.filter((e) => !taintedSteps.has(e.from)),
+        ...targetGroup.filter((e) => taintedSteps.has(e.from)),
+      ];
+      for (const edge of ordered) {
+        const branch = clonePinMap(baseNextPins);
+        addPin(branch, edge);
+        nextStates.push(branch);
+      }
+    }
+
+    let pushedAny = false;
+    for (let i = nextStates.length - 1; i >= 0; i--) {
+      if (pushPinState(nextStates[i])) pushedAny = true;
+    }
+    if (!pushedAny) {
+      if (
+        droppedCycleResurrected.length > 0 ||
+        hardCycleResurrected.length > 0 ||
+        stalledSteps.length > 0
+      ) {
+        flushLiveCondSourceDeps(graph);
+        fallbackCycleGraph ??= cloneGraph(graph);
+      }
+    }
+  }
+
+  if (fallbackCycleGraph) {
+    restoreGraph(graph, fallbackCycleGraph);
+  } else {
+    throw new Error(
+      "Cycle detected in step ordering: condition dependencies failed to converge.",
     );
-    const toPin = upstreamResurrected.length > 0
-      ? upstreamResurrected
-      : nonCycleResurrected;
-
-    for (const { from, to } of toPin) {
-      let pinned = pinnedEdges.get(from);
-      if (!pinned) {
-        pinned = new Set<Step<string>>();
-        pinnedEdges.set(from, pinned);
-      }
-      pinned.add(to);
-    }
-
-    const stateKey = pinStateKey();
-    if (seenPinStates.has(stateKey)) {
-      flushLiveCondSourceDeps(graph);
-      break;
-    }
-    seenPinStates.add(stateKey);
-
-    graph.clear();
-    for (const [s, e] of cloneGraph(baseSnapshot)) {
-      graph.set(s, e);
-    }
   }
 }
 
@@ -796,23 +955,36 @@ function runConditionSourceDeps(
   initialDepsMap: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
   pinnedEdges: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
 ): {
-  resurrected: { from: Step<string>; to: Step<string> }[];
-  unpinned: { from: Step<string>; to: Step<string> }[];
+  resurrected: StepEdge[];
+  unpinned: StepEdge[];
+  stalledSteps: Step<string>[];
+  droppedEdges: Map<Step<string>, Set<Step<string>>>;
+  taintedSteps: Set<Step<string>>;
+  baseCandidateAdj: Map<Step<string>, Set<Step<string>>>;
 } {
-  const activePins = new Map<Step<string>, Set<Step<string>>>();
-  for (const [from, tos] of pinnedEdges) {
-    if (tos.size > 0) activePins.set(from, new Set(tos));
-  }
-  const unpinned: { from: Step<string>; to: Step<string> }[] = [];
+  const activePins = clonePinMap(pinnedEdges);
+  const unpinned: StepEdge[] = [];
+  const droppedEdges = new Map<Step<string>, Set<Step<string>>>();
   const candidateSteps = new Set<Step<string>>(graph.keys());
   const discoverQueue = [...graph.keys()];
   const candCondTargets = new Map<Step<string>, Set<Step<string>>>();
   const upstreamCount = new Map<Step<string>, number>();
-  const resurrected: { from: Step<string>; to: Step<string> }[] = [];
+  const resurrected: StepEdge[] = [];
+  const firedCondEdges: StepEdge[] = [];
+  const widenedAdj = new Map<Step<string>, Set<Step<string>>>();
   const processedAdj = new Map<Step<string>, Set<Step<string>>>();
   for (const [step, deps] of initialDepsMap) {
     if (deps.size > 0) processedAdj.set(step, new Set(deps));
   }
+
+  const recordWidened = (from: Step<string>, to: Step<string>) => {
+    let targets = widenedAdj.get(from);
+    if (!targets) {
+      targets = new Set<Step<string>>();
+      widenedAdj.set(from, targets);
+    }
+    targets.add(to);
+  };
 
   for (const s of candidateSteps) {
     upstreamCount.set(s, 0);
@@ -850,6 +1022,7 @@ function runConditionSourceDeps(
     }
   }
 
+  const baseCandidateAdj = new Map<Step<string>, Set<Step<string>>>();
   for (let i = 0; i < discoverQueue.length; i++) {
     const step = discoverQueue[i];
     const entry = graph.get(step);
@@ -864,6 +1037,7 @@ function runConditionSourceDeps(
     if (entry) {
       for (const dep of entry.deps) allTargets.add(dep);
     }
+    if (allTargets.size > 0) baseCandidateAdj.set(step, allTargets);
     for (const target of allTargets) {
       ensureCandidate(target);
       upstreamCount.set(target, upstreamCount.get(target)! + 1);
@@ -939,14 +1113,22 @@ function runConditionSourceDeps(
                 resurrected.push({ from: step, to: srcStep });
               }
               // skip widening an already-processed step that can already reach
-              // this step so cycle self-widening cannot erase the return edge
+              // this step via causal widening edges so cycle self-widening
+              // cannot erase the return edge
               if (
                 isProcessed &&
                 reachableInAdjacency(srcStep, processedAdj).has(step)
               ) {
                 continue;
               }
-              adj.add(srcStep);
+              if (!isProcessed) {
+                // only unprocessed targets can propagate widening onward
+                adj.add(srcStep);
+                if (!initialDepsMap.get(step)?.has(srcStep)) {
+                  firedCondEdges.push({ from: step, to: srcStep });
+                }
+                recordWidened(step, srcStep);
+              }
               applyToTarget(srcStep, depContext);
             }
           }
@@ -968,12 +1150,22 @@ function runConditionSourceDeps(
                 cfgIf,
               );
               if (edgeConds == null) {
-                if (baseCtx != null) applyToTarget(dep, toCondition(baseCtx));
+                if (baseCtx != null) {
+                  const cond = toCondition(baseCtx);
+                  if (!isDeadCondition(cond)) {
+                    applyToTarget(dep, cond);
+                    recordWidened(step, dep);
+                  }
+                }
               } else {
                 for (const edgeCond of edgeConds) {
                   const childCtx = combineAndConditions(baseCtx, edgeCond);
                   if (childCtx != null) {
-                    applyToTarget(dep, toCondition(childCtx));
+                    const cond = toCondition(childCtx);
+                    if (!isDeadCondition(cond)) {
+                      applyToTarget(dep, cond);
+                      recordWidened(step, dep);
+                    }
                   }
                 }
               }
@@ -1076,6 +1268,7 @@ function runConditionSourceDeps(
       for (const dep of [...prevCondTargets]) {
         if (!live.has(dep) && info.rev.has(dep) && !pinned?.has(dep)) {
           prevCondTargets.delete(dep);
+          addPin(droppedEdges, { from: step, to: dep });
           if (!entry?.deps.has(dep)) {
             decrementUpstream(dep);
           }
@@ -1120,6 +1313,7 @@ function runConditionSourceDeps(
           if (pinned.size === 0) activePins.delete(step);
           unpinned.push({ from: step, to: dep });
           prevCondTargets.delete(dep);
+          addPin(droppedEdges, { from: step, to: dep });
           if (!entry?.deps.has(dep)) {
             decrementUpstream(dep);
           }
@@ -1141,6 +1335,7 @@ function runConditionSourceDeps(
       cycleQueued.add(step);
     }
   }
+  const stalledSteps = [...cycleQueue];
   const cycleForwarded = cycleQueue.length > 0
     ? forwardPendingDependsOn(cycleQueued, graph, propagatedToNode)
     : undefined;
@@ -1162,7 +1357,39 @@ function runConditionSourceDeps(
       }
     }
   }
-  return { resurrected, unpinned };
+
+  // steps widened along a condition-source edge that later became dead in this
+  // pass carry stale widening, so any resurrection from them may be phantom
+  const taintedSteps = new Set<Step<string>>();
+  const taintQueue: Step<string>[] = [];
+  for (const { from, to } of firedCondEdges) {
+    const entry = graph.get(from);
+    if (!entry || !liveCondSources(from, entry).has(to)) {
+      if (!taintedSteps.has(to)) {
+        taintedSteps.add(to);
+        taintQueue.push(to);
+      }
+    }
+  }
+  for (let i = 0; i < taintQueue.length; i++) {
+    const nexts = widenedAdj.get(taintQueue[i]);
+    if (!nexts) continue;
+    for (const next of nexts) {
+      if (!taintedSteps.has(next)) {
+        taintedSteps.add(next);
+        taintQueue.push(next);
+      }
+    }
+  }
+
+  return {
+    resurrected,
+    unpinned,
+    stalledSteps,
+    droppedEdges,
+    taintedSteps,
+    baseCandidateAdj,
+  };
 }
 
 function potentialCondSources(
@@ -1675,11 +1902,138 @@ function cloneGraph(
   return copy;
 }
 
+function restoreGraph(
+  target: Map<Step<string>, GraphEntry>,
+  snapshot: Map<Step<string>, GraphEntry>,
+): void {
+  target.clear();
+  for (const [s, e] of cloneGraph(snapshot)) {
+    target.set(s, e);
+  }
+}
+
+function clonePinMap(
+  pins: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): Map<Step<string>, Set<Step<string>>> {
+  const copy = new Map<Step<string>, Set<Step<string>>>();
+  for (const [from, tos] of pins) {
+    if (tos.size > 0) copy.set(from, new Set(tos));
+  }
+  return copy;
+}
+
+function addPin(
+  pins: Map<Step<string>, Set<Step<string>>>,
+  edge: StepEdge,
+): void {
+  let set = pins.get(edge.from);
+  if (!set) {
+    set = new Set<Step<string>>();
+    pins.set(edge.from, set);
+  }
+  set.add(edge.to);
+}
+
+function removePin(
+  pins: Map<Step<string>, Set<Step<string>>>,
+  edge: StepEdge,
+): void {
+  const set = pins.get(edge.from);
+  if (!set) return;
+  set.delete(edge.to);
+  if (set.size === 0) pins.delete(edge.from);
+}
+
+function canReachInAdj(
+  start: Step<string>,
+  target: Step<string>,
+  adj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): boolean {
+  if (start === target) return true;
+  const visited = new Set<Step<string>>([start]);
+  const queue = [start];
+  for (let i = 0; i < queue.length; i++) {
+    const neighbors = adj.get(queue[i]);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (next === target) return true;
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+function reachableFromMany(
+  starts: readonly Step<string>[],
+  adj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): Set<Step<string>> {
+  const visited = new Set<Step<string>>();
+  const queue: Step<string>[] = [];
+  for (const start of starts) {
+    if (!visited.has(start)) {
+      visited.add(start);
+      queue.push(start);
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    const neighbors = adj.get(queue[i]);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return visited;
+}
+
+function groupEdgesByCandidateScc(
+  edges: readonly StepEdge[],
+  adj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): StepEdge[][] {
+  const groups: StepEdge[][] = [];
+  for (const edge of edges) {
+    let placed = false;
+    for (const group of groups) {
+      const rep = group[0].from;
+      if (
+        canReachInAdj(edge.from, rep, adj) &&
+        canReachInAdj(rep, edge.from, adj)
+      ) {
+        group.push(edge);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) groups.push([edge]);
+  }
+  return groups;
+}
+
+function pickUpstreamSccGroup(
+  groups: readonly StepEdge[][],
+  adj: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+): StepEdge[] {
+  for (let i = 0; i < groups.length; i++) {
+    const rep = groups[i][0].from;
+    const hasUpstream = groups.some((other, j) =>
+      j !== i && canReachInAdj(other[0].from, rep, adj)
+    );
+    if (!hasUpstream) return groups[i];
+  }
+  return groups[0];
+}
+
 function canReachViaLiveDeps(
   start: Step<string>,
   target: Step<string>,
   graph: Map<Step<string>, GraphEntry>,
   initialDepsMap: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  excludedCondEdges?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
 ): boolean {
   const visited = new Set<Step<string>>([start]);
   const queue = [start];
@@ -1697,7 +2051,9 @@ function canReachViaLiveDeps(
     }
     const entry = graph.get(cur);
     if (entry) {
+      const excluded = excludedCondEdges?.get(cur);
       for (const dep of liveCondSources(cur, entry)) {
+        if (excluded?.has(dep)) continue;
         if (!visited.has(dep)) {
           visited.add(dep);
           queue.push(dep);
