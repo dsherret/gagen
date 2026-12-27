@@ -752,6 +752,270 @@ jobs:
         run: cleanup
 `,
   );
+
+  // a sibling dependent gated on a non-status step output does not erase always()
+  // (regardless of declaration order)
+  const deploy = step.dependsOn(prep).if(check.outputs.run.equals("true"))({
+    name: "Deploy",
+    run: "deploy",
+  });
+  assertEquals(
+    stepsYaml([check, cleanup, deploy]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo run=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: always()
+        run: prep
+      - name: Cleanup
+        if: always() && steps.check.outputs.run == 'true'
+        run: cleanup
+      - name: Deploy
+        if: steps.check.outputs.run == 'true'
+        run: deploy
+`,
+  );
+  assertEquals(
+    stepsYaml([check, deploy, cleanup]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo run=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: always()
+        run: prep
+      - name: Deploy
+        if: steps.check.outputs.run == 'true'
+        run: deploy
+      - name: Cleanup
+        if: always() && steps.check.outputs.run == 'true'
+        run: cleanup
+`,
+  );
+
+  // composite grouping a step-output dependent and status-check dependent also keeps always()
+  const grouped = step.dependsOn(prep)(
+    step.if(conditions.status.always().and(check.outputs.run.equals("true")))({
+      name: "Cleanup",
+      run: "cleanup",
+    }),
+    step.if(check.outputs.run.equals("true"))({
+      name: "Deploy",
+      run: "deploy",
+    }),
+  );
+  assertEquals(
+    stepsYaml([check, grouped]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo run=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: always()
+        run: prep
+      - name: Cleanup
+        if: always() && steps.check.outputs.run == 'true'
+        run: cleanup
+      - name: Deploy
+        if: steps.check.outputs.run == 'true'
+        run: deploy
+`,
+  );
+
+  // conditional composite with an unconditional member alongside a status-check member
+  assertEquals(
+    stepsYaml([
+      check,
+      step.dependsOn(prep).if(check.outputs.run.equals("true"))(
+        { name: "A", run: "a" },
+        step.if(conditions.status.failure())({ name: "B", run: "b" }),
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo run=true >> $GITHUB_OUTPUT
+      - name: Prep
+        if: always()
+        run: prep
+      - name: A
+        if: steps.check.outputs.run == 'true'
+        run: a
+      - name: B
+        if: steps.check.outputs.run == 'true' && failure()
+        run: b
+`,
+  );
+});
+
+Deno.test("composite tautology does not erase status checks on shared dependencies", () => {
+  setup();
+  const prep = step({ name: "Prep", run: "prep" });
+  const group = step.dependsOn(prep)(
+    step.if(isBranch("main"))({ name: "A", run: "a" }),
+    step.if(isBranch("main").not())({ name: "B", run: "b" }),
+  );
+  const onFail = step.dependsOn(prep).if(conditions.status.failure())({
+    name: "C",
+    run: "c",
+  });
+
+  assertEquals(
+    stepsYaml([group, onFail]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prep
+        if: always()
+        run: prep
+      - name: A
+        if: github.ref == 'refs/heads/main'
+        run: a
+      - name: B
+        if: github.ref != 'refs/heads/main'
+        run: b
+      - name: C
+        if: failure()
+        run: c
+`,
+  );
+
+  // reverse order also keeps always()
+  assertEquals(
+    stepsYaml([onFail, group]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prep
+        if: always()
+        run: prep
+      - name: C
+        if: failure()
+        run: c
+      - name: A
+        if: github.ref == 'refs/heads/main'
+        run: a
+      - name: B
+        if: github.ref != 'refs/heads/main'
+        run: b
+`,
+  );
+
+  // nested composite containing a tautology alongside a status-check sibling
+  const nested = step.dependsOn(prep)(
+    step(
+      step.if(isBranch("main"))({ name: "A", run: "a" }),
+      step.if(isBranch("main").not())({ name: "B", run: "b" }),
+    ),
+    step.if(conditions.status.failure())({ name: "C", run: "c" }),
+  );
+  assertEquals(
+    stepsYaml([nested]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prep
+        if: always()
+        run: prep
+      - name: A
+        if: github.ref == 'refs/heads/main'
+        run: a
+      - name: B
+        if: github.ref != 'refs/heads/main'
+        run: b
+      - name: C
+        if: failure()
+        run: c
+`,
+  );
+
+  // conditional composite with an unconditional member alongside a status-check member
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(prep).if(isBranch("main"))(
+        { name: "A", run: "a" },
+        step.if(conditions.status.failure())({ name: "B", run: "b" }),
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prep
+        if: github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/main' && failure())
+        run: prep
+      - name: A
+        if: github.ref == 'refs/heads/main'
+        run: a
+      - name: B
+        if: github.ref == 'refs/heads/main' && failure()
+        run: b
+`,
+  );
+
+  // nested conditional composite inside a tautology keeps failure() on Prep
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(prep)(
+        step.if(isBranch("main"))(
+          { name: "A", run: "a" },
+          step.if(conditions.status.failure())({ name: "B", run: "b" }),
+        ),
+        step.if(isBranch("main").not())({ name: "C", run: "c" }),
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prep
+        if: github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/main' && failure()) || github.ref != 'refs/heads/main'
+        run: prep
+      - name: A
+        if: github.ref == 'refs/heads/main'
+        run: a
+      - name: B
+        if: github.ref == 'refs/heads/main' && failure()
+        run: b
+      - name: C
+        if: github.ref != 'refs/heads/main'
+        run: c
+`,
+  );
 });
 
 Deno.test("an always-false step drops the dependencies it alone pulled in", () => {
