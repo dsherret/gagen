@@ -12741,3 +12741,322 @@ Deno.test("Phase-1 conditional dependsOn diamond edges resolve acyclically witho
     );
   }
 });
+
+Deno.test("unconditional target blocks Phase-2 status-check forwarding in propagatedDirect and directContexts", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const failure = conditions.status.failure();
+
+  const a = step({ id: "u_a", name: "U_A", run: "a", outputs: ["a"] });
+  const b = step({
+    id: "u_b",
+    name: "U_B",
+    if: a.outputs.a.equals("1"),
+    run: "b",
+    outputs: ["b"],
+  });
+  const d = step({ id: "u_d", name: "U_D", run: "d", outputs: ["d"] });
+  const e = step({
+    id: "u_e",
+    name: "U_E",
+    if: y.and(d.outputs.d.equals("1")),
+    run: "e",
+  });
+  const ePlain = step({
+    id: "u_ep",
+    name: "U_EP",
+    if: d.outputs.d.equals("1"),
+    run: "ep",
+  });
+  const rOut = step({ id: "u_ro", name: "U_RO", run: "ro", outputs: ["r"] });
+  const u = step({ id: "u_u", name: "U_U", run: "u" });
+  const qFail = step({
+    id: "u_qf",
+    name: "U_QF",
+    if: failure.and(rOut.outputs.r.equals("1")),
+    run: "qf",
+  });
+  const qWiden = step({
+    id: "u_qw",
+    name: "U_QW",
+    if: x.and(rOut.outputs.r.equals("1")),
+    run: "qw",
+  });
+  const qA = step({
+    id: "u_qa",
+    name: "U_QA",
+    if: x.and(a.outputs.a.equals("1")),
+    run: "qa",
+  });
+  const q1 = step({ id: "u_q1", name: "U_Q1", run: "q1" });
+  const q2 = step({ id: "u_q2", name: "U_Q2", run: "q2" });
+  const midPre = step({ id: "u_mp", name: "U_MP", run: "mp" });
+
+  // acyclic: unconditional rOut blocks qFail's failure() and unrelated
+  // propagatedDirect forwarding (including across multi-hop conditional
+  // intermediaries), while same-root non-status-check Phase-2 widening on
+  // unconditional steps still resolves diamonds cleanly
+  for (
+    const list of [
+      [
+        qFail,
+        step.dependsOn(
+          step.if(y.and(b.outputs.b.equals("1")))(d),
+          step.dependsOn(e)(a),
+        )(rOut),
+      ],
+      [
+        step.if(x).dependsOn(qFail)(q1),
+        step.if(y).dependsOn(qFail)(q2),
+        step.dependsOn(
+          step.if(y.and(b.outputs.b.equals("1")))(d),
+          step.dependsOn(e)(a),
+        )(rOut),
+      ],
+      [
+        qWiden,
+        step.dependsOn(rOut)(u),
+        step.if(y).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(rOut),
+      ],
+      [
+        step.dependsOn(
+          step.if(y).dependsOn(
+            step.if(b.outputs.b.equals("1"))(d),
+            step.dependsOn(e)(a),
+          )(rOut),
+        )(qWiden),
+        step.dependsOn(rOut)(u),
+      ],
+      [
+        step.dependsOn(
+          step.if(y).dependsOn(
+            step.dependsOn(
+              step.if(b.outputs.b.equals("1"))(d),
+              step.dependsOn(e)(a),
+            )(midPre),
+          )(rOut),
+        )(qWiden),
+        step.dependsOn(rOut)(u),
+      ],
+      [
+        step.dependsOn(
+          step.if(x.and(b.outputs.b.equals("1")))(d),
+          step.if(y).dependsOn(
+            step.dependsOn(step.dependsOn(ePlain)(a))(midPre),
+          )(rOut),
+        )(qWiden),
+        step.dependsOn(rOut)(u),
+        step.dependsOn(ePlain)(a),
+      ],
+      [
+        step.dependsOn(
+          step.if(x.and(b.outputs.b.equals("1")))(d),
+          step.if(y).dependsOn(ePlain)(a),
+        )(qA),
+        step.dependsOn(ePlain)(a),
+      ],
+      [
+        step.dependsOn(
+          step.if(x.and(b.outputs.b.equals("1")))(d),
+          step.if(y).dependsOn(step.dependsOn(ePlain)(a))(rOut),
+        )(qWiden),
+        step.dependsOn(step.dependsOn(ePlain)(a))(rOut),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: U_B\n"), false);
+    assertEquals(out.includes("steps.u_b.outputs.b"), false);
+  }
+
+  // acyclic: blocked status-check branches delivered via applyWithConds,
+  // initialDepDeliveries, or Phase-1 listing before unconditional transition
+  // do not leak through an unconditional step's singles loop into downstream
+  // propagatedDirect
+  {
+    const s = step({ id: "u_s", name: "U_S", run: "s", outputs: ["s"] });
+    const rS = step({
+      id: "u_rs",
+      name: "U_RS",
+      if: s.outputs.s.equals("1"),
+      run: "rs",
+    });
+    const mid = step({
+      id: "u_mid",
+      name: "U_MID",
+      run: "mid",
+      outputs: ["m"],
+    });
+    const qMidFail = step({
+      id: "u_qmf",
+      name: "U_QMF",
+      if: failure.and(mid.outputs.m.equals("1")),
+      run: "qmf",
+    });
+    const qFailPlain = step({
+      id: "u_qfp",
+      name: "U_QFP",
+      if: failure,
+      run: "qfp",
+    });
+    const qWrap = step({ id: "u_qw2", name: "U_QW2", run: "qw2" });
+    for (
+      const list of [
+        [
+          step.dependsOn(qMidFail, step.if(x).dependsOn(rS)(mid))(qWrap),
+          rS,
+          step.if(y).dependsOn(
+            step.if(y.and(b.outputs.b.equals("1")))(d),
+            step.dependsOn(e)(a),
+          )(s),
+          step.dependsOn(e)(a),
+        ],
+        [
+          step.dependsOn(rS)(qFailPlain),
+          rS,
+          step.if(y).dependsOn(
+            step.if(y.and(b.outputs.b.equals("1")))(d),
+            step.dependsOn(e)(a),
+          )(s),
+          step.dependsOn(e)(a),
+        ],
+        [
+          step.if(failure)(rS),
+          step.dependsOn(rS)(u),
+          step.if(y).dependsOn(
+            step.if(y.and(b.outputs.b.equals("1")))(d),
+            step.dependsOn(e)(a),
+          )(s),
+          step.dependsOn(e)(a),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: U_B\n"), false);
+      assertEquals(out.includes("steps.u_b.outputs.b"), false);
+    }
+  }
+
+  // cyclic counterparts: unconditional aOut blocks failure() across direct
+  // applyToTarget, applyWithConds, initialDepDeliveries, and in-SCC onlyRoots
+  // simulation, so aOut -> e2 -> d2 cannot absorb failure() && b2.b on d2
+  {
+    const d2 = step({ id: "u_d2", name: "U_D2", run: "d2", outputs: ["d"] });
+    const e2 = step({
+      id: "u_e2",
+      name: "U_E2",
+      if: d2.outputs.d.equals("1"),
+      run: "e2",
+      outputs: ["e"],
+    });
+    const aOut = step({
+      id: "u_ao",
+      name: "U_AO",
+      if: e2.outputs.e.equals("1"),
+      run: "ao",
+      outputs: ["a"],
+    });
+    const b2 = step({
+      id: "u_b2",
+      name: "U_B2",
+      if: aOut.outputs.a.equals("1"),
+      run: "b2",
+      outputs: ["b"],
+    });
+    const qFail2 = step({
+      id: "u_qf2",
+      name: "U_QF2",
+      if: failure.and(aOut.outputs.a.equals("1")),
+      run: "qf2",
+    });
+    const mid2 = step({
+      id: "u_mid2",
+      name: "U_MID2",
+      run: "mid2",
+      outputs: ["m"],
+    });
+    const qMidFail2 = step({
+      id: "u_qmf2",
+      name: "U_QMF2",
+      if: failure.and(mid2.outputs.m.equals("1")),
+      run: "qmf2",
+    });
+    const r1 = step({ id: "u_r1", name: "U_R1", run: "r1" });
+    const rFail = step({
+      id: "u_rf",
+      name: "U_RF",
+      if: failure,
+      run: "rf",
+    });
+    const bMid = step({
+      id: "u_bm",
+      name: "U_BM",
+      if: mid2.outputs.m.equals("1"),
+      run: "bm",
+      outputs: ["b"],
+    });
+    const midCondFail = step({
+      id: "u_mcf",
+      name: "U_MCF",
+      if: failure.and(aOut.outputs.a.equals("1")),
+      run: "mcf",
+      outputs: ["m"],
+    });
+    const bMidCond = step({
+      id: "u_bmc",
+      name: "U_BMC",
+      if: midCondFail.outputs.m.equals("1"),
+      run: "bmc",
+      outputs: ["b"],
+    });
+    for (
+      const list of [
+        [
+          step.dependsOn(step.if(failure.and(b2.outputs.b.equals("1")))(d2))(
+            qFail2,
+          ),
+          aOut,
+        ],
+        [
+          step.dependsOn(
+            qMidFail2,
+            step.if(x).dependsOn(aOut)(mid2),
+            step.if(failure.and(b2.outputs.b.equals("1")))(d2),
+          )(r1),
+          aOut,
+        ],
+        [
+          step.dependsOn(
+            aOut,
+            step.if(failure.and(b2.outputs.b.equals("1")))(d2),
+          )(rFail),
+          aOut,
+        ],
+        [
+          step.dependsOn(
+            step.dependsOn(aOut)(mid2),
+            step.if(failure.and(bMid.outputs.b.equals("1")))(d2),
+          )(rFail),
+          aOut,
+        ],
+        [
+          step.dependsOn(
+            midCondFail,
+            step.if(failure.and(bMidCond.outputs.b.equals("1")))(d2),
+          )(r1),
+          aOut,
+        ],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});
