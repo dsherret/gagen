@@ -2557,7 +2557,7 @@ function simulateSccContexts(
 
 interface FiredSimTarget {
   conds: Map<string, Condition>;
-  refs: Set<StepRef<string>>;
+  refs: Map<StepRef<string>, Map<string, Condition>>;
 }
 
 function canReachInSim(
@@ -2573,141 +2573,387 @@ function canReachInSim(
   forcedDropped?: ReadonlySet<Step<string>>,
 ): boolean {
   if (start === target) return true;
-  const extraAdj = collectRefStructuralAdj(
-    start,
-    startFired,
-    scope,
-    sim,
-    forcedDropped,
-  );
-  const visited = new Set<Step<string>>([start]);
-  const queue = [start];
-  const visit = (dep: Step<string>): boolean => {
-    if (!scope.has(dep)) return false;
-    if (dep === target) return true;
-    if (!visited.has(dep)) {
-      visited.add(dep);
-      queue.push(dep);
+  const visited = new Set<Step<string>>();
+  const nodeQueue: Step<string>[] = [];
+  const seenIncoming = new Map<
+    Step<string>,
+    {
+      byExpr: Map<string, Condition>;
+      nonStepTerms: {
+        terms: Set<string>;
+        hasStatus: boolean;
+        isTrue: boolean;
+      }[];
+    }
+  >();
+  const contextQueue: { step: Step<string>; branch: Condition }[] = [];
+  const extraDeps = new Map<
+    Step<string>,
+    Map<Step<string>, ConditionLike[] | null>
+  >();
+  const baseSimContextsCache = new Map<Step<string>, Condition[]>();
+
+  const getBaseSimContexts = (
+    step: Step<string>,
+    simEntry: GraphEntry,
+  ): Condition[] => {
+    let cached = baseSimContextsCache.get(step);
+    if (cached) return cached;
+    const liveSources = new Set<StepSource>();
+    for (const { source } of sim.liveStepSourcesWithContext(step)) {
+      liveSources.add(source);
+    }
+    cached = [];
+    for (const ctx of simEntry.contexts) {
+      for (const b of splitPropagatedOrBranches(toCondition(ctx))) {
+        let allLive = true;
+        for (const s of b.sources) {
+          if (
+            isStepSource(s) &&
+            !isDeadStepSource(s, forcedDropped) &&
+            !liveSources.has(s)
+          ) {
+            allLive = false;
+            break;
+          }
+        }
+        if (allLive) cached.push(b);
+      }
+    }
+    baseSimContextsCache.set(step, cached);
+    return cached;
+  };
+
+  const visitNode = (step: Step<string>): boolean => {
+    if (!scope.has(step)) return false;
+    if (step === target) return true;
+    if (!visited.has(step)) {
+      visited.add(step);
+      nodeQueue.push(step);
     }
     return false;
   };
-  for (let i = 0; i < queue.length; i++) {
-    const cur = queue[i];
-    const entry = sim.simEntries.get(cur);
-    if (entry) {
-      for (const dep of entry.deps) {
-        if (visit(dep)) return true;
-      }
-    }
-    for (const dep of sim.liveSourcesOf(cur)) {
-      if (visit(dep)) return true;
-    }
-    const curFired = firedEdges.get(cur);
-    if (curFired) {
-      for (const dep of curFired.keys()) {
-        if (visit(dep)) return true;
-      }
-    }
-    const curExtra = extraAdj.get(cur);
-    if (curExtra) {
-      for (const dep of curExtra) {
-        if (visit(dep)) return true;
-      }
-    }
-  }
-  return false;
-}
 
-function collectRefStructuralAdj(
-  target: Step<string>,
-  fired: FiredSimTarget,
-  scope: ReadonlySet<Step<string>>,
-  sim: DependsOnSim,
-  forcedDropped?: ReadonlySet<Step<string>>,
-): Map<Step<string>, Set<Step<string>>> {
-  const extraAdj = new Map<Step<string>, Set<Step<string>>>();
-  const visitedRefs = new Set<StepRef<string>>();
-  const visitedUnentered = new Set<Step<string>>();
-  const addEdge = (from: Step<string>, to: Step<string>) => {
-    if (!scope.has(from) || !scope.has(to)) return;
-    addPin(extraAdj, { from, to });
-  };
-  const visitUnenteredConfig = (step: Step<string>) => {
+  const deliverContext = (step: Step<string>, cond: Condition): boolean => {
     if (
-      sim.simEntries.has(step) || visitedUnentered.has(step) ||
-      !scope.has(step)
+      !scope.has(step) ||
+      forcedDropped?.has(step) ||
+      isDeadCondition(step.config.if) ||
+      isDeadCondition(cond)
     ) {
-      return;
+      return false;
     }
-    visitedUnentered.add(step);
-    walkCond(step, step.config.if);
+    if (visitNode(step)) return true;
+    const simEntry = sim.simEntries.get(step);
+    if (simEntry?.hasUnconditionalContext) return false;
+
+    let state = seenIncoming.get(step);
+    if (!state) {
+      state = { byExpr: new Map(), nonStepTerms: [] };
+      seenIncoming.set(step, state);
+    }
+    for (const branch of splitPropagatedOrBranches(cond)) {
+      const expr = branch.toExpression();
+      const prev = state.byExpr.get(expr);
+      const next = prev ? mergeDuplicateSources(prev, branch) : branch;
+      if (next === prev) continue;
+      // only subsume narrower non-step branches when no simEntry base contexts
+      // exist to complement-merge with or be absorbed by a wider branch
+      const isNonStep = !hasLiveStepSource(next, forcedDropped);
+      if (!simEntry && isNonStep && prev == null) {
+        const nextTerms = new Set(next[internal.getAndTerms]());
+        const nextHasStatus = containsStatusCheck(next);
+        const subsumed = state.nonStepTerms.some(
+          (existing) =>
+            (!nextHasStatus || existing.hasStatus) &&
+            (existing.isTrue || isSubsetOf(existing.terms, nextTerms)),
+        );
+        if (subsumed) continue;
+        state.nonStepTerms.push({
+          terms: nextTerms,
+          hasStatus: nextHasStatus,
+          isTrue: isAlwaysTrue(next),
+        });
+      }
+      state.byExpr.set(expr, next);
+      contextQueue.push({ step, branch: next });
+    }
+    return false;
   };
-  const walkCond = (
+
+  const forwardBranchDownEdge = (
     owner: Step<string>,
-    condLike: ConditionLike | undefined,
-  ) => {
-    if (condLike == null) return;
-    const cond = toCondition(condLike);
-    if (isAlwaysFalse(cond) || isAlwaysTrue(cond)) return;
-    for (const s of cond.sources) {
-      if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
-      const srcStep = stepOfSource(s);
-      addEdge(owner, srcStep);
-      if (s instanceof StepRef) expandRef(s);
-      else visitUnenteredConfig(srcStep);
+    branch: Condition,
+    dep: Step<string>,
+    edgeConds: ConditionLike[] | null | undefined,
+  ): boolean => {
+    if (isDeadCondition(owner.config.if)) return false;
+    const baseCtx = combineAndConditions(
+      propagatableCondition(branch),
+      propagatableConfigIf(owner),
+    );
+    if (edgeConds == null) {
+      if (baseCtx != null && !isDeadCondition(baseCtx)) {
+        return deliverContext(dep, toCondition(baseCtx));
+      }
+      return false;
     }
+    for (const edgeCond of edgeConds) {
+      const childCtx = combineAndConditions(baseCtx, edgeCond);
+      if (
+        childCtx != null &&
+        !isDeadCondition(childCtx) &&
+        deliverContext(dep, toCondition(childCtx))
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
-  const walkDep = (rawItem: StepLike, parent: Step<string>): Step<string>[] => {
+
+  const addExtraDep = (
+    owner: Step<string>,
+    dep: Step<string>,
+    relativeCond?: ConditionLike,
+  ): boolean => {
+    if (!scope.has(owner) || !scope.has(dep)) return false;
+    if (visitNode(dep)) return true;
+    let byDep = extraDeps.get(owner);
+    if (!byDep) {
+      byDep = new Map();
+      extraDeps.set(owner, byDep);
+    }
+    const prevConds = byDep.get(dep);
+    let newEdgeConds: ConditionLike[] | null | undefined;
+    if (relativeCond == null) {
+      if (prevConds === null) return false;
+      byDep.set(dep, null);
+      newEdgeConds = null;
+    } else if (prevConds !== null) {
+      const next = toCondition(relativeCond);
+      const expr = next.toExpression();
+      if (!prevConds) {
+        byDep.set(dep, [next]);
+        newEdgeConds = [next];
+      } else {
+        const idx = prevConds.findIndex(
+          (c) => toCondition(c).toExpression() === expr,
+        );
+        if (idx === -1) {
+          prevConds.push(next);
+          newEdgeConds = [next];
+        } else {
+          const prev = toCondition(prevConds[idx]);
+          const merged = mergeDuplicateSources(prev, next);
+          if (merged === prev) return false;
+          prevConds[idx] = merged;
+          newEdgeConds = [merged];
+        }
+      }
+    } else {
+      return false;
+    }
+    const ownerState = seenIncoming.get(owner);
+    if (ownerState) {
+      for (const branch of ownerState.byExpr.values()) {
+        if (forwardBranchDownEdge(owner, branch, dep, newEdgeConds)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const walkDep = (
+    rawItem: StepLike,
+    parent: Step<string>,
+    relCond?: ConditionLike,
+    ctx?: ConditionLike,
+  ): { reached: boolean; contributed: Step<string>[] } => {
     const item = normalizeStepLike(rawItem);
     if (item instanceof StepRef) {
+      const nextRel = combineAndConditions(relCond, item.condition);
+      const nextCtx = ctx != null
+        ? combineAndConditions(ctx, item.condition)
+        : undefined;
+      if (isDeadCondition(nextRel) || isDeadCondition(nextCtx)) {
+        return { reached: false, contributed: [] };
+      }
       if (item.step.children.length > 0) {
-        if (isDeadCondition(item.condition)) return [];
         const contributed: Step<string>[] = [];
         for (const child of item.step.children) {
-          contributed.push(...walkDep(child, parent));
+          const res = walkDep(child, parent, nextRel, nextCtx);
+          if (res.reached) return { reached: true, contributed };
+          contributed.push(...res.contributed);
         }
-        for (const s of contributed) walkCond(s, item.condition);
+        const subCtx = nextCtx != null
+          ? propagatableRunCondition(
+            item.step,
+            forcedDropped,
+            propagatableCondition(nextCtx),
+          )
+          : undefined;
         for (const dep of item.dependencies) {
-          for (const s of contributed) walkDep(dep, s);
+          for (const s of contributed) {
+            if (walkDep(dep, s, undefined, subCtx).reached) {
+              return { reached: true, contributed };
+            }
+          }
         }
-        return contributed;
+        return { reached: false, contributed };
       }
-      if (isDeadStepRef(item, forcedDropped)) return [];
-      addEdge(parent, item.step);
-      expandRef(item);
-      return [item.step];
+      if (isDeadStepRef(item, forcedDropped)) {
+        return { reached: false, contributed: [] };
+      }
+      const depStep = item.step;
+      if (addExtraDep(parent, depStep, nextRel)) {
+        return { reached: true, contributed: [depStep] };
+      }
+      if (nextCtx != null && deliverContext(depStep, toCondition(nextCtx))) {
+        return { reached: true, contributed: [depStep] };
+      }
+      const subCtx = nextCtx != null
+        ? combineAndConditions(
+          propagatableCondition(nextCtx),
+          propagatableConfigIf(depStep),
+        )
+        : undefined;
+      for (const dep of item.dependencies) {
+        if (walkDep(dep, depStep, undefined, subCtx).reached) {
+          return { reached: true, contributed: [depStep] };
+        }
+      }
+      return { reached: false, contributed: [depStep] };
     }
     if (item.children.length > 0) {
       const contributed: Step<string>[] = [];
       for (const child of item.children) {
-        contributed.push(...walkDep(child, parent));
+        const res = walkDep(child, parent, relCond, ctx);
+        if (res.reached) return { reached: true, contributed };
+        contributed.push(...res.contributed);
       }
-      return contributed;
+      return { reached: false, contributed };
     }
-    if (forcedDropped?.has(item) || isDeadCondition(item.config.if)) return [];
-    addEdge(parent, item);
-    visitUnenteredConfig(item);
-    return [item];
-  };
-  const expandRef = (ref: StepRef<string>, skipCond = false) => {
-    if (visitedRefs.has(ref) || isDeadStepRef(ref, forcedDropped)) return;
-    visitedRefs.add(ref);
-    if (!skipCond) {
-      walkCond(
-        ref.step,
-        combineAndConditions(ref.condition, ref.step.config.if),
-      );
+    if (forcedDropped?.has(item) || isDeadCondition(item.config.if)) {
+      return { reached: false, contributed: [] };
     }
-    for (const dep of ref.dependencies) walkDep(dep, ref.step);
+    if (addExtraDep(parent, item, relCond)) {
+      return { reached: true, contributed: [item] };
+    }
+    if (ctx != null && deliverContext(item, toCondition(ctx))) {
+      return { reached: true, contributed: [item] };
+    }
+    return { reached: false, contributed: [item] };
   };
 
-  for (const cond of fired.conds.values()) {
-    walkCond(target, combineAndConditions(cond, target.config.if));
+  if (visitNode(start)) return true;
+  for (const cond of startFired.conds.values()) {
+    if (deliverContext(start, cond)) return true;
   }
-  for (const ref of fired.refs) {
-    expandRef(ref, true);
+  for (const [ref, refConds] of startFired.refs) {
+    if (ref.dependencies.length === 0 || isDeadStepRef(ref, forcedDropped)) {
+      continue;
+    }
+    for (const cond of refConds.values()) {
+      const refDepCtx = combineAndConditions(
+        propagatableCondition(cond),
+        propagatableConfigIf(start),
+      );
+      for (const dep of ref.dependencies) {
+        if (walkDep(dep, start, undefined, refDepCtx).reached) return true;
+      }
+    }
   }
-  return extraAdj;
+
+  let nodeIdx = 0;
+  let ctxIdx = 0;
+  while (nodeIdx < nodeQueue.length || ctxIdx < contextQueue.length) {
+    while (nodeIdx < nodeQueue.length) {
+      const cur = nodeQueue[nodeIdx++];
+      const entry = sim.simEntries.get(cur);
+      if (entry) {
+        for (const dep of entry.deps) {
+          if (visitNode(dep)) return true;
+        }
+      }
+      for (const dep of sim.liveSourcesOf(cur)) {
+        if (visitNode(dep)) return true;
+      }
+      const curFired = firedEdges.get(cur);
+      if (curFired) {
+        for (const dep of curFired.keys()) {
+          if (visitNode(dep)) return true;
+        }
+      }
+    }
+    while (ctxIdx < contextQueue.length) {
+      const { step, branch } = contextQueue[ctxIdx++];
+      const simEntry = sim.simEntries.get(step);
+      let effective: Condition | undefined;
+      if (simEntry) {
+        effective = effectiveConditionOf(step, {
+          ...simEntry,
+          contexts: [...getBaseSimContexts(step, simEntry), branch],
+        });
+      } else {
+        const combined = combineAndConditions(branch, step.config.if);
+        effective = combined != null ? toCondition(combined) : undefined;
+      }
+      if (
+        effective != null &&
+        !isAlwaysFalse(effective) &&
+        !isAlwaysTrue(effective)
+      ) {
+        let depCtx: Condition | undefined;
+        for (const s of effective.sources) {
+          if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
+          const srcStep = stepOfSource(s);
+          depCtx ??= toCondition(propagatableCondition(effective)!);
+          const targetCond = s instanceof StepRef && s.condition != null
+            ? toCondition(combineAndConditions(depCtx, s.condition)!)
+            : depCtx;
+          if (isDeadCondition(targetCond)) continue;
+          if (deliverContext(srcStep, targetCond)) return true;
+          if (
+            s instanceof StepRef &&
+            s.dependencies.length > 0 &&
+            !isDeadStepRef(s, forcedDropped)
+          ) {
+            const refDepCtx = combineAndConditions(
+              propagatableCondition(targetCond),
+              propagatableConfigIf(srcStep),
+            );
+            for (const dep of s.dependencies) {
+              if (walkDep(dep, srcStep, undefined, refDepCtx).reached) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      if (simEntry) {
+        for (const dep of simEntry.deps) {
+          if (
+            forwardBranchDownEdge(
+              step,
+              branch,
+              dep,
+              simEntry.depEdgeConditions.get(dep),
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+      const curExtra = extraDeps.get(step);
+      if (curExtra) {
+        for (const [dep, edgeConds] of curExtra) {
+          if (forwardBranchDownEdge(step, branch, dep, edgeConds)) return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -2789,7 +3035,7 @@ function runFullSccRounds(
         }
         let fired = byTo.get(srcStep);
         if (!fired) {
-          fired = { conds: new Map(), refs: new Set() };
+          fired = { conds: new Map(), refs: new Map() };
           byTo.set(srcStep, fired);
         }
         const condExpr = targetCond.toExpression();
@@ -2798,7 +3044,20 @@ function runFullSccRounds(
           condExpr,
           prevCond ? mergeDuplicateSources(prevCond, targetCond) : targetCond,
         );
-        if (source instanceof StepRef) fired.refs.add(source);
+        if (source instanceof StepRef) {
+          let refConds = fired.refs.get(source);
+          if (!refConds) {
+            refConds = new Map();
+            fired.refs.set(source, refConds);
+          }
+          const prevRefCond = refConds.get(condExpr);
+          refConds.set(
+            condExpr,
+            prevRefCond
+              ? mergeDuplicateSources(prevRefCond, targetCond)
+              : targetCond,
+          );
+        }
         toApply.push({
           target: srcStep,
           cond: targetCond,

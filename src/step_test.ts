@@ -8457,6 +8457,230 @@ jobs:
         "Cycle detected in step ordering",
       );
     }
+
+    // genuine 4-step cycle A -> B -> M -> D -> A where M is already entered
+    // into noFromSim under a narrow context x that absorbs M.config.if, while
+    // A -> B delivers wider context y that un-absorbs M.config.if
+    {
+      const ha = step({ id: "ha", name: "HA", run: "a", outputs: ["a"] });
+      const hd = step({ id: "hd", name: "HD", run: "d", outputs: ["d"] });
+      const he = step({ id: "he", name: "HE", run: "e", outputs: ["e"] });
+      const hm = step({
+        id: "hm",
+        name: "HM",
+        if: x.or(hd.outputs.d.equals("1")).and(x.or(he.outputs.e.equals("1"))),
+        run: "m",
+        outputs: ["m"],
+      });
+      const hb = step({
+        id: "hb",
+        name: "HB",
+        if: hm.outputs.m.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const items = [
+        step.if(y.and(hb.outputs.b.equals("1")))(ha),
+        step.if(y.and(ha.outputs.a.equals("1")))(hd),
+        step.if(x.and(hm.outputs.m.equals("1")))(he),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // same via StepRef.dependsOn: B reaches M via refB.dependencies
+      const hb2 = step({ id: "hb2", name: "HB2", run: "b", outputs: ["b"] });
+      const refHB2 = step.dependsOn(hm)(hb2);
+      const refItems = [
+        step.if(y.and(refHB2.outputs.b.equals("1")))(ha),
+        step.if(y.and(ha.outputs.a.equals("1")))(hd),
+        step.if(x.and(hm.outputs.m.equals("1")))(he),
+      ];
+      for (const list of [refItems, [...refItems].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // multi-hop forwarding across simEntries dependsOn: B -> M -> N -> D -> A
+      // where E enters M -> N into noFromSim under x (absorbing N.config.if)
+      // and A -> B delivers y that flows through M's dependsOn edge to un-absorb N
+      const hn = step({
+        id: "hn",
+        name: "HN",
+        if: x.or(hd.outputs.d.equals("1")).and(x.or(he.outputs.e.equals("1"))),
+        run: "n",
+        outputs: ["n"],
+      });
+      const hmMid = step({
+        id: "hm_mid",
+        name: "HMMid",
+        run: "m",
+        outputs: ["m"],
+      });
+      const refHmMid = step.dependsOn(hn)(hmMid);
+      const hb3 = step({
+        id: "hb3",
+        name: "HB3",
+        if: hmMid.outputs.m.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const multiItems = [
+        step.if(y.and(hb3.outputs.b.equals("1")))(ha),
+        step.if(y.and(ha.outputs.a.equals("1")))(hd),
+        step.if(x.and(refHmMid.outputs.m.equals("1")))(he),
+      ];
+      for (const list of [multiItems, [...multiItems].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      // multi-hop forwarding across a live in-sim condition-source edge:
+      // HA -> HB -> HU -> HV -> HD -> HA where HU enters HV under x (absorbing
+      // HV.config.if) and HA -> HB delivers y through HU -> HV to un-absorb HV
+      const hu = step({ id: "hu", name: "HU", run: "u", outputs: ["u"] });
+      const hv = step({
+        id: "hv",
+        name: "HV",
+        if: x.or(hd.outputs.d.equals("1")),
+        run: "v",
+        outputs: ["v"],
+      });
+      const hb4 = step({
+        id: "hb4",
+        name: "HB4",
+        if: hu.outputs.u.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const condHopItems = [
+        step.if(y.and(hb4.outputs.b.equals("1")))(ha),
+        step.if(y.and(ha.outputs.a.equals("1")))(hd),
+        step.if(x.and(hv.outputs.v.equals("1")))(hu),
+      ];
+      for (const list of [condHopItems, [...condHopItems].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+
+    // acyclic controls for Phase-2 dead-edge reachability:
+    // 1. A -> B delivers x && !ok and M.config.if = x || D.d stays absorbed
+    {
+      const am = step({
+        id: "am_abs",
+        name: "AMAbs",
+        if: x.or(d.outputs.d.equals("1")),
+        run: "m",
+        outputs: ["m"],
+      });
+      const ab = step({
+        id: "ab_abs",
+        name: "ABAbs",
+        if: am.outputs.m.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const outAbs = stepsYaml([
+        step.if(x.and(notOk).and(ab.outputs.b.equals("1")))(a),
+        step.if(x.and(ok))(ab),
+        ...cItems,
+        ...dItems,
+      ]);
+      assertEquals(outAbs.includes("steps.ab_abs.outputs.b"), false);
+      assertEquals(outAbs.includes("steps.rd.outputs.d"), false);
+      assertEquals(
+        outAbs.indexOf("- name: RA\n") < outAbs.indexOf("- name: RC\n") &&
+          outAbs.indexOf("- name: RC\n") < outAbs.indexOf("- name: RD\n"),
+        true,
+      );
+    }
+
+    // 2. simEntry contexts simplify to always() && x via complement merge,
+    //    keeping M.config.if = always() || D.d absorbed when x && !ok arrives
+    {
+      const always = conditions.status.always();
+      const fa = step({ id: "fa", name: "FA", run: "a", outputs: ["a"] });
+      const fb = step({ id: "fb", name: "FB", run: "b", outputs: ["b"] });
+      const fc = step({ id: "fc", name: "FC", run: "c", outputs: ["c"] });
+      const fd = step({ id: "fd", name: "FD", run: "d", outputs: ["d"] });
+      const fm = step({
+        id: "fm",
+        name: "FM",
+        if: always.or(fd.outputs.d.equals("1")),
+        run: "m",
+        outputs: ["m"],
+      });
+      const refFM = step.dependsOn(fd)(fm);
+      const outAlways = stepsYaml([
+        step.if(x.and(notOk).and(fb.outputs.b.equals("1")))(fa),
+        step.if(x.and(ok)).dependsOn(fm)(fb),
+        step.if(x.and(ok).and(refFM.outputs.m.equals("1")))(fb),
+        step.if(x.and(notOk))(fm),
+        step.if(w.and(ok))(fc),
+        step.if(w.and(ok).and(fa.outputs.a.equals("1")))(fc),
+        step.if(x.and(notOk))(fc),
+        step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
+      ]);
+      assertEquals(outAlways.includes("steps.fb.outputs.b"), false);
+      assertEquals(outAlways.includes("steps.fd.outputs.d"), false);
+      assertEquals(
+        outAlways.indexOf("- name: FM\n") < outAlways.indexOf("- name: FB\n") &&
+          outAlways.indexOf("- name: FA\n") <
+            outAlways.indexOf("- name: FC\n") &&
+          outAlways.indexOf("- name: FC\n") < outAlways.indexOf("- name: FD\n"),
+        true,
+      );
+    }
+
+    // 3. FiredSimTarget.refs keeps per-StepRef firing contexts isolated from
+    //    plain references to an unconditional target step (refPB2's x guard
+    //    absorbs PM2.config.if = x || PD2.d even though plain PB2 fired under y)
+    {
+      const pa2 = step({ id: "pa2", name: "PA2", run: "a", outputs: ["a"] });
+      const pb2 = step({ id: "pb2", name: "PB2", run: "b", outputs: ["b"] });
+      const pc2 = step({ id: "pc2", name: "PC2", run: "c", outputs: ["c"] });
+      const pd2 = step({ id: "pd2", name: "PD2", run: "d", outputs: ["d"] });
+      const pm2 = step({
+        id: "pm2",
+        name: "PM2",
+        if: x.or(pd2.outputs.d.equals("1")),
+        run: "m",
+        outputs: ["m"],
+      });
+      const refPB2 = step.if(x).dependsOn(pm2)(pb2);
+      const outIso = stepsYaml([
+        step.if(y.and(pb2.outputs.b.equals("1")))(pa2),
+        step.if(x.and(notOk).and(refPB2.outputs.b.equals("1")))(pa2),
+        pb2,
+        step.if(w.and(ok))(pc2),
+        step.if(w.and(ok).and(pa2.outputs.a.equals("1")))(pc2),
+        step.if(y)(pc2),
+        step.if(x.and(notOk))(pc2),
+        step.if(w.and(notOk).and(pc2.outputs.c.equals("1")))(pd2),
+      ]);
+      assertEquals(outIso.includes("- name: PM2\n"), false);
+      assertEquals(outIso.includes("steps.pb2.outputs.b"), false);
+      assertEquals(outIso.includes("steps.pd2.outputs.d"), false);
+      assertEquals(
+        outIso.indexOf("- name: PA2\n") < outIso.indexOf("- name: PC2\n") &&
+          outIso.indexOf("- name: PC2\n") < outIso.indexOf("- name: PD2\n"),
+        true,
+      );
+    }
   }
 });
 
