@@ -12330,3 +12330,414 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
     );
   }
 });
+
+Deno.test("Phase-1 conditional dependsOn diamond edges resolve acyclically without dropping genuine cycles", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const failure = conditions.status.failure();
+
+  const a = step({ id: "p1_a", name: "P1_A", run: "a", outputs: ["a"] });
+  const b = step({
+    id: "p1_b",
+    name: "P1_B",
+    if: a.outputs.a.equals("1"),
+    run: "b",
+    outputs: ["b"],
+  });
+  const d = step({ id: "p1_d", name: "P1_D", run: "d", outputs: ["d"] });
+  const e = step({
+    id: "p1_e",
+    name: "P1_E",
+    if: d.outputs.d.equals("1"),
+    run: "e",
+  });
+  const m = step({ id: "p1_m", name: "P1_M", run: "m" });
+  const m2 = step({ id: "p1_m2", name: "P1_M2", run: "m2" });
+  const a2 = step({ id: "p1_a2", name: "P1_A2", run: "a2" });
+  const ext = step({ id: "p1_ext", name: "P1_EXT", run: "ext" });
+  const extCond = step({
+    id: "p1_extc",
+    name: "P1_EXTC",
+    if: z.and(a.outputs.a.equals("1")),
+    run: "extc",
+  });
+  const bw = step({
+    id: "p1_bw",
+    name: "P1_BW",
+    if: w.or(a.outputs.a.equals("1")),
+    run: "bw",
+    outputs: ["b"],
+  });
+
+  // acyclic diamonds where Phase-2 `e -> d` absorbs Phase-1 `a -> (if b.b) d`
+  // (unconditional, conditional, multi-hop, mixed cond+uncond, unrelated
+  // listing on `a`, external widening, composite, OR edgeCond, failure())
+  for (
+    const list of [
+      [step.dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a)],
+      [step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a)],
+      [
+        step.if(x).dependsOn(
+          step.dependsOn(step.if(b.outputs.b.equals("1"))(d))(m),
+          e,
+        )(a),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.if(y).dependsOn(step.if(b.outputs.b.equals("1"))(d))(m),
+          e,
+        )(a),
+      ],
+      [
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+        step.if(y).dependsOn(d)(a),
+      ],
+      [
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+        step.if(y)(a),
+      ],
+      [
+        extCond,
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a, a2),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.dependsOn(step.if(b.outputs.b.equals("1"))(d))(m, m2),
+          e,
+        )(a),
+      ],
+      [
+        step.if(x).dependsOn(step.if(y.or(b.outputs.b.equals("1")))(d), e)(a),
+      ],
+      [
+        step.if(failure).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: P1_B\n"), false);
+    assertEquals(
+      out.indexOf("- name: P1_D\n") < out.indexOf("- name: P1_E\n") &&
+        out.indexOf("- name: P1_E\n") < out.indexOf("- name: P1_A\n"),
+      true,
+    );
+  }
+
+  // in-graph B (including mixed cond+uncond a -> d) resolves to D -> E -> A -> B
+  for (
+    const list of [
+      [
+        step.if(x.and(z))(d),
+        step.if(z)(b),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(z)(b),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+        step.if(y).dependsOn(d)(a),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("steps.p1_b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: P1_D\n") < out.indexOf("- name: P1_E\n") &&
+        out.indexOf("- name: P1_E\n") < out.indexOf("- name: P1_A\n") &&
+        out.indexOf("- name: P1_A\n") < out.indexOf("- name: P1_B\n"),
+      true,
+    );
+  }
+
+  // dormant in-graph B stays un-widened at matrix.w == '1'
+  const outDormant = stepsYaml([
+    step.if(w)(bw),
+    step.if(x).dependsOn(step.if(bw.outputs.b.equals("1"))(d), e)(a),
+  ]);
+  assertStringIncludes(
+    outDormant,
+    `- name: P1_BW\n        id: p1_bw\n        if: matrix.w == '1'`,
+  );
+  assertEquals(outDormant.includes("steps.p1_bw.outputs.b"), false);
+
+  // genuine cycle counterparts must still throw
+  const aOther = step({
+    id: "p1_ao",
+    name: "P1_AO",
+    run: "ao",
+    outputs: ["ao"],
+  });
+  const eOther = step({
+    id: "p1_eo",
+    name: "P1_EO",
+    if: d.outputs.d.equals("1"),
+    run: "eo",
+  });
+  const bBoth = step({
+    id: "p1_bb",
+    name: "P1_BB",
+    if: a.outputs.a.equals("1").and(aOther.outputs.ao.equals("1")),
+    run: "bb",
+    outputs: ["b"],
+  });
+  const r = step({ id: "p1_r", name: "P1_R", run: "r" });
+  const r1 = step({ id: "p1_r1", name: "P1_R1", run: "r1" });
+  const r2 = step({ id: "p1_r2", name: "P1_R2", run: "r2" });
+  const a1Dead = step({
+    id: "p1_a1d",
+    name: "P1_A1D",
+    if: y.not(),
+    run: "a1d",
+    outputs: ["a1"],
+  });
+  const a2Dead = step({
+    id: "p1_a2d",
+    name: "P1_A2D",
+    if: y.not(),
+    run: "a2d",
+  });
+  const bDead = step({
+    id: "p1_bd",
+    name: "P1_BD",
+    if: a1Dead.outputs.a1.equals("1"),
+    run: "bd",
+    outputs: ["b"],
+  });
+  const rOut = step({
+    id: "p1_ro",
+    name: "P1_RO",
+    run: "ro",
+    outputs: ["r"],
+  });
+  const qWiden = step({
+    id: "p1_qw",
+    name: "P1_QW",
+    if: x.and(rOut.outputs.r.equals("1")),
+    run: "qw",
+  });
+
+  // acyclic: contradictory composite dep/child, dead sibling alongside live
+  // sibling, unrelated listing on processed ext alongside absorbed (b)d,
+  // processed root r above Phase-1 diamond (cond, uncond, in-graph B, Phase-2
+  // widened rOut), and 2-root distinct-guard Phase-1 diamonds
+  for (
+    const list of [
+      [
+        step.if(x).dependsOn(
+          step.if(x.not().and(b.outputs.b.equals("1")))(d),
+          e,
+        )(a, a2),
+      ],
+      [
+        step.if(y).dependsOn(step.if(bDead.outputs.b.equals("1"))(d), e)(
+          a1Dead,
+          a2,
+        ),
+      ],
+      [
+        step.if(y).dependsOn(e)(a),
+        step.if(y).dependsOn(step.if(b.outputs.b.equals("1"))(d))(a, a2Dead),
+      ],
+      [
+        step.if(y).dependsOn(step.if(bDead.outputs.b.equals("1"))(d), e)(
+          a1Dead,
+          a2Dead,
+        ),
+      ],
+      [
+        step.if(y)(d),
+        step.if(y).dependsOn(step.if(b.outputs.b.equals("1"))(d))(ext),
+        step.if(x.and(z))(ext),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(r),
+      ],
+      [
+        step.dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(r),
+      ],
+      [
+        step.if(z)(b),
+        step.if(x).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(r),
+      ],
+      [
+        qWiden,
+        step.if(y).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(rOut),
+      ],
+      [
+        step.if(x).dependsOn(step.if(bBoth.outputs.b.equals("1"))(d), e)(a),
+        step.if(y).dependsOn(step.if(bBoth.outputs.b.equals("1"))(d), eOther)(
+          aOther,
+        ),
+      ],
+      [
+        step.if(y).dependsOn(
+          step.if(bBoth.outputs.b.equals("1"))(d),
+          step.dependsOn(eOther)(aOther),
+        )(r),
+        step.if(x).dependsOn(step.if(bBoth.outputs.b.equals("1"))(d), e)(a),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(
+      out.includes("steps.p1_b.outputs.b") ||
+        out.includes("steps.p1_bd.outputs.b") ||
+        out.includes("steps.p1_bb.outputs.b"),
+      false,
+    );
+  }
+
+  const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+  const cPhase2 = step({
+    id: "p1_c2",
+    name: "P1_C2",
+    if: dRef.outputs.d.equals("1"),
+    run: "c2",
+  });
+  for (
+    const list of [
+      [
+        step.if(x.and(b.outputs.b.equals("1")))(d),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(x.and(z).and(b.outputs.b.equals("1")))(d),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(x.and(z)).dependsOn(step.if(b.outputs.b.equals("1"))(d))(ext),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(x.and(z)).dependsOn(step.if(b.outputs.b.equals("1"))(d))(ext),
+        step.if(y).dependsOn(d)(ext),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(x.and(z)).dependsOn(step.if(b.outputs.b.equals("1"))(d))(ext),
+        step.if(y).dependsOn(d)(ext),
+        step.if(x).dependsOn(cPhase2, e)(a),
+      ],
+      [
+        step.if(x)(cPhase2),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(x).dependsOn(step.if(bBoth.outputs.b.equals("1"))(d))(a),
+        step.if(x).dependsOn(e)(aOther),
+      ],
+      [
+        step.if(x).dependsOn(step.if(bBoth.outputs.b.equals("1"))(d), e)(a),
+        step.if(y).dependsOn(step.if(bBoth.outputs.b.equals("1"))(d))(aOther),
+      ],
+      [
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d))(r),
+        step.if(x).dependsOn(e)(a),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.dependsOn(step.if(b.outputs.b.equals("1"))(d))(r),
+        )(r1),
+        step.if(x).dependsOn(step.dependsOn(step.dependsOn(e)(a))(r))(r2),
+      ],
+      [
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d))(r),
+        step.if(y).dependsOn(step.dependsOn(e)(a))(r),
+        step.if(x).dependsOn(e)(a),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(r),
+        step.if(x.and(z)).dependsOn(step.if(b.outputs.b.equals("1"))(d))(r2),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.if(z)(e),
+        )(a),
+      ],
+      [
+        extCond,
+        step.if(x).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.if(x)(e),
+        )(a),
+      ],
+      [
+        step.if(y)(b),
+        step.if(x).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.if(x)(e),
+        )(a),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.if(failure.and(b.outputs.b.equals("1")))(d),
+          e,
+        )(a),
+      ],
+      [
+        step.if(x.and(b.outputs.b.equals("1")).or(w))(d),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), e)(a),
+      ],
+      [
+        step.if(x.and(z).and(b.outputs.b.equals("1")))(d),
+        step.if(x).dependsOn(
+          step.if(b.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(r),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.dependsOn(step.if(b.outputs.b.equals("1"))(d))(r),
+        )(r1),
+        step.if(y).dependsOn(a)(r1),
+        step.if(x).dependsOn(step.dependsOn(step.dependsOn(e)(a))(r))(r2),
+      ],
+      [
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), a)(r),
+        step.if(y).dependsOn(step.dependsOn(e)(a))(r),
+        step.if(x).dependsOn(e)(a),
+      ],
+      [
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d), a)(r),
+        step.if(x).dependsOn(e)(a),
+      ],
+      [
+        qWiden,
+        step.if(y).dependsOn(step.if(b.outputs.b.equals("1"))(d), a)(rOut),
+        step.if(x).dependsOn(e)(a),
+      ],
+      [
+        step.if(x).dependsOn(e)(a),
+        step.if(x).dependsOn(step.if(b.outputs.b.equals("1"))(d))(a, a2),
+      ],
+    ]
+  ) {
+    assertThrows(
+      () => stepsYaml(list),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+});
