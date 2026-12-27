@@ -11900,3 +11900,433 @@ Deno.test("composite nested dependsOn edges record per-sibling depEdgeEntries ro
     );
   }
 });
+
+Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const ok = conditions.status.success();
+  const notOk = ok.not();
+  const always = conditions.status.always();
+
+  // 4-boundary: two symmetric diamond absorbers (sa1, sa2) plus two joint
+  // multi-root injectors (sa3, sa4) that must stay active together
+  {
+    const sa1 = step({
+      id: "bp4_a1",
+      name: "BP4_A1",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const sa2 = step({
+      id: "bp4_a2",
+      name: "BP4_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const sa3 = step({
+      id: "bp4_a3",
+      name: "BP4_A3",
+      run: "a3",
+      outputs: ["a3"],
+    });
+    const sa4 = step({
+      id: "bp4_a4",
+      name: "BP4_A4",
+      run: "a4",
+      outputs: ["a4"],
+    });
+    const sb = step({
+      id: "bp4_b",
+      name: "BP4_B",
+      if: z
+        .and(sa1.outputs.a1.equals("1"))
+        .and(sa2.outputs.a2.equals("1"))
+        .and(sa3.outputs.a3.equals("1"))
+        .and(sa4.outputs.a4.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const sd = step({ id: "bp4_d", name: "BP4_D", run: "d", outputs: ["d"] });
+    const sdRef = step.if(always.and(x).and(sb.outputs.b.equals("1")))(sd);
+    const sc = step({
+      id: "bp4_c",
+      name: "BP4_C",
+      if: always.and(sdRef.outputs.d.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+    const se1 = step({
+      id: "bp4_e1",
+      name: "BP4_E1",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e1",
+    });
+    const se2 = step({
+      id: "bp4_e2",
+      name: "BP4_E2",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e2",
+    });
+    const sm = step({ id: "bp4_m", name: "BP4_M", run: "m" });
+    const sm3 = step({ id: "bp4_m3", name: "BP4_M3", run: "m3" });
+
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
+            sa1,
+          ),
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
+            sa2,
+          ),
+          step.if(x.and(ok)).dependsOn(
+            sm,
+            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
+          )(sa3),
+          step.if(x.and(notOk)).dependsOn(sm)(sa4),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    // same 4-boundary cycle when sa3 and sa4 also carry narrow non-absorbing
+    // paths to sd (so all 4 boundary nodes reach sd avoiding sc and pruning
+    // must match [sa1, sa2] via the full-boundary combination search)
+    const se3 = step({
+      id: "bp4_e3",
+      name: "BP4_E3",
+      if: w.and(sd.outputs.d.equals("1")),
+      run: "e3",
+    });
+    const se4 = step({
+      id: "bp4_e4",
+      name: "BP4_E4",
+      if: w.and(sd.outputs.d.equals("1")),
+      run: "e4",
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
+            sa1,
+          ),
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
+            sa2,
+          ),
+          step.if(x.and(ok)).dependsOn(
+            sm,
+            se3,
+            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
+          )(sa3),
+          step.if(x.and(notOk)).dependsOn(sm, se4)(sa4),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 5-boundary: one absorber-path node (sa0, narrow se0 under w) is also
+  // required alongside (sa3, sa4) to inject the cycle, so removing all 3
+  // absorber-path nodes fails while removing [sa1, sa2] detects the cycle
+  {
+    const sa0 = step({
+      id: "bp5_a0",
+      name: "BP5_A0",
+      run: "a0",
+      outputs: ["a0"],
+    });
+    const sa1 = step({
+      id: "bp5_a1",
+      name: "BP5_A1",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const sa2 = step({
+      id: "bp5_a2",
+      name: "BP5_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const sa3 = step({
+      id: "bp5_a3",
+      name: "BP5_A3",
+      run: "a3",
+      outputs: ["a3"],
+    });
+    const sa4 = step({
+      id: "bp5_a4",
+      name: "BP5_A4",
+      run: "a4",
+      outputs: ["a4"],
+    });
+    const sd = step({ id: "bp5_d", name: "BP5_D", run: "d", outputs: ["d"] });
+    const se0 = step({
+      id: "bp5_e0",
+      name: "BP5_E0",
+      if: w.and(sd.outputs.d.equals("1")),
+      run: "e0",
+    });
+    const se1 = step({
+      id: "bp5_e1",
+      name: "BP5_E1",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e1",
+    });
+    const se2 = step({
+      id: "bp5_e2",
+      name: "BP5_E2",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e2",
+    });
+    const sb = step({
+      id: "bp5_b",
+      name: "BP5_B",
+      if: z
+        .and(sa0.outputs.a0.equals("1"))
+        .and(sa1.outputs.a1.equals("1"))
+        .and(sa2.outputs.a2.equals("1"))
+        .and(sa3.outputs.a3.equals("1"))
+        .and(sa4.outputs.a4.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const sdRef = step.if(always.and(x).and(sb.outputs.b.equals("1")))(sd);
+    const sc = step({
+      id: "bp5_c",
+      name: "BP5_C",
+      if: always.and(sdRef.outputs.d.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+    const sm = step({ id: "bp5_m", name: "BP5_M", run: "m" });
+    const sm3 = step({ id: "bp5_m3", name: "BP5_M3", run: "m3" });
+
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
+            sa1,
+          ),
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
+            sa2,
+          ),
+          step.if(x.and(ok).and(k)).dependsOn(
+            sm,
+            se0,
+            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
+          )(sa0),
+          step.if(x.and(ok).and(k.not())).dependsOn(sm)(sa3),
+          step.if(x.and(notOk)).dependsOn(sm)(sa4),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 6-boundary: 4 absorber-path nodes where 2 (sa0, sa5) are part of the joint
+  // injector and 2 (sa1, sa2) are symmetric absorbers (exercises k=2 search)
+  {
+    const sa0 = step({
+      id: "bp6_a0",
+      name: "BP6_A0",
+      run: "a0",
+      outputs: ["a0"],
+    });
+    const sa5 = step({
+      id: "bp6_a5",
+      name: "BP6_A5",
+      run: "a5",
+      outputs: ["a5"],
+    });
+    const sa1 = step({
+      id: "bp6_a1",
+      name: "BP6_A1",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const sa2 = step({
+      id: "bp6_a2",
+      name: "BP6_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const sa3 = step({
+      id: "bp6_a3",
+      name: "BP6_A3",
+      run: "a3",
+      outputs: ["a3"],
+    });
+    const sa4 = step({
+      id: "bp6_a4",
+      name: "BP6_A4",
+      run: "a4",
+      outputs: ["a4"],
+    });
+    const sd = step({ id: "bp6_d", name: "BP6_D", run: "d", outputs: ["d"] });
+    const se0 = step({
+      id: "bp6_e0",
+      name: "BP6_E0",
+      if: w.and(sd.outputs.d.equals("1")),
+      run: "e0",
+    });
+    const se5 = step({
+      id: "bp6_e5",
+      name: "BP6_E5",
+      if: w.and(sd.outputs.d.equals("1")),
+      run: "e5",
+    });
+    const se1 = step({
+      id: "bp6_e1",
+      name: "BP6_E1",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e1",
+    });
+    const se2 = step({
+      id: "bp6_e2",
+      name: "BP6_E2",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e2",
+    });
+    const sb = step({
+      id: "bp6_b",
+      name: "BP6_B",
+      if: z
+        .and(sa0.outputs.a0.equals("1"))
+        .and(sa5.outputs.a5.equals("1"))
+        .and(sa1.outputs.a1.equals("1"))
+        .and(sa2.outputs.a2.equals("1"))
+        .and(sa3.outputs.a3.equals("1"))
+        .and(sa4.outputs.a4.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const sdRef = step.if(always.and(x).and(sb.outputs.b.equals("1")))(sd);
+    const sc = step({
+      id: "bp6_c",
+      name: "BP6_C",
+      if: always.and(sdRef.outputs.d.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+    const sm = step({ id: "bp6_m", name: "BP6_M", run: "m" });
+    const sm3 = step({ id: "bp6_m3", name: "BP6_M3", run: "m3" });
+
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
+            sa1,
+          ),
+          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
+            sa2,
+          ),
+          step.if(x.and(ok).and(k).and(p)).dependsOn(
+            sm,
+            se0,
+            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
+          )(sa0),
+          step.if(x.and(ok).and(k).and(p.not())).dependsOn(sm, se5)(sa5),
+          step.if(x.and(ok).and(k.not())).dependsOn(sm)(sa3),
+          step.if(x.and(notOk)).dependsOn(sm)(sa4),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // acyclic 4-boundary diamond control: all four boundary nodes are genuine
+  // diamond ancestors, so no subset is pruned and SB is omitted cleanly
+  {
+    const sa1 = step({
+      id: "bpa_a1",
+      name: "BPA_A1",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const sa2 = step({
+      id: "bpa_a2",
+      name: "BPA_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const sa3 = step({
+      id: "bpa_a3",
+      name: "BPA_A3",
+      run: "a3",
+      outputs: ["a3"],
+    });
+    const sa4 = step({
+      id: "bpa_a4",
+      name: "BPA_A4",
+      run: "a4",
+      outputs: ["a4"],
+    });
+    const sd = step({ id: "bpa_d", name: "BPA_D", run: "d", outputs: ["d"] });
+    const se1 = step({
+      id: "bpa_e1",
+      name: "BPA_E1",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e1",
+    });
+    const se2 = step({
+      id: "bpa_e2",
+      name: "BPA_E2",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e2",
+    });
+    const se3 = step({
+      id: "bpa_e3",
+      name: "BPA_E3",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e3",
+    });
+    const se4 = step({
+      id: "bpa_e4",
+      name: "BPA_E4",
+      if: always.and(sd.outputs.d.equals("1")),
+      run: "e4",
+    });
+    const sb = step({
+      id: "bpa_b",
+      name: "BPA_B",
+      if: z
+        .and(sa1.outputs.a1.equals("1"))
+        .and(sa2.outputs.a2.equals("1"))
+        .and(sa3.outputs.a3.equals("1"))
+        .and(sa4.outputs.a4.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const sdRef = step.if(always.and(x).and(sb.outputs.b.equals("1")))(sd);
+    const sc = step({
+      id: "bpa_c",
+      name: "BPA_C",
+      if: always.and(sdRef.outputs.d.equals("1")),
+      run: "c",
+      outputs: ["c"],
+    });
+
+    const out = stepsYaml([
+      step.if(always.and(x).and(k).and(sc.outputs.c.equals("1"))).dependsOn(
+        se1,
+      )(sa1),
+      step.if(always.and(x).and(k).and(sc.outputs.c.equals("1"))).dependsOn(
+        se2,
+      )(sa2),
+      step.if(always.and(x).and(k.not()).and(sc.outputs.c.equals("1")))
+        .dependsOn(se3)(sa3),
+      step.if(always.and(x).and(k.not()).and(sc.outputs.c.equals("1")))
+        .dependsOn(se4)(sa4),
+    ]);
+    assertEquals(out.includes("- name: BPA_B\n"), false);
+    assertEquals(
+      out.indexOf("- name: BPA_D\n") < out.indexOf("- name: BPA_C\n") &&
+        out.indexOf("- name: BPA_C\n") < out.indexOf("- name: BPA_A1\n"),
+      true,
+    );
+  }
+});
