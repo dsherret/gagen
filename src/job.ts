@@ -89,14 +89,15 @@ export interface ReusableJobConfig {
   if?: ConditionLike;
   permissions?: Permissions;
   concurrency?: { group: string; cancelInProgress?: boolean | string };
-  continueOnError?: boolean | string;
   uses: string;
   with?: Record<string, ConfigValue>;
   secrets?: "inherit" | Record<string, ConfigValue>;
 }
 
 /** Configuration for a job, without its identity or steps. */
-export type JobConfig = StepsJobConfig | ReusableJobConfig;
+export type JobConfig =
+  | StepsJobConfig
+  | (ReusableJobConfig & { continueOnError?: never });
 
 /** A steps job as declared in a `workflow({ jobs })` array. */
 export interface StepsJobDef extends StepsJobConfig {
@@ -111,7 +112,9 @@ export interface ReusableJobDef extends ReusableJobConfig {
 }
 
 /** A job as declared in a `workflow({ jobs })` array. */
-export type JobDef = StepsJobDef | ReusableJobDef;
+export type JobDef =
+  | StepsJobDef
+  | (ReusableJobDef & { continueOnError?: never });
 
 // --- per-job dependency graph ---
 
@@ -614,6 +617,14 @@ export class Job implements ExpressionSource {
     },
   ) {
     assertValidJobId(id);
+    if (
+      "uses" in config &&
+      (config as { continueOnError?: unknown }).continueOnError != null
+    ) {
+      throw new Error(
+        `Job "${id}" calls a reusable workflow (\`uses\`), which does not support \`continueOnError\`.`,
+      );
+    }
     this.#id = id;
     this.#config = config;
 
@@ -930,10 +941,6 @@ export class Job implements ExpressionSource {
         result.secrets = config.secrets === "inherit"
           ? "inherit"
           : serializeConfigValues(config.secrets);
-      }
-
-      if (config.continueOnError != null) {
-        result["continue-on-error"] = config.continueOnError;
       }
 
       return result;

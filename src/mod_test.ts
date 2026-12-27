@@ -9,6 +9,7 @@ import {
   defineMatrix,
   expr,
   job,
+  type ReusableJobConfig,
   step,
   StepRef,
   workflow,
@@ -5350,30 +5351,43 @@ jobs:
   );
 });
 
-Deno.test("reusable job continue-on-error serializes correctly", () => {
+Deno.test("reusable job rejects continue-on-error at compile time and runtime", () => {
   setup();
 
-  const wf = workflow({
-    name: "ci",
-    on: {},
-    jobs: [
-      {
-        id: "lint",
+  const _reusableConfig: ReusableJobConfig = {
+    uses: "org/repo/.github/workflows/lint.yml@main",
+    // @ts-expect-error GitHub Actions does not support continue-on-error on reusable workflow caller jobs
+    continueOnError: true,
+  };
+  void _reusableConfig;
+
+  assertThrows(
+    () =>
+      workflow({
+        name: "ci",
+        on: {},
+        jobs: [
+          {
+            id: "lint",
+            // @ts-expect-error reusable job in workflow({ jobs }) rejects continueOnError
+            uses: "org/repo/.github/workflows/lint.yml@main",
+            continueOnError: true,
+          },
+        ],
+      }),
+    Error,
+    'Job "lint" calls a reusable workflow (`uses`), which does not support `continueOnError`.',
+  );
+
+  assertThrows(
+    () =>
+      job("lint", {
+        // @ts-expect-error reusable job() rejects continueOnError
         uses: "org/repo/.github/workflows/lint.yml@main",
         continueOnError: true,
-      },
-    ],
-  });
-
-  assertEquals(
-    wf.toYamlString(),
-    `name: ci
-on: {}
-jobs:
-  lint:
-    uses: org/repo/.github/workflows/lint.yml@main
-    continue-on-error: true
-`,
+      }),
+    Error,
+    'Job "lint" calls a reusable workflow (`uses`), which does not support `continueOnError`.',
   );
 });
 

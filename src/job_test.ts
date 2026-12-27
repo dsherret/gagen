@@ -1155,7 +1155,6 @@ Deno.test("reusable job keys serialize in a stable order", () => {
         concurrency: { group: "g" },
         with: { v: "1" },
         secrets: { TOKEN: "x" },
-        continueOnError: true,
       }),
     ],
   });
@@ -1176,7 +1175,6 @@ jobs:
       v: '1'
     secrets:
       TOKEN: x
-    continue-on-error: true
 `,
   );
 });
