@@ -521,6 +521,7 @@ function throwInvalidParallelMember(composite: Step<string>): never {
 interface FlattenHooks {
   onLeafContext?: (step: Step<string>, ctx: ConditionLike | undefined) => void;
   onDepEdge?: (owner: Step<string>, dep: Step<string>) => void;
+  shouldSkipWiden?: (step: Step<string>) => boolean;
 }
 
 /**
@@ -595,26 +596,31 @@ function flattenStepLike(
 
       // apply deps once with aggregate context, add to all children's dep sets.
       // deps are not group members — they are hoisted to run before the group.
-      for (const dep of item.dependencies) {
-        const depSteps = flattenStepLike(
-          dep,
-          graph,
-          false,
-          [],
-          deferredAfterDeps,
-          membership,
-          droppedSteps,
-          compositeDepsCtx,
-          undefined,
-          forcedDropped,
-          undefined,
-          hooks,
-        );
-        for (const { step: s } of contributed) {
-          const entry = graph.get(s)!;
-          for (const { step: ds, relativeCond } of depSteps) {
-            recordDepEdge(entry, ds, relativeCond);
-            hooks?.onDepEdge?.(s, ds);
+      const skipCompositeDeps = hooks?.shouldSkipWiden != null &&
+        contributed.length > 0 &&
+        contributed.every(({ step: s }) => hooks.shouldSkipWiden!(s));
+      if (!skipCompositeDeps) {
+        for (const dep of item.dependencies) {
+          const depSteps = flattenStepLike(
+            dep,
+            graph,
+            false,
+            [],
+            deferredAfterDeps,
+            membership,
+            droppedSteps,
+            compositeDepsCtx,
+            undefined,
+            forcedDropped,
+            undefined,
+            hooks,
+          );
+          for (const { step: s } of contributed) {
+            const entry = graph.get(s)!;
+            for (const { step: ds, relativeCond } of depSteps) {
+              recordDepEdge(entry, ds, relativeCond);
+              hooks?.onDepEdge?.(s, ds);
+            }
           }
         }
       }
@@ -651,28 +657,30 @@ function flattenStepLike(
     const entry = ensureEntry(graph, step);
     if (isLeaf) leafSteps.push(step);
     if (parallelGroup) recordMember(membership, parallelGroup, step);
-    applyContextCondition(entry, effectiveCtx);
-    hooks?.onLeafContext?.(step, effectiveCtx);
-    // include step's config.if in the dep context. both the context and the
-    // config.if are filtered so output-referencing conditions don't propagate
-    // to dependencies (which would create a circular condition dependency).
-    const depContext = combineAndConditions(
-      propagatableCondition(effectiveCtx),
-      propagatableConfigIf(step),
-    );
-    for (const dep of item.dependencies) {
-      flattenDep(
-        dep,
-        step,
-        entry,
-        graph,
-        deferredAfterDeps,
-        membership,
-        droppedSteps,
-        depContext,
-        forcedDropped,
-        hooks,
+    if (!hooks?.shouldSkipWiden?.(step)) {
+      applyContextCondition(entry, effectiveCtx);
+      hooks?.onLeafContext?.(step, effectiveCtx);
+      // include step's config.if in the dep context. both the context and the
+      // config.if are filtered so output-referencing conditions don't propagate
+      // to dependencies (which would create a circular condition dependency).
+      const depContext = combineAndConditions(
+        propagatableCondition(effectiveCtx),
+        propagatableConfigIf(step),
       );
+      for (const dep of item.dependencies) {
+        flattenDep(
+          dep,
+          step,
+          entry,
+          graph,
+          deferredAfterDeps,
+          membership,
+          droppedSteps,
+          depContext,
+          forcedDropped,
+          hooks,
+        );
+      }
     }
     for (const dep of item.afterDependencies) {
       deferredAfterDeps.push({ step, target: dep });
@@ -719,8 +727,10 @@ function flattenStepLike(
   const entry = ensureEntry(graph, item);
   if (isLeaf) leafSteps.push(item);
   if (parallelGroup) recordMember(membership, parallelGroup, item);
-  applyContextCondition(entry, effectiveCtx);
-  hooks?.onLeafContext?.(item, effectiveCtx);
+  if (!hooks?.shouldSkipWiden?.(item)) {
+    applyContextCondition(entry, effectiveCtx);
+    hooks?.onLeafContext?.(item, effectiveCtx);
+  }
   return [{ step: item, relativeCond: relativeCondition }];
 }
 
@@ -1471,6 +1481,19 @@ function runConditionSourceDeps(
                   propagatableCondition(targetCtx),
                   propagatableConfigIf(srcStep),
                 );
+                const stepFlattenHooks: FlattenHooks = {
+                  ...flattenHooks,
+                  onLeafContext: (leaf, ctx) => {
+                    flattenHooks.onLeafContext?.(leaf, ctx);
+                    if (!processed.has(leaf)) {
+                      adj.add(leaf);
+                      recordWidened(step, leaf);
+                    }
+                  },
+                  shouldSkipWiden: (target) =>
+                    processed.has(target) &&
+                    reachableInAdjacency(target, processedAdj).has(step),
+                };
                 for (const dep of source.dependencies) {
                   flattenDep(
                     dep,
@@ -1482,7 +1505,7 @@ function runConditionSourceDeps(
                     droppedSteps,
                     refDepCtx,
                     forcedDropped,
-                    flattenHooks,
+                    stepFlattenHooks,
                   );
                 }
                 for (const dep of source.afterDependencies) {
@@ -1547,6 +1570,10 @@ function runConditionSourceDeps(
   // cycles (not in graph and unreachable from any unprocessed graph step), then
   // drop inactive candidate edges only from source SCCs of the unprocessed
   // subgraph so upstream cycles finish widening downstream steps first
+  const stalledSourceSccs: {
+    rev: Set<Step<string>>;
+    sim: SimulatedSccContexts;
+  }[] = [];
   while (true) {
     drainReady();
 
@@ -1729,7 +1756,16 @@ function runConditionSourceDeps(
         }
       }
     }
-    if (!droppedAny) break;
+    if (!droppedAny) {
+      const seenInfos = new Set<object>();
+      for (const info of sccInfoByNode.values()) {
+        if (info.isSourceScc && info.sim && !seenInfos.has(info)) {
+          seenInfos.add(info);
+          stalledSourceSccs.push({ rev: info.rev, sim: info.sim });
+        }
+      }
+      break;
+    }
   }
 
   // remaining unprocessed steps belong to (or sit downstream of) a real cycle;
@@ -1753,6 +1789,39 @@ function runConditionSourceDeps(
       cycleQueue.push(s);
     }
   };
+  // flush Phase-2-activated StepRef edges that kept stalled source SCCs alive
+  for (const { rev, sim } of stalledSourceSccs) {
+    for (const [owner, deps] of sim.activatedRefDeps) {
+      if (!rev.has(owner)) continue;
+      const candRefs = candRefDepTargets.get(owner);
+      if (!candRefs) continue;
+      for (const dep of deps) {
+        if (!rev.has(dep) || !candRefs.has(dep)) continue;
+        ensureEntry(graph, owner);
+        ensureEntry(graph, dep);
+        graph.get(owner)!.deps.add(dep);
+        enqueueCycleStep(owner);
+        enqueueCycleStep(dep);
+      }
+    }
+    for (const [owner, simEntry] of sim.phase2Entries) {
+      if (!rev.has(owner)) continue;
+      liveCondStepSources(owner, simEntry, forcedDropped, droppedSteps);
+    }
+    for (const [owner, liveDeps] of sim.unenteredLiveSources) {
+      if (!rev.has(owner)) continue;
+      const candConds = candCondTargets.get(owner);
+      if (!candConds) continue;
+      for (const dep of liveDeps) {
+        if (!rev.has(dep) || !candConds.has(dep)) continue;
+        ensureEntry(graph, owner);
+        ensureEntry(graph, dep);
+        graph.get(owner)!.deps.add(dep);
+        enqueueCycleStep(owner);
+        enqueueCycleStep(dep);
+      }
+    }
+  }
   const visitedCycleRefs = new Map<StepRef<string>, Set<string>>();
   for (let i = 0; i < cycleQueue.length; i++) {
     const step = cycleQueue[i];
@@ -2203,6 +2272,11 @@ interface SimulatedSccContexts {
    */
   dependsOnEntries: Map<Step<string>, GraphEntry>;
   /**
+   * Simulated entries for all SCC members (in-graph and un-entered) after
+   * Phase 2 context propagation.
+   */
+  phase2Entries: Map<Step<string>, GraphEntry>;
+  /**
    * Simulated entries for un-entered (`!graph.has(s)`) SCC members after full
    * SCC context propagation.
    */
@@ -2251,6 +2325,7 @@ function simulateSccContexts(
   if (!hasUnentered && !hasPendingProp && !hasUnactivatedRefDep) {
     return {
       dependsOnEntries: new Map(),
+      phase2Entries: new Map(),
       unenteredEntries: new Map(),
       unenteredLiveSources: new Map(),
       activatedRefDeps: new Map(),
@@ -2269,6 +2344,7 @@ function simulateSccContexts(
   if (!hasUnentered && !hasUnactivatedRefDep) {
     return {
       dependsOnEntries: sim.simEntries,
+      phase2Entries: new Map(),
       unenteredEntries: new Map(),
       unenteredLiveSources: new Map(),
       activatedRefDeps: new Map(),
@@ -2303,6 +2379,7 @@ function simulateSccContexts(
   }
   return {
     dependsOnEntries,
+    phase2Entries: sim.simEntries,
     unenteredEntries,
     unenteredLiveSources,
     activatedRefDeps: sim.activatedRefDeps,
