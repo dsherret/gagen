@@ -7,6 +7,8 @@ import {
   ExpressionValue,
   isAlwaysFalse,
   isAlwaysTrue,
+  mergeDuplicateSources,
+  mergeMatchingAndChildSources,
   propertyAccess,
 } from "./expression.ts";
 import {
@@ -551,30 +553,24 @@ function flattenDep(
 function addConditionSourceDeps(
   graph: Map<Step<string>, GraphEntry>,
 ): void {
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const [step, entry] of [...graph]) {
-      const effective = effectiveConditionOf(step, entry);
-      if (effective != null && isAlwaysFalse(effective)) continue;
-      for (const cond of [step.config.if, ...entry.contexts]) {
-        if (cond != null && isAlwaysFalse(cond)) continue;
-        const sources = cond instanceof Condition
-          ? cond.sources
-          : cond instanceof ExpressionValue
-          ? cond[internal.allSources]
-          : undefined;
-        if (sources == null) continue;
-        for (const source of sources) {
-          if (!(source instanceof Step)) continue;
-          const srcStep = source as Step<string>;
-          if (!graph.has(srcStep)) {
-            ensureEntry(graph, srcStep);
-            changed = true;
-          }
-          entry.deps.add(srcStep);
-        }
+  const queue = [...graph.keys()];
+  for (let i = 0; i < queue.length; i++) {
+    const step = queue[i];
+    const entry = graph.get(step)!;
+    const effective = effectiveConditionOf(step, entry);
+    if (
+      effective == null || isAlwaysFalse(effective) || isAlwaysTrue(effective)
+    ) {
+      continue;
+    }
+    for (const source of effective.sources) {
+      if (!(source instanceof Step)) continue;
+      const srcStep = source as Step<string>;
+      if (!graph.has(srcStep)) {
+        ensureEntry(graph, srcStep);
+        queue.push(srcStep);
       }
+      entry.deps.add(srcStep);
     }
   }
 }
@@ -837,7 +833,11 @@ export class Job implements ExpressionSource {
 
     // fields common to both job kinds
     collectJobSources(config.name, jobSources);
-    collectJobSources(config.if, jobSources);
+    if (
+      config.if != null && !isAlwaysTrue(config.if) && !isAlwaysFalse(config.if)
+    ) {
+      collectJobSources(config.if, jobSources);
+    }
 
     if ("uses" in config) {
       // Reusable workflow job — collect from with/secrets. `secrets: "inherit"`
@@ -1236,17 +1236,22 @@ function waitCancelTargets(step: Step<string>): Step<string>[] | undefined {
  * so that absorption can still match compound conditions against their parents.
  */
 function simplifyOrConditions(
-  conditions: Condition[],
+  input: Condition[],
 ): Condition | undefined {
-  if (conditions.length === 0) return undefined;
-  if (conditions.length === 1) return conditions[0];
+  if (input.length === 0) return undefined;
+  if (input.length === 1) return input[0];
 
   // 1. dedup by expression string and drop always-false branches when any
   // non-false branch exists
-  let terms = deduplicateConditions([...conditions]);
+  let terms = deduplicateConditions([...input]);
   const liveTerms = terms.filter((t) => !isAlwaysFalse(t));
   if (liveTerms.length > 0) terms = liveTerms;
   if (terms.length <= 1) return terms[0];
+  if (terms.some(isAlwaysTrue)) {
+    return terms.some(containsStatusCheck)
+      ? conditions.status.always()
+      : undefined;
+  }
 
   // 2. dedup AND-terms within each condition
   terms = terms.map(deduplicateAndTerms);
@@ -1278,12 +1283,15 @@ function simplifyOrConditions(
 }
 
 function deduplicateConditions(terms: Condition[]): Condition[] {
-  const seen = new Set<string>();
+  const indexByExpr = new Map<string, number>();
   const unique: Condition[] = [];
   for (const c of terms) {
     const expr = c.toExpression();
-    if (!seen.has(expr)) {
-      seen.add(expr);
+    const existing = indexByExpr.get(expr);
+    if (existing !== undefined) {
+      unique[existing] = mergeDuplicateSources(unique[existing], c);
+    } else {
+      indexByExpr.set(expr, unique.length);
       unique.push(c);
     }
   }
@@ -1295,12 +1303,15 @@ function deduplicateAndTerms(c: Condition): Condition {
   const children = c[internal.flattenAnd]();
   if (children.length <= 1) return c;
 
-  const seen = new Set<string>();
+  const indexByExpr = new Map<string, number>();
   const unique: Condition[] = [];
   for (const child of children) {
     const expr = child.toExpression();
-    if (!seen.has(expr)) {
-      seen.add(expr);
+    const existing = indexByExpr.get(expr);
+    if (existing !== undefined) {
+      unique[existing] = mergeDuplicateSources(unique[existing], child);
+    } else {
+      indexByExpr.set(expr, unique.length);
       unique.push(child);
     }
   }
@@ -1311,7 +1322,7 @@ function deduplicateAndTerms(c: Condition): Condition {
   for (let i = 1; i < unique.length; i++) {
     result = result.and(unique[i]);
   }
-  return result;
+  return result[internal.withSources](c.sources);
 }
 
 /**
@@ -1336,9 +1347,12 @@ function complementEliminate(terms: Condition[]): Condition[] {
         if (merged !== undefined) {
           terms[i] = merged;
           terms.splice(j, 1);
-          // re-flatten in case the merged result is an OR
+          // re-flatten in case the merged result is an OR, unless the outer
+          // wrapper carries sources that aren't tracked on any individual child
           const flattened = terms[i][internal.flattenOr]();
-          if (flattened.length > 1) {
+          if (
+            flattened.length > 1 && !hasWrapperOnlySources(terms[i], flattened)
+          ) {
             terms.splice(i, 1, ...flattened);
           }
           changed = true;
@@ -1363,9 +1377,17 @@ function tryComplementMerge(
   const bChildren = b[internal.flattenAnd]();
 
   const aMap = new Map<string, Condition>();
-  for (const c of aChildren) aMap.set(c.toExpression(), c);
+  for (const c of aChildren) {
+    const expr = c.toExpression();
+    const prev = aMap.get(expr);
+    aMap.set(expr, prev ? mergeDuplicateSources(prev, c) : c);
+  }
   const bMap = new Map<string, Condition>();
-  for (const c of bChildren) bMap.set(c.toExpression(), c);
+  for (const c of bChildren) {
+    const expr = c.toExpression();
+    const prev = bMap.get(expr);
+    bMap.set(expr, prev ? mergeDuplicateSources(prev, c) : c);
+  }
 
   const aOnly: Condition[] = [];
   let commonCount = 0;
@@ -1383,10 +1405,15 @@ function tryComplementMerge(
 
   if (commonCount === 0) return "tautology";
 
-  // reconstruct from a's AND-children, excluding the complementary term
+  // reconstruct from a's common AND-children, carrying over sources from b's
+  // matching common children
   const aOnlyExpr = aOnly[0].toExpression();
-  const filtered = aChildren.filter((c) => c.toExpression() !== aOnlyExpr);
-  if (filtered.length === 0) return "tautology";
+  const filtered: Condition[] = [];
+  for (const [expr, cond] of aMap) {
+    if (expr === aOnlyExpr) continue;
+    const bMatch = bMap.get(expr);
+    filtered.push(bMatch ? mergeDuplicateSources(cond, bMatch) : cond);
+  }
 
   let result = filtered[0];
   for (let i = 1; i < filtered.length; i++) {
@@ -1434,12 +1461,32 @@ function applyAbsorption(terms: Condition[]): Condition[] {
   const survivingHasStatusCheck = termSets.some(
     ({ condition }, i) => !absorbed.has(i) && containsStatusCheck(condition),
   );
+  const kept = termSets.map(
+    ({ condition }, i) =>
+      !absorbed.has(i) ||
+      (!survivingHasStatusCheck && containsStatusCheck(condition)),
+  );
+
+  // carry sources of matching AND-children from absorbed branches onto any
+  // surviving branch that absorbs them
+  for (let j = 0; j < termSets.length; j++) {
+    if (kept[j]) continue;
+    for (let i = 0; i < termSets.length; i++) {
+      if (!kept[i]) continue;
+      if (
+        termSets[i].terms.size <= termSets[j].terms.size &&
+        isSubsetOf(termSets[i].terms, termSets[j].terms)
+      ) {
+        termSets[i].condition = mergeMatchingAndChildSources(
+          termSets[i].condition,
+          termSets[j].condition,
+        );
+      }
+    }
+  }
+
   return termSets
-    .filter(
-      ({ condition }, i) =>
-        !absorbed.has(i) ||
-        (!survivingHasStatusCheck && containsStatusCheck(condition)),
-    )
+    .filter((_, i) => kept[i])
     .map(({ condition }) => condition);
 }
 
@@ -1470,11 +1517,18 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
 
   if (common.size === 0) return undefined;
 
-  // get common Condition objects from the first term's children
-  const firstChildren = terms[0][internal.flattenAnd]();
-  const commonConditions = firstChildren.filter((c) =>
-    common.has(c.toExpression())
-  );
+  // collect merged sources for each common AND-term across all branches,
+  // preserving the first branch's order
+  const commonByExpr = new Map<string, Condition>();
+  for (const term of terms) {
+    for (const c of term[internal.flattenAnd]()) {
+      const expr = c.toExpression();
+      if (!common.has(expr)) continue;
+      const prev = commonByExpr.get(expr);
+      commonByExpr.set(expr, prev ? mergeDuplicateSources(prev, c) : c);
+    }
+  }
+  const commonConditions = [...commonByExpr.values()];
 
   // build remainders for each OR term
   const remainders: Condition[] = [];
@@ -1515,6 +1569,16 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
 
   result = result.and(orPart);
   return result;
+}
+
+function hasWrapperOnlySources(
+  parent: Condition,
+  children: Condition[],
+): boolean {
+  for (const source of parent.sources) {
+    if (!children.some((c) => c.sources.has(source))) return true;
+  }
+  return false;
 }
 
 // --- topological sort ---
@@ -1756,11 +1820,10 @@ function collectJobSourcesFromGraph(
   stepOwners?: Map<Step<string>, Job[]>,
 ): void {
   for (const [step, entry] of graph) {
-    if (isDroppedStep(step, graph)) continue;
-    collectJobSources(step.config.if, out);
-    for (const ctx of entry.contexts) {
-      if (isAlwaysFalse(ctx)) continue;
-      collectJobSources(ctx, out);
+    const effective = effectiveConditionOf(step, entry);
+    if (effective != null && isAlwaysFalse(effective)) continue;
+    if (effective != null && !isAlwaysTrue(effective)) {
+      collectJobSources(effective, out);
     }
     if (step.config.with) collectJobSources(step.config.with, out);
     if (step.config.env) collectJobSources(step.config.env, out);

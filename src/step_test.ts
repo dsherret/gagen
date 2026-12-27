@@ -1103,6 +1103,439 @@ jobs:
   );
 });
 
+Deno.test("simplified-away condition sources do not pull in steps or cause cycles", () => {
+  setup();
+  const main = isBranch("main");
+  const shared = step({ name: "Shared", run: "shared" });
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+
+  // absorption eliminates check.outputs.ok, so check is not pulled in
+  assertEquals(
+    stepsYaml([
+      step.if(main)(shared),
+      step.if(main.and(check.outputs.ok.equals("true")))(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: github.ref == 'refs/heads/main'
+        run: shared
+`,
+  );
+
+  // absorption also avoids a false cycle when check depends on shared
+  assertEquals(
+    stepsYaml([
+      step.if(main)(shared),
+      step.if(main.and(check.outputs.ok.equals("true")))(shared),
+      step.if(main).dependsOn(shared)(check),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: github.ref == 'refs/heads/main'
+        run: shared
+      - name: Check
+        id: check
+        if: github.ref == 'refs/heads/main'
+        run: echo ok=true >> $GITHUB_OUTPUT
+`,
+  );
+
+  // complement cancellation eliminates check.outputs.ok, so check is not pulled in
+  assertEquals(
+    stepsYaml([
+      step.if(check.outputs.ok.equals("true"))(shared),
+      step.if(check.outputs.ok.notEquals("true"))(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        run: shared
+`,
+  );
+
+  // always-true effective condition does not pull in check
+  assertEquals(
+    stepsYaml([
+      step.if(check.outputs.ok.equals("true").or(true))(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        run: shared
+`,
+  );
+
+  // status-check + always-true simplifies to always() without pulling in check
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.status.failure().and(check.outputs.ok.equals("true")))(
+        shared,
+      ),
+      step.if(conditions.isTrue())(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: always()
+        run: shared
+`,
+  );
+
+  // .or(true) on a status-check condition drops check's source, avoids cycles,
+  // and keeps remaining terms propagatable to dependencies
+  const dep = step({ name: "Dep", run: "dep" });
+  const alwaysFromStatusOrTrue = conditions.status.failure()
+    .and(check.outputs.ok.equals("true"))
+    .or(true);
+  assertEquals(
+    stepsYaml([
+      step.if(alwaysFromStatusOrTrue)(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: always()
+        run: shared
+`,
+  );
+  assertEquals(
+    stepsYaml([
+      step.if(alwaysFromStatusOrTrue)(shared),
+      step.if(conditions.status.always()).dependsOn(shared)(check),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: always()
+        run: shared
+      - name: Check
+        id: check
+        if: always()
+        run: echo ok=true >> $GITHUB_OUTPUT
+`,
+  );
+  assertEquals(
+    stepsYaml([
+      step.dependsOn(dep).if(alwaysFromStatusOrTrue.and(main))(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dep
+        if: always() && github.ref == 'refs/heads/main'
+        run: dep
+      - name: Shared
+        if: always() && github.ref == 'refs/heads/main'
+        run: shared
+`,
+  );
+
+  // partial complement merge drops only the cancelled complement's source while
+  // preserving the common term (with or without status checks)
+  assertEquals(
+    stepsYaml([
+      step.if(main.and(check.outputs.ok.equals("true")))(shared),
+      step.if(main.and(check.outputs.ok.notEquals("true")))(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: github.ref == 'refs/heads/main'
+        run: shared
+`,
+  );
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.status.failure().and(check.outputs.ok.equals("true")))(
+        shared,
+      ),
+      step.if(
+        conditions.status.failure().and(check.outputs.ok.notEquals("true")),
+      )(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: failure()
+        run: shared
+`,
+  );
+});
+
+Deno.test("condition simplification preserves sources across mixed raw and typed terms", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("2");
+  const check = step({
+    id: "check",
+    name: "Check",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const other = step({
+    id: "other",
+    name: "Other",
+    run: "echo v=1 >> $GITHUB_OUTPUT",
+    outputs: ["v"],
+  });
+  const rawCheck = "steps.check.outputs.ok == 'true'";
+  const target = step({ name: "Target", run: "target" });
+
+  // deduplicateConditions: raw first, typed second
+  assertEquals(
+    stepsYaml([
+      step.if(rawCheck)(target),
+      step.if(check.outputs.ok.equals("true"))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+
+  // tryComplementMerge: common term raw in first branch, typed in second
+  assertEquals(
+    stepsYaml([
+      step.if(x).if(rawCheck)(target),
+      step.if(x.not()).if(check.outputs.ok.equals("true"))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+
+  // applyAbsorption: raw surviving term inherits matching source while dropping absorbed extra source
+  assertEquals(
+    stepsYaml([
+      step.if(rawCheck)(target),
+      step.if(check.outputs.ok.equals("true").and(other.outputs.v.equals("1")))(
+        target,
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+
+  // extractCommonFactors: common term raw in first branch, typed in second
+  assertEquals(
+    stepsYaml([
+      step.if(x).if(rawCheck)(target),
+      step.if(y).if(check.outputs.ok.equals("true"))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: steps.check.outputs.ok == 'true' && (matrix.x == '1' || matrix.y == '2')
+        run: target
+`,
+  );
+
+  // tryComplementMerge + complementEliminate flattenOr preserves sources on nested OR children
+  const untypedCheck = expr("steps.check.outputs.ok").equals("true");
+  assertEquals(
+    stepsYaml([
+      step.if(x).if(y.or(untypedCheck))(target),
+      step.if(x.not()).if(y.or(check.outputs.ok.equals("true")))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: matrix.y == '2' || steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+
+  // deduplicateConditions + ctx.and(configIf) absorption preserves sources on nested OR children
+  const targetWithUntypedIf = step({
+    name: "Target",
+    if: untypedCheck,
+    run: "target",
+  });
+  assertEquals(
+    stepsYaml([
+      step.if(y.or(untypedCheck))(targetWithUntypedIf),
+      step.if(y.or(check.outputs.ok.equals("true")))(targetWithUntypedIf),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+
+  // applyAbsorption preserves nested OR child sources across subsequent ctx.and(configIf) absorption
+  const z = expr("matrix.z").equals("3");
+  assertEquals(
+    stepsYaml([
+      step.if(x.and(y.or(untypedCheck)))(targetWithUntypedIf),
+      step.if(
+        x.and(y.or(check.outputs.ok.equals("true"))).and(z).and(
+          other.outputs.v.equals("1"),
+        ),
+      )(targetWithUntypedIf),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: matrix.x == '1' && steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+
+  // extractCommonFactors preserves nested OR child sources across subsequent ctx.and(configIf) absorption
+  assertEquals(
+    stepsYaml([
+      step.if(x.and(y.or(untypedCheck)))(targetWithUntypedIf),
+      step.if(z.and(y.or(check.outputs.ok.equals("true"))))(
+        targetWithUntypedIf,
+      ),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: (matrix.x == '1' || matrix.z == '3') && steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+
+  // multi-pass mixed raw/typed: deduplicateConditions + tryComplementMerge drops cancelled source and keeps common source
+  const untypedOther = expr("steps.other.outputs.v").equals("1");
+  assertEquals(
+    stepsYaml([
+      step.if(untypedOther.and(untypedCheck))(target),
+      step.if(other.outputs.v.equals("1").and(check.outputs.ok.equals("true")))(
+        target,
+      ),
+      step.if(untypedOther.not().and(untypedCheck))(target),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        id: check
+        run: echo ok=true >> $GITHUB_OUTPUT
+      - name: Target
+        if: steps.check.outputs.ok == 'true'
+        run: target
+`,
+  );
+});
+
 Deno.test("the same step in two jobs resolves conditions independently", () => {
   setup();
   const shared = step({ name: "Shared", run: "s" });
