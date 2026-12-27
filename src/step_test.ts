@@ -11595,3 +11595,162 @@ Deno.test("in-graph source SCC members keep Phase-2 live condition sources and p
     }
   }
 });
+
+Deno.test("coversCondition splits OR and factored AND-over-OR branches for diamond ancestors", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const c = expr("matrix.c").equals("1");
+  const d = expr("matrix.d").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const failure = conditions.status.failure();
+
+  const stepA = step({ id: "cov_a", name: "COV_A", run: "a", outputs: ["a"] });
+  const stepB = step({
+    id: "cov_b",
+    name: "COV_B",
+    if: stepA.outputs.a.equals("1"),
+    run: "b",
+    outputs: ["b"],
+  });
+  const stepD = step({ id: "cov_d", name: "COV_D", run: "d", outputs: ["d"] });
+  const dRef = step.if(stepB.outputs.b.equals("1"))(stepD);
+  const stepC = step({
+    id: "cov_c",
+    name: "COV_C",
+    if: dRef.outputs.d.equals("1"),
+    run: "c",
+    outputs: ["c"],
+  });
+  const stepE = step({
+    id: "cov_e",
+    name: "COV_E",
+    if: stepD.outputs.d.equals("1"),
+    run: "e",
+    outputs: ["e"],
+  });
+
+  // multi-branch OR `(a && b) || c` and factored `a && (b || c)` on root stepA
+  // both cover `a && b && z` so the diamond resolves without a false cycle
+  for (
+    const list of [
+      [
+        step.if(a.and(b).and(z)).dependsOn(stepC, stepE)(stepA),
+        step.if(a.and(b)).dependsOn(stepE)(stepA),
+        step.if(c).dependsOn(stepE)(stepA),
+      ],
+      [
+        step.if(a.and(b).and(z)).dependsOn(stepC, stepE)(stepA),
+        step.if(a.and(b)).dependsOn(stepE)(stepA),
+        step.if(a.and(c)).dependsOn(stepE)(stepA),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: COV_B\n"), false);
+    assertEquals(
+      out.indexOf("- name: COV_D\n") < out.indexOf("- name: COV_C\n") &&
+        out.indexOf("- name: COV_D\n") < out.indexOf("- name: COV_E\n") &&
+        out.indexOf("- name: COV_C\n") < out.indexOf("- name: COV_A\n") &&
+        out.indexOf("- name: COV_E\n") < out.indexOf("- name: COV_A\n"),
+      true,
+    );
+  }
+
+  // `a || (!a && b)` covers `a && b` directly via branch absorption without
+  // complement-merging `a && b` against `!a && b`
+  const stepM = step({ id: "cov_m", name: "COV_M", run: "m" });
+  const stepCB = step({
+    id: "cov_cb",
+    name: "COV_CB",
+    if: b.and(dRef.outputs.d.equals("1")),
+    run: "cb",
+    outputs: ["cb"],
+  });
+  const outComp = stepsYaml([
+    step.if(a).dependsOn(step.dependsOn(stepCB)(stepM), stepE)(stepA),
+    step.if(a.not().and(b)).dependsOn(stepE)(stepA),
+  ]);
+  assertEquals(outComp.includes("- name: COV_B\n"), false);
+  assertEquals(
+    outComp.indexOf("- name: COV_D\n") < outComp.indexOf("- name: COV_CB\n") &&
+      outComp.indexOf("- name: COV_CB\n") <
+        outComp.indexOf("- name: COV_M\n") &&
+      outComp.indexOf("- name: COV_M\n") < outComp.indexOf("- name: COV_A\n"),
+    true,
+  );
+
+  // factored `c1` retains its unexpanded cover when narrower `c1 && bigOr`
+  // exceeds expandOrBranches's branch cap (32)
+  const x1 = expr("matrix.x1").equals("1");
+  const y1 = expr("matrix.y1").equals("1");
+  const x2 = expr("matrix.x2").equals("1");
+  const y2 = expr("matrix.y2").equals("1");
+  const c1 = x1.or(y1).and(x2.or(y2));
+  let bigOr = expr("matrix.z0").equals("1");
+  for (let i = 1; i <= 8; i++) {
+    bigOr = bigOr.or(expr(`matrix.z${i}`).equals("1"));
+  }
+  const outCap = stepsYaml([
+    step.if(c1.and(bigOr)).dependsOn(stepC, stepE)(stepA),
+    step.if(c1).dependsOn(stepE)(stepA),
+  ]);
+  assertEquals(outCap.includes("- name: COV_B\n"), false);
+  assertEquals(
+    outCap.indexOf("- name: COV_D\n") < outCap.indexOf("- name: COV_C\n") &&
+      outCap.indexOf("- name: COV_C\n") < outCap.indexOf("- name: COV_A\n"),
+    true,
+  );
+
+  // depth-2 nested OR-in-AND via coversWithConfig: `((a && (b || c)) || d) &&
+  // failure() && z` distributes recursively to cover `a && (b || c) && failure() && z`
+  const stepCF = step({
+    id: "cov_cf",
+    name: "COV_CF",
+    if: failure.and(z).and(dRef.outputs.d.equals("1")),
+    run: "cf",
+    outputs: ["cf"],
+  });
+  const stepEF = step({
+    id: "cov_ef",
+    name: "COV_EF",
+    if: failure.and(stepD.outputs.d.equals("1")),
+    run: "ef",
+    outputs: ["ef"],
+  });
+  const outDepth2 = stepsYaml([
+    step.if(a.and(b.or(c))).dependsOn(stepCF, stepEF)(stepA),
+    step.if(d)(stepA),
+  ]);
+  assertEquals(outDepth2.includes("- name: COV_B\n"), false);
+  assertEquals(
+    outDepth2.indexOf("- name: COV_D\n") <
+        outDepth2.indexOf("- name: COV_CF\n") &&
+      outDepth2.indexOf("- name: COV_D\n") <
+        outDepth2.indexOf("- name: COV_EF\n") &&
+      outDepth2.indexOf("- name: COV_CF\n") <
+        outDepth2.indexOf("- name: COV_A\n") &&
+      outDepth2.indexOf("- name: COV_EF\n") <
+        outDepth2.indexOf("- name: COV_A\n"),
+    true,
+  );
+
+  // tautology simplified before AND-over-OR expansion (x && (a || b),
+  // x && !(a || b), !x -> true) still covers an arbitrary narrower branch z
+  const x = expr("matrix.x").equals("1");
+  const ab = a.or(b);
+  const outTaut = stepsYaml([
+    step.if(z).dependsOn(stepC, stepE)(stepA),
+    step.if(x.and(ab)).dependsOn(stepE)(stepA),
+    step.if(x.and(ab.not())).dependsOn(stepE)(stepA),
+    step.if(x.not()).dependsOn(stepE)(stepA),
+  ]);
+  assertEquals(outTaut.includes("- name: COV_B\n"), false);
+  assertEquals(
+    outTaut.indexOf("- name: COV_D\n") < outTaut.indexOf("- name: COV_C\n") &&
+      outTaut.indexOf("- name: COV_D\n") < outTaut.indexOf("- name: COV_E\n") &&
+      outTaut.indexOf("- name: COV_C\n") < outTaut.indexOf("- name: COV_A\n") &&
+      outTaut.indexOf("- name: COV_E\n") < outTaut.indexOf("- name: COV_A\n"),
+    true,
+  );
+});
