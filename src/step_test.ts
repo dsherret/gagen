@@ -11754,3 +11754,149 @@ Deno.test("coversCondition splits OR and factored AND-over-OR branches for diamo
     true,
   );
 });
+
+Deno.test("composite nested dependsOn edges record per-sibling depEdgeEntries roots", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const s1 = step({ id: "cn_s1", name: "CN_S1", run: "s1", outputs: ["s1"] });
+  const s2 = step({ id: "cn_s2", name: "CN_S2", run: "s2", outputs: ["s2"] });
+  const b = step({
+    id: "cn_b",
+    name: "CN_B",
+    if: s1.outputs.s1.equals("1"),
+    run: "b",
+    outputs: ["b"],
+  });
+  const d = step({ id: "cn_d", name: "CN_D", run: "d", outputs: ["d"] });
+  const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+  const c = step({
+    id: "cn_c",
+    name: "CN_C",
+    if: dRef.outputs.d.equals("1"),
+    run: "c",
+    outputs: ["c"],
+  });
+  const e = step({
+    id: "cn_e",
+    name: "CN_E",
+    if: d.outputs.d.equals("1"),
+    run: "e",
+    outputs: ["e"],
+  });
+  const mid = step({
+    id: "cn_mid",
+    name: "CN_MID",
+    run: "mid",
+    outputs: ["mid"],
+  });
+  const mid2 = step({
+    id: "cn_mid2",
+    name: "CN_MID2",
+    run: "mid2",
+    outputs: ["mid2"],
+  });
+
+  // sibling s2 independently drives mid -> c -> d -> b without s1/e across
+  // sequential composites, parallel composites, and nested composites in deps
+  for (
+    const list of [
+      [
+        step.if(x).dependsOn(e)(s1),
+        step.if(x).dependsOn(mid.dependsOn(c))(s1, s2),
+      ],
+      [
+        step.if(x).dependsOn(e)(s1),
+        step.if(x).dependsOn(mid.dependsOn(c)).parallel(s1, s2),
+      ],
+      [
+        step.if(x).dependsOn(e)(s1),
+        step.if(x).dependsOn(step.dependsOn(c)(mid, mid2))(s1, s2),
+      ],
+    ]
+  ) {
+    assertThrows(
+      () => stepsYaml(list),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // siblings whose own context makes the composite's nested dep dead do not
+  // receive depEdgeEntries attribution (no false cycle across dead config.if,
+  // contradictory StepRef.if on mid/c, mid.config.if, parallel, or external s3)
+  const y = expr("matrix.y").equals("1");
+  const s2Dead = step({
+    id: "cn_s2d",
+    name: "CN_S2D",
+    if: y.not(),
+    run: "s2d",
+  });
+  const s3 = step({ id: "cn_s3", name: "CN_S3", run: "s3" });
+  const dRefY = step.if(y.and(b.outputs.b.equals("1")))(d);
+  const cY = step({
+    id: "cn_cy",
+    name: "CN_CY",
+    if: dRefY.outputs.d.equals("1"),
+    run: "cy",
+  });
+  const midY = step({
+    id: "cn_midy",
+    name: "CN_MIDY",
+    if: y,
+    run: "midy",
+  });
+  for (
+    const list of [
+      [
+        step.if(y).dependsOn(e)(s1),
+        step.if(y)(mid),
+        step.if(y).dependsOn(mid.dependsOn(cY))(s1, s2Dead),
+      ],
+      [
+        step.if(y).dependsOn(e)(s1),
+        step.if(y)(mid),
+        step.if(y).dependsOn(mid.dependsOn(cY)).parallel(s1, s2Dead),
+      ],
+      [
+        step.if(y).dependsOn(e)(s1),
+        step.if(y)(mid),
+        step.dependsOn(step.if(y).dependsOn(cY)(mid))(
+          step.if(y)(s1),
+          step.if(y.not())(s2),
+        ),
+      ],
+      [
+        step.if(y).dependsOn(e)(s1),
+        step.if(y)(midY),
+        step.dependsOn(midY.dependsOn(cY))(
+          step.if(y)(s1),
+          step.if(y.not())(s2),
+        ),
+      ],
+      [
+        step.if(y).dependsOn(e)(s1),
+        step.if(y)(mid),
+        step.dependsOn(mid.dependsOn(step.if(y)(cY)))(
+          step.if(y)(s1),
+          step.if(y.not())(s2),
+        ),
+      ],
+      [
+        step.if(y).dependsOn(e)(s1),
+        step.if(y).dependsOn(mid)(s3),
+        step.dependsOn(step.if(y).dependsOn(cY)(mid))(
+          step.if(y)(s1),
+          step.if(y.not())(s2),
+        ),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: CN_B\n"), false);
+    assertEquals(
+      out.indexOf("- name: CN_D\n") < out.indexOf("- name: CN_CY\n") &&
+        out.indexOf("- name: CN_CY\n") < out.indexOf("- name: CN_S1\n"),
+      true,
+    );
+  }
+});
