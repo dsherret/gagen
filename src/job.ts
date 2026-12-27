@@ -977,58 +977,53 @@ function runConditionSourceDeps(
       graph,
       candCondTargets,
     );
-    const simulatedByNode = new Map<
+    const sccInfoByNode = new Map<
       Step<string>,
-      Map<Step<string>, GraphEntry>
+      {
+        isSourceScc: boolean;
+        rev: Set<Step<string>>;
+        sim?: SimulatedSccContexts;
+      }
     >();
     let droppedAny = false;
     for (const step of liveUnprocessed) {
       const prevCondTargets = candCondTargets.get(step);
       if (!prevCondTargets || prevCondTargets.size === 0) continue;
 
-      const entry = graph.get(step);
-      let live: Set<Step<string>> | undefined;
-      if (entry) {
-        live = liveCondSources(step, entry);
-        let hasInactive = false;
-        for (const dep of prevCondTargets) {
-          if (!live.has(dep)) {
-            hasInactive = true;
+      let info = sccInfoByNode.get(step);
+      if (!info) {
+        const fwd = reachableInAdjacency(step, forwardAdj);
+        const rev = reachableInAdjacency(step, reverseAdj);
+        let isSourceScc = true;
+        for (const u of rev) {
+          if (!fwd.has(u)) {
+            isSourceScc = false;
             break;
           }
         }
-        if (!hasInactive) continue;
-      }
-
-      const fwd = reachableInAdjacency(step, forwardAdj);
-      const rev = reachableInAdjacency(step, reverseAdj);
-      let isSourceScc = true;
-      for (const u of rev) {
-        if (!fwd.has(u)) {
-          isSourceScc = false;
-          break;
+        info = { isSourceScc, rev };
+        if (isSourceScc) {
+          // every node in a source SCC shares the exact same `rev` set
+          for (const u of rev) sccInfoByNode.set(u, info);
+        } else {
+          sccInfoByNode.set(step, info);
         }
       }
-      if (!isSourceScc) continue;
+      if (!info.isSourceScc) continue;
 
-      if (!entry) {
-        let simEntries = simulatedByNode.get(step);
-        if (!simEntries) {
-          simEntries = simulateUnenteredSccContexts(
-            rev,
-            graph,
-            propagatedToNode,
-          );
-          for (const u of rev) simulatedByNode.set(u, simEntries);
-        }
-        const simEntry = simEntries.get(step);
-        if (!simEntry) continue;
-        live = liveCondSources(step, simEntry);
+      const entry = graph.get(step);
+      if (!info.sim) {
+        info.sim = simulateSccContexts(info.rev, graph, propagatedToNode);
       }
+      const evalEntry = entry
+        ? (info.sim.dependsOnEntries.get(step) ?? entry)
+        : info.sim.unenteredEntries.get(step);
+      if (!evalEntry) continue;
+      const live = liveCondSources(step, evalEntry);
 
       const pinned = pinnedEdges.get(step);
       for (const dep of [...prevCondTargets]) {
-        if (!live!.has(dep) && rev.has(dep) && !pinned?.has(dep)) {
+        if (!live.has(dep) && info.rev.has(dep) && !pinned?.has(dep)) {
           prevCondTargets.delete(dep);
           if (!entry?.deps.has(dep)) {
             decrementUpstream(dep);
@@ -1051,10 +1046,14 @@ function runConditionSourceDeps(
       cycleQueued.add(step);
     }
   }
+  const cycleForwarded = cycleQueue.length > 0
+    ? forwardPendingDependsOn(cycleQueued, graph, propagatedToNode)
+    : undefined;
   for (let i = 0; i < cycleQueue.length; i++) {
     const step = cycleQueue[i];
     const entry = graph.get(step)!;
-    const targets = new Set<Step<string>>(liveCondSources(step, entry));
+    const evalEntry = cycleForwarded?.get(step) ?? entry;
+    const targets = new Set<Step<string>>(liveCondSources(step, evalEntry));
     const pinned = pinnedEdges.get(step);
     if (pinned) {
       for (const dep of pinned) targets.add(dep);
@@ -1216,29 +1215,152 @@ function reachableInAdjacency(
   return visited;
 }
 
+interface SimulatedSccContexts {
+  /**
+   * Cloned in-graph SCC entries after forwarding only external pending
+   * `propagatedToNode` contexts down in-SCC `dependsOn` edges (never widening
+   * in-graph members via in-SCC condition-source edges).
+   */
+  dependsOnEntries: Map<Step<string>, GraphEntry>;
+  /**
+   * Simulated entries for un-entered (`!graph.has(s)`) SCC members after full
+   * SCC context propagation.
+   */
+  unenteredEntries: Map<Step<string>, GraphEntry>;
+}
+
 /**
- * Simulates context propagation across a source SCC (forwarding pending
- * `propagatedToNode` contexts down in-SCC `dependsOn` edges and propagating
- * live condition-source edges across cloned in-graph and un-entered SCC
- * members) without mutating `graph`. Returns simulated entries for un-entered
- * (`!graph.has(s)`) SCC members so absorbed back-edges can be detected.
+ * Simulates context propagation across a source SCC without mutating `graph`.
+ *
+ * Phase 1 forwards only external pending `propagatedToNode` contexts
+ * transitively down in-SCC `dependsOn` edges (`dependsOnEntries`), allowing
+ * in-graph SCC members to detect back-edges absorbed by an already-processed
+ * upstream consumer without self-widening in-graph condition-source cycles.
+ *
+ * Phase 2 (when un-entered steps exist in the SCC) propagates live
+ * condition-source edges and resulting `dependsOn` forwarding across all SCC
+ * members to compute `unenteredEntries`.
  */
-function simulateUnenteredSccContexts(
+function simulateSccContexts(
   scc: ReadonlySet<Step<string>>,
   graph: Map<Step<string>, GraphEntry>,
   propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+): SimulatedSccContexts {
+  let hasUnentered = false;
+  let hasPendingProp = false;
+  for (const step of scc) {
+    if (!graph.has(step)) {
+      hasUnentered = true;
+    } else if ((propagatedToNode.get(step)?.length ?? 0) > 0) {
+      hasPendingProp = true;
+    }
+  }
+  if (!hasUnentered && !hasPendingProp) {
+    return { dependsOnEntries: new Map(), unenteredEntries: new Map() };
+  }
+
+  const sim = createDependsOnSim(scc, graph, propagatedToNode);
+  sim.drainDependsOn();
+
+  if (!hasUnentered) {
+    return {
+      dependsOnEntries: sim.simEntries,
+      unenteredEntries: new Map(),
+    };
+  }
+
+  // snapshot Phase 1 entries before Phase 2 simulates in-SCC condition-source edges
+  const dependsOnEntries = new Map<Step<string>, GraphEntry>();
+  for (const [step, entry] of sim.simEntries) {
+    dependsOnEntries.set(step, {
+      deps: entry.deps,
+      depEdgeConditions: entry.depEdgeConditions,
+      afterDeps: entry.afterDeps,
+      contexts: [...entry.contexts],
+      hasUnconditionalContext: entry.hasUnconditionalContext,
+    });
+  }
+
+  // propagate live condition-source edges (and resulting dependsOn forwarding)
+  // across SCC members up to the maximum simple-path depth
+  for (let round = 0; round < scc.size; round++) {
+    const toApply: { target: Step<string>; cond: Condition }[] = [];
+    for (const [step, entry] of sim.simEntries) {
+      const effective = effectiveConditionOf(step, entry);
+      if (
+        effective == null || isAlwaysFalse(effective) || isAlwaysTrue(effective)
+      ) {
+        continue;
+      }
+      let depContext: Condition | undefined;
+      for (const source of effective.sources) {
+        if (!(source instanceof Step)) continue;
+        const srcStep = source as Step<string>;
+        if (!scc.has(srcStep)) continue;
+        depContext ??= toCondition(propagatableCondition(effective)!);
+        toApply.push({ target: srcStep, cond: depContext });
+      }
+    }
+
+    let changed = false;
+    for (const { target, cond } of toApply) {
+      if (sim.applyBranch(target, cond)) {
+        changed = true;
+      }
+    }
+
+    if (sim.drainDependsOn()) changed = true;
+    if (!changed) break;
+  }
+
+  const unenteredEntries = new Map<Step<string>, GraphEntry>();
+  for (const [step, entry] of sim.simEntries) {
+    if (!graph.has(step)) unenteredEntries.set(step, entry);
+  }
+  return { dependsOnEntries, unenteredEntries };
+}
+
+/**
+ * Computes cloned `GraphEntry` copies for `nodes` after transitively
+ * forwarding pending `propagatedToNode` contexts down `dependsOn` edges within
+ * `nodes`, without mutating `graph`.
+ */
+function forwardPendingDependsOn(
+  nodes: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
 ): Map<Step<string>, GraphEntry> {
+  let hasPendingProp = false;
+  for (const step of nodes) {
+    if ((propagatedToNode.get(step)?.length ?? 0) > 0) {
+      hasPendingProp = true;
+      break;
+    }
+  }
+  if (!hasPendingProp) return new Map();
+
+  const sim = createDependsOnSim(nodes, graph, propagatedToNode);
+  sim.drainDependsOn();
+  return sim.simEntries;
+}
+
+function createDependsOnSim(
+  scope: ReadonlySet<Step<string>>,
+  graph: Map<Step<string>, GraphEntry>,
+  propagatedToNode: ReadonlyMap<Step<string>, Condition[]>,
+): {
+  simEntries: Map<Step<string>, GraphEntry>;
+  applyBranch: (target: Step<string>, cond: Condition) => boolean;
+  drainDependsOn: () => boolean;
+} {
   const simEntries = new Map<Step<string>, GraphEntry>();
-  const simPropagated = new Map<Step<string>, Condition[]>();
+  const allPropagated = new Map<Step<string>, Condition[]>();
+  const dirty = new Set<Step<string>>();
   const seenBranches = new Map<Step<string>, Map<string, Set<Step<string>>>>();
 
-  let hasUnentered = false;
-  for (const step of scc) {
+  for (const step of scope) {
     const entry = graph.get(step);
-    if (!entry) {
-      hasUnentered = true;
-      continue;
-    }
+    if (!entry) continue;
     simEntries.set(step, {
       deps: new Set(entry.deps),
       depEdgeConditions: entry.depEdgeConditions,
@@ -1248,16 +1370,16 @@ function simulateUnenteredSccContexts(
     });
     const extra = propagatedToNode.get(step);
     if (extra && extra.length > 0) {
-      simPropagated.set(step, [...extra]);
+      allPropagated.set(step, [...extra]);
+      dirty.add(step);
     }
   }
-  if (!hasUnentered) return new Map();
 
-  const applySimBranch = (
+  const applyBranch = (
     target: Step<string>,
     cond: Condition,
   ): boolean => {
-    if (!scc.has(target) || isDeadCondition(cond)) return false;
+    if (!scope.has(target) || isDeadCondition(cond)) return false;
     let entry = simEntries.get(target);
     if (!entry) {
       entry = {
@@ -1276,7 +1398,7 @@ function simulateUnenteredSccContexts(
       seenBranches.set(target, seen);
     }
     let added = false;
-    let targetExtra = simPropagated.get(target);
+    let targetExtra = allPropagated.get(target);
     for (const branch of splitPropagatedOrBranches(cond)) {
       const expr = branch.toExpression();
       let seenStepSources = seen.get(expr);
@@ -1296,58 +1418,108 @@ function simulateUnenteredSccContexts(
       applyContextCondition(entry, branch);
       if (!targetExtra) {
         targetExtra = [];
-        simPropagated.set(target, targetExtra);
+        allPropagated.set(target, targetExtra);
       }
       targetExtra.push(branch);
       added = true;
     }
+    if (added) dirty.add(target);
     return added;
   };
 
-  // forward pending propagated contexts transitively down in-SCC dependsOn edges
-  const drainSimPropagated = (): boolean => {
-    let anyChanged = false;
-    for (let round = 0; round < scc.size && simPropagated.size > 0; round++) {
-      const pending = [...simPropagated.entries()];
-      simPropagated.clear();
-      let roundChanged = false;
-      for (const [step, extra] of pending) {
-        const entry = simEntries.get(step);
-        if (
-          !entry || entry.deps.size === 0 || isDeadCondition(step.config.if)
-        ) {
-          continue;
-        }
-        const mergedExtra = simplifyOrConditions(extra)!;
-        const branches = splitPropagatedOrBranches(mergedExtra);
-        const cfgIf = propagatableConfigIf(step);
-        for (const dep of entry.deps) {
-          if (!scc.has(dep)) continue;
-          const edgeConds = entry.depEdgeConditions.get(dep);
-          for (const branch of branches) {
-            const baseCtx = combineAndConditions(
-              propagatableCondition(branch),
-              cfgIf,
-            );
-            if (edgeConds == null) {
-              if (
-                baseCtx != null && applySimBranch(dep, toCondition(baseCtx))
-              ) {
-                roundChanged = true;
-              }
-            } else {
-              for (const edgeCond of edgeConds) {
-                const childCtx = combineAndConditions(baseCtx, edgeCond);
-                if (
-                  childCtx != null &&
-                  applySimBranch(dep, toCondition(childCtx))
-                ) {
-                  roundChanged = true;
-                }
-              }
+  const forwardStep = (step: Step<string>): boolean => {
+    const entry = simEntries.get(step);
+    const extra = allPropagated.get(step);
+    if (
+      !entry || !extra || extra.length === 0 || entry.deps.size === 0 ||
+      isDeadCondition(step.config.if)
+    ) {
+      return false;
+    }
+    const mergedExtra = simplifyOrConditions(extra)!;
+    const branches = splitPropagatedOrBranches(mergedExtra);
+    const cfgIf = propagatableConfigIf(step);
+    let stepChanged = false;
+    for (const dep of entry.deps) {
+      if (!scope.has(dep)) continue;
+      const edgeConds = entry.depEdgeConditions.get(dep);
+      for (const branch of branches) {
+        const baseCtx = combineAndConditions(
+          propagatableCondition(branch),
+          cfgIf,
+        );
+        if (edgeConds == null) {
+          if (baseCtx != null && applyBranch(dep, toCondition(baseCtx))) {
+            stepChanged = true;
+          }
+        } else {
+          for (const edgeCond of edgeConds) {
+            const childCtx = combineAndConditions(baseCtx, edgeCond);
+            if (childCtx != null && applyBranch(dep, toCondition(childCtx))) {
+              stepChanged = true;
             }
           }
         }
+      }
+    }
+    return stepChanged;
+  };
+
+  // forward cumulative propagated contexts down in-scope dependsOn edges in
+  // topological order so each step simplifies all upstream branches together
+  const drainDependsOn = (): boolean => {
+    if (dirty.size === 0) return false;
+    let anyChanged = false;
+
+    const reachable = new Set<Step<string>>(dirty);
+    const walk = [...dirty];
+    for (let i = 0; i < walk.length; i++) {
+      const entry = simEntries.get(walk[i]);
+      if (!entry) continue;
+      for (const dep of entry.deps) {
+        if (scope.has(dep) && !reachable.has(dep)) {
+          reachable.add(dep);
+          walk.push(dep);
+        }
+      }
+    }
+
+    const inDeg = new Map<Step<string>, number>();
+    for (const s of reachable) inDeg.set(s, 0);
+    for (const s of reachable) {
+      const entry = simEntries.get(s);
+      if (!entry) continue;
+      for (const dep of entry.deps) {
+        if (reachable.has(dep)) inDeg.set(dep, inDeg.get(dep)! + 1);
+      }
+    }
+
+    const ready: Step<string>[] = [];
+    for (const [s, deg] of inDeg) {
+      if (deg === 0) ready.push(s);
+    }
+    for (let i = 0; i < ready.length; i++) {
+      const step = ready[i];
+      if (dirty.delete(step) && forwardStep(step)) {
+        anyChanged = true;
+      }
+      const entry = simEntries.get(step);
+      if (!entry) continue;
+      for (const dep of entry.deps) {
+        if (!reachable.has(dep)) continue;
+        const next = inDeg.get(dep)! - 1;
+        inDeg.set(dep, next);
+        if (next === 0) ready.push(dep);
+      }
+    }
+
+    // fallback for any remaining dirty nodes inside or downstream of a dependsOn cycle
+    for (let round = 0; round < scope.size && dirty.size > 0; round++) {
+      const pending = [...dirty];
+      dirty.clear();
+      let roundChanged = false;
+      for (const step of pending) {
+        if (forwardStep(step)) roundChanged = true;
       }
       if (roundChanged) anyChanged = true;
       else break;
@@ -1355,45 +1527,7 @@ function simulateUnenteredSccContexts(
     return anyChanged;
   };
 
-  drainSimPropagated();
-
-  // propagate live condition-source edges (and resulting dependsOn forwarding)
-  // across SCC members up to the maximum simple-path depth
-  for (let round = 0; round < scc.size; round++) {
-    const toApply: { target: Step<string>; cond: Condition }[] = [];
-    for (const [step, entry] of simEntries) {
-      const effective = effectiveConditionOf(step, entry);
-      if (
-        effective == null || isAlwaysFalse(effective) || isAlwaysTrue(effective)
-      ) {
-        continue;
-      }
-      let depContext: Condition | undefined;
-      for (const source of effective.sources) {
-        if (!(source instanceof Step)) continue;
-        const srcStep = source as Step<string>;
-        if (!scc.has(srcStep)) continue;
-        depContext ??= toCondition(propagatableCondition(effective)!);
-        toApply.push({ target: srcStep, cond: depContext });
-      }
-    }
-
-    let changed = false;
-    for (const { target, cond } of toApply) {
-      if (applySimBranch(target, cond)) {
-        changed = true;
-      }
-    }
-
-    if (drainSimPropagated()) changed = true;
-    if (!changed) break;
-  }
-
-  const unenteredResult = new Map<Step<string>, GraphEntry>();
-  for (const [step, entry] of simEntries) {
-    if (!graph.has(step)) unenteredResult.set(step, entry);
-  }
-  return unenteredResult;
+  return { simEntries, applyBranch, drainDependsOn };
 }
 
 function cloneGraph(
