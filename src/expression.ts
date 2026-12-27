@@ -1181,13 +1181,16 @@ function assertTruthyTernaryValue(value: TernaryValue): void {
 
 function isStaticallyFalsy(value: TernaryValue): boolean {
   if (value instanceof ExpressionValue) {
-    const expression = value.expression;
-    if (literalTypeOf(expression) === "string") {
-      return unquoteStringLiteral(expression) === "";
-    }
-    return expression === "false" || expression === "0";
+    const trimmed = value.expression.trim();
+    return (
+      trimmed === "''" ||
+      trimmed === "false" ||
+      trimmed === "null" ||
+      trimmed === "NaN" ||
+      (trimmed.length > 0 && Number(trimmed) === 0)
+    );
   }
-  return value === false || value === 0 || value === "";
+  return value === false || value === 0 || value === "" || Number.isNaN(value);
 }
 
 // whether a condition needs parentheses when used as `cond && value`
