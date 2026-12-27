@@ -186,10 +186,15 @@ function combineAndConditions(
 }
 
 /**
- * Returns a condition suitable for passing down to dependencies, or undefined
- * if it references step outputs (which would create circular condition
- * dependencies — a dependency cannot be gated on an output produced by a step
- * that runs after it).
+ * Returns a condition suitable for passing down to dependencies.
+ *
+ * Returns `undefined` only when `condition` is `undefined` (a genuinely
+ * unconditional encounter). When a condition references step outputs (which
+ * would create circular condition dependencies — a dependency cannot be gated
+ * on an output produced by a step that runs after it), returns `always()` if
+ * the condition contains a status check or `conditions.isTrue()` otherwise, so
+ * the dependency stays ungated without erasing status checks from other
+ * dependents.
  */
 function propagatableCondition(
   condition: ConditionLike | undefined,
@@ -215,10 +220,11 @@ function propagatableCondition(
   if (hasStepSource) {
     // dropping a step-output condition leaves the dependency ungated; if the
     // original condition had a status check, emit always() so GitHub does not
-    // inject an implicit success() check
+    // inject an implicit success() check. otherwise return isTrue() rather
+    // than undefined so another dependent's status check is not erased.
     return containsStatusCheck(toCondition(condition))
       ? conditions.status.always()
-      : undefined;
+      : conditions.isTrue();
   }
   return condition;
 }
@@ -235,31 +241,42 @@ function propagatableConfigIf(step: Step<string>): ConditionLike | undefined {
  * — reading only `config.if` would miss `step.if(a)(...)` members, whose
  * condition lives on the wrapping `StepRef`.
  *
- * Returns undefined when the tree may run unconditionally or when a condition
- * cannot be propagated to dependencies; both mean the dependency stays ungated,
- * which is always the safe direction.
+ * Returns `undefined` only when the tree may run genuinely unconditionally
+ * (no `contextCondition` and an unconditional member). When every path is
+ * conditional but simplifies or widens to a tautology, returns
+ * `conditions.isTrue()` (or `always()` if a status check is present) so status
+ * checks on sibling dependents are preserved.
  */
 function propagatableRunCondition(
   item: StepLike,
   forcedDropped?: ReadonlySet<Step<string>>,
+  contextCondition?: ConditionLike,
 ): ConditionLike | undefined {
   const normalized = normalizeStepLike(item);
 
   if (normalized instanceof StepRef) {
-    return combineAndConditions(
+    const nextCtx = combineAndConditions(
+      contextCondition,
       propagatableCondition(normalized.condition),
-      propagatableRunCondition(normalized.step, forcedDropped),
     );
+    return propagatableRunCondition(normalized.step, forcedDropped, nextCtx);
   }
 
   if (normalized.children.length === 0) {
     if (forcedDropped?.has(normalized)) return conditions.isFalse();
-    return propagatableConfigIf(normalized);
+    return combineAndConditions(
+      contextCondition,
+      propagatableConfigIf(normalized),
+    );
   }
 
   const childConditions: Condition[] = [];
   for (const child of normalized.children) {
-    const condition = propagatableRunCondition(child, forcedDropped);
+    const condition = propagatableRunCondition(
+      child,
+      forcedDropped,
+      contextCondition,
+    );
     if (condition == null) return undefined;
     childConditions.push(toCondition(condition));
   }
@@ -374,28 +391,17 @@ function flattenStepLike(
           ),
         );
       }
-      // Compute the aggregate dep context: context AND (OR of the members' own
-      // conditions). If any member is unconditional, or the OR is a tautology,
-      // just use the context. The context is filtered so an output-referencing
-      // condition doesn't propagate to dependencies (circular dependency).
+      // compute the aggregate dep context: the OR of each member's propagatable
+      // condition under the outer context, filtered so output-referencing
+      // conditions do not create circular dependencies
       let compositeDepsCtx: ConditionLike | undefined;
       if (contributed.length === 0) {
         compositeDepsCtx = conditions.isFalse();
       } else {
         const depBaseCtx = propagatableCondition(newContext);
-        compositeDepsCtx = depBaseCtx;
-        if (item.dependencies.length > 0) {
-          const membersCondition = propagatableRunCondition(
-            step,
-            forcedDropped,
-          );
-          if (membersCondition != null) {
-            compositeDepsCtx = combineAndConditions(
-              depBaseCtx,
-              membersCondition,
-            );
-          }
-        }
+        compositeDepsCtx = item.dependencies.length > 0
+          ? propagatableRunCondition(step, forcedDropped, depBaseCtx)
+          : depBaseCtx;
       }
 
       // apply deps once with aggregate context, add to all children's dep sets.
@@ -1258,7 +1264,7 @@ function simplifyOrConditions(
   if (terms.some(isAlwaysTrue)) {
     return terms.some(containsStatusCheck)
       ? conditions.status.always()
-      : undefined;
+      : conditions.isTrue();
   }
 
   // 2. dedup AND-terms within each condition
@@ -1266,8 +1272,7 @@ function simplifyOrConditions(
 
   // 3. complement elimination (iterative, with inline OR-flattening)
   terms = complementEliminate(terms);
-  if (terms.length === 0) return undefined;
-  if (terms.length === 1) return terms[0];
+  if (terms.length <= 1) return terms[0];
 
   // 4. dedup again after complement merges
   terms = deduplicateConditions(terms);
@@ -1275,8 +1280,7 @@ function simplifyOrConditions(
 
   // 5. absorption: if A's AND-terms ⊆ B's AND-terms, B is redundant
   terms = applyAbsorption(terms);
-  if (terms.length === 0) return undefined;
-  if (terms.length === 1) return terms[0];
+  if (terms.length <= 1) return terms[0];
 
   // 6. common factor extraction: (A && B) || (A && C) → A && (B || C)
   const factored = extractCommonFactors(terms);
@@ -1345,12 +1349,14 @@ function complementEliminate(terms: Condition[]): Condition[] {
       for (let j = i + 1; j < terms.length; j++) {
         const merged = tryComplementMerge(terms[i], terms[j]);
         if (merged === "tautology") {
-          // A || !A = always true → no condition needed, unless a status check
-          // function was present (which disables GitHub's implicit success())
-          if (terms.some(containsStatusCheck)) {
-            return [conditions.status.always()];
-          }
-          return [];
+          // A || !A = always true → return isTrue() (omitted at serialization,
+          // while preserving sibling status checks), or always() when a status
+          // check function was present (disabling GitHub's implicit success())
+          return [
+            terms.some(containsStatusCheck)
+              ? conditions.status.always()
+              : conditions.isTrue(),
+          ];
         }
         if (merged !== undefined) {
           terms[i] = merged;
