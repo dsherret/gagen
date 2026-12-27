@@ -1495,19 +1495,26 @@ export function defineExprObj<const T extends Record<string, unknown>>(
 ): ExprMap<T> {
   const result: Record<string, Condition | ExpressionValue> = {};
   for (const [key, value] of Object.entries(obj)) {
+    let lifted: Condition | ExpressionValue;
     if (value instanceof Condition) {
-      result[key] = value;
+      lifted = value;
     } else if (value instanceof ExpressionValue) {
-      result[key] = value;
+      lifted = value;
     } else if (typeof value === "boolean") {
-      result[key] = new RawCondition(String(value), EMPTY_SOURCES);
+      lifted = new RawCondition(String(value), EMPTY_SOURCES);
     } else if (typeof value === "string") {
-      result[key] = new InlineValue(value);
+      lifted = new InlineValue(value);
     } else if (typeof value === "number") {
-      result[key] = new InlineValue(value);
+      lifted = new InlineValue(value);
     } else {
       throw new Error(`Unsupported value type for key "${key}"`);
     }
+    Object.defineProperty(result, key, {
+      value: lifted,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return result as ExprMap<T>;
 }

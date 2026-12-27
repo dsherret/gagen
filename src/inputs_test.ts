@@ -143,6 +143,11 @@ Deno.test("workflow triggers reject inputs defined for something else", () => {
     Error,
     "on.workflow_dispatch.inputs received workflow_call inputs.",
   );
+  assertThrows(
+    () => toYaml({ toString: { inputs: actionInputs } }),
+    Error,
+    "on.toString.inputs received composite action inputs. Pass a plain input definition object.",
+  );
 });
 
 Deno.test("action rejects the inputs of a workflow trigger", () => {
@@ -293,4 +298,54 @@ Deno.test("public helper types are re-exported from mod.ts", () => {
   assertEquals(inputs.version.expression, "inputs.version");
   assertEquals(matrix.os.expression, "matrix.os");
   assertEquals(matrix.arch.expression, "matrix.arch");
+});
+
+Deno.test("input serializers preserve __proto__ properties without prototype mutation", () => {
+  const dispatchDefs: Record<string, { type: "string"; [k: string]: unknown }> =
+    {
+      env: { type: "string", ["__proto__"]: "extra" },
+    };
+  const dispatchInputs = workflow.defineDispatchInputs(dispatchDefs);
+  Object.defineProperty(dispatchDefs, "__proto__", {
+    value: { type: "string" },
+    enumerable: true,
+  });
+  const wfYaml = workflow({
+    name: "ci",
+    on: { workflow_dispatch: { inputs: dispatchInputs } },
+    jobs: [],
+  }).toYamlString();
+  assertEquals(
+    wfYaml,
+    `name: ci
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: string
+        __proto__: extra
+      __proto__:
+        type: string
+jobs: {}
+`,
+  );
+
+  const actionDefs: Record<string, { description: string }> = {
+    ver: { description: "Version" },
+  };
+  const actionInputs = action.defineInputs(actionDefs);
+  Object.defineProperty(actionDefs, "__proto__", {
+    value: { description: "Proto" },
+    enumerable: true,
+  });
+  const actionYaml = action({
+    name: "a",
+    description: "d",
+    inputs: actionInputs,
+    steps: [step({ shell: "bash", run: "echo ok" })],
+  }).toYamlString();
+  assertEquals(
+    actionYaml.includes("  __proto__:\n    description: Proto\n"),
+    true,
+  );
 });

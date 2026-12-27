@@ -20,7 +20,12 @@ function serializeValue(value: unknown): unknown {
     const result: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       if (v === undefined) continue;
-      result[k] = serializeValue(v);
+      Object.defineProperty(result, k, {
+        value: serializeValue(v),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
     return result;
   }

@@ -61,7 +61,7 @@ export class ActionInputs<_K extends string> {
 
   /** Serializes the input definitions to their YAML form. */
   [internal.toYaml](): Record<string, unknown> {
-    const result: Record<string, unknown> = {};
+    const result: Record<string, unknown> = Object.create(null);
     for (const [name, def] of Object.entries(this.#defs)) {
       const input: Record<string, unknown> = {
         description: def.description,

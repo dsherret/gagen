@@ -153,14 +153,18 @@ export class Step<O extends string = never> implements ExpressionSource {
     const outputs = {} as { [K in O]: ExpressionValue };
     if (config.outputs) {
       for (const name of config.outputs) {
-        (outputs as Record<string, ExpressionValue>)[name] =
-          new ExpressionValue(
+        Object.defineProperty(outputs, name, {
+          value: new ExpressionValue(
             propertyAccess(
               `${propertyAccess("steps", this.#id)}.outputs`,
               name,
             ),
             this,
-          );
+          ),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
       }
     }
     this.outputs = outputs;
@@ -637,7 +641,7 @@ export function toCondition(c: ConditionLike): Condition {
 export function serializeConfigValues(
   record: Record<string, ConfigValue>,
 ): Record<string, string | number | boolean> {
-  const result: Record<string, string | number | boolean> = {};
+  const result: Record<string, string | number | boolean> = Object.create(null);
   for (const [key, value] of Object.entries(record)) {
     result[key] = value instanceof ExpressionValue ? value.toString() : value;
   }

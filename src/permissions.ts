@@ -34,7 +34,8 @@ export type Permissions =
 /** Serializes permissions, omitting scopes explicitly set to `undefined`. */
 export function serializePermissions(permissions: Permissions): Permissions {
   if (typeof permissions === "string") return permissions;
-  const result: Partial<Record<PermissionScope, PermissionLevel>> = {};
+  const result: Partial<Record<PermissionScope, PermissionLevel>> = Object
+    .create(null);
   for (const [scope, level] of Object.entries(permissions)) {
     if (level !== undefined) {
       result[scope as PermissionScope] = level;
