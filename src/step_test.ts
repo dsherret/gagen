@@ -6685,3 +6685,286 @@ jobs:
     );
   }
 });
+
+Deno.test("stale pinned edges from earlier passes are unpinned once upstream widening settles", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const b1 = expr("matrix.b1").equals("1");
+
+  // 1. upstream SCC {F, E, G} widens F -> dependsOn(A, B), collapsing A to always()
+  //    so A -> B (resurrected tentatively in Pass 1) must not become a phantom cycle
+  {
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const F = step({ id: "f", name: "F", run: "f", outputs: ["f"] });
+    const E = step({ id: "e", name: "E", run: "e", outputs: ["e"] });
+    const G = step({
+      id: "g",
+      name: "G",
+      if: y.and(E.outputs.e.equals("1")),
+      run: "g",
+      outputs: ["g"],
+    });
+    const H = step({
+      id: "h",
+      name: "H",
+      if: r.and(A.outputs.a.equals("1")),
+      run: "h",
+      outputs: ["h"],
+    });
+
+    const out = stepsYaml([
+      step.if(a).dependsOn(A, B)(F),
+      step.if(a.and(G.outputs.g.equals("1")))(F),
+      step.if(x.and(z))(E),
+      step.if(
+        x.and(z).and(conditions.status.failure()).and(F.outputs.f.equals("1")),
+      )(E),
+      step.if(y.and(conditions.status.failure()))(E),
+      G,
+      step.if(y.not())(A),
+      step.if(p)(A),
+      step.if(
+        p.and(conditions.status.failure()).and(B.outputs.b.equals("1")),
+      )(A),
+      step.if(r.and(conditions.status.failure()))(A),
+      H,
+      step.if(b1)(B),
+      step.if(
+        b1.and(conditions.status.failure()).and(A.outputs.a.equals("1")),
+      )(B),
+      step.if(y.and(conditions.status.failure()))(B),
+      step.if(a.and(H.outputs.h.equals("1")))(B),
+    ]);
+    assertStringIncludes(out, "- name: A\n        id: a\n        if: always()");
+    assertEquals(
+      out.indexOf("- name: A\n") < out.indexOf("- name: B\n") &&
+        out.indexOf("- name: A\n") < out.indexOf("- name: H\n") &&
+        out.indexOf("- name: B\n") < out.indexOf("- name: F\n") &&
+        out.indexOf("- name: F\n") < out.indexOf("- name: E\n") &&
+        out.indexOf("- name: E\n") < out.indexOf("- name: G\n"),
+      true,
+    );
+  }
+
+  // 2. pin genuinely added in Pass 1 (F cannot reach A via intermediate M in Pass 1,
+  //    and B -> H is absorbed under q) becomes stale after multi-pass widening
+  //    E -> F -> M -> {A, B} collapses A to always(), forcing stale-pin unpinning
+  {
+    const q = expr("matrix.q").equals("1");
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const M = step({
+      id: "m",
+      name: "M",
+      if: q.or(A.outputs.a.equals("1").and(B.outputs.b.equals("1"))),
+      run: "m",
+      outputs: ["m"],
+    });
+    const F = step({
+      id: "f",
+      name: "F",
+      if: q.or(M.outputs.m.equals("1")),
+      run: "f",
+      outputs: ["f"],
+    });
+    const E = step({ id: "e", name: "E", run: "e", outputs: ["e"] });
+    const G = step({
+      id: "g",
+      name: "G",
+      if: y.and(E.outputs.e.equals("1")),
+      run: "g",
+      outputs: ["g"],
+    });
+    const H = step({
+      id: "h",
+      name: "H",
+      if: r.and(A.outputs.a.equals("1")),
+      run: "h",
+      outputs: ["h"],
+    });
+
+    const out = stepsYaml([
+      step.if(q)(F),
+      step.if(q.and(G.outputs.g.equals("1")))(F),
+      step.if(q)(M),
+      step.if(x.and(z))(E),
+      step.if(
+        x.and(z).and(conditions.status.failure()).and(F.outputs.f.equals("1")),
+      )(E),
+      step.if(y.and(conditions.status.failure()))(E),
+      G,
+      step.if(y.not())(A),
+      step.if(p)(A),
+      step.if(
+        p.and(conditions.status.failure()).and(B.outputs.b.equals("1")),
+      )(A),
+      step.if(r.and(conditions.status.failure()))(A),
+      H,
+      step.if(q)(B),
+      step.if(b1)(B),
+      step.if(
+        b1.and(conditions.status.failure()).and(A.outputs.a.equals("1")),
+      )(B),
+      step.if(y.and(conditions.status.failure()))(B),
+      step.if(q.and(H.outputs.h.equals("1")))(B),
+    ]);
+    assertStringIncludes(out, "- name: A\n        id: a\n        if: always()");
+    assertEquals(
+      out.indexOf("- name: A\n") < out.indexOf("- name: B\n") &&
+        out.indexOf("- name: A\n") < out.indexOf("- name: H\n") &&
+        out.indexOf("- name: B\n") < out.indexOf("- name: M\n") &&
+        out.indexOf("- name: M\n") < out.indexOf("- name: F\n") &&
+        out.indexOf("- name: F\n") < out.indexOf("- name: E\n") &&
+        out.indexOf("- name: E\n") < out.indexOf("- name: G\n"),
+      true,
+    );
+  }
+
+  // 3. genuine cycle A -> B -> H -> A with pinned A -> B is not falsely unpinned
+  //    via self-widening through D
+  {
+    const f1 = expr("matrix.f1").equals("1");
+    const k2 = expr("matrix.k2").equals("1");
+    const w1 = expr("matrix.w1").equals("1");
+
+    const C = step({ id: "c", name: "C", run: "c", outputs: ["c"] });
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const F = step({ id: "f", name: "F", run: "f", outputs: ["f"] });
+    const E = step({ id: "e", name: "E", run: "e", outputs: ["e"] });
+    const H = step({
+      id: "h",
+      name: "H",
+      if: r.and(A.outputs.a.equals("1")),
+      run: "h",
+      outputs: ["h"],
+    });
+    const D = step({
+      id: "d",
+      name: "D",
+      if: k2.or(A.outputs.a.equals("1")),
+      run: "d",
+      outputs: ["d"],
+    });
+    const G = step({
+      id: "g",
+      name: "G",
+      if: w1.and(k2).and(E.outputs.e.equals("1")),
+      run: "g",
+      outputs: ["g"],
+    });
+
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(f1.and(k2)).dependsOn(B)(F),
+          step.if(f1.and(k2).and(G.outputs.g.equals("1")))(F),
+          step.if(x.and(z).and(k2))(E),
+          step.if(
+            x.and(z).and(k2).and(conditions.status.failure()).and(
+              F.outputs.f.equals("1"),
+            ),
+          )(E),
+          step.if(w1.and(k2).and(conditions.status.failure()))(E),
+          G,
+          step.if(k2.not().and(C.outputs.c.equals("1")))(A),
+          step.if(
+            k2.not().and(C.outputs.c.equals("1")).and(
+              conditions.status.always(),
+            ).and(B.outputs.b.equals("1")),
+          )(A),
+          step.if(r.and(conditions.status.failure()))(A),
+          H,
+          step.if(p.and(k2).and(D.outputs.d.equals("1")))(B),
+          step.if(
+            f1.and(k2).and(conditions.status.failure()).and(
+              H.outputs.h.equals("1"),
+            ),
+          )(B),
+          step.if(w1.and(k2).and(conditions.status.failure()))(B),
+          step.if(k2.and(conditions.status.always()))(D),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 4. valid acyclic workflow where B -> D -> A (outside stalled {A, B, H})
+  //    absorbs A -> B without self-widening, unpinning stale A -> B cleanly
+  {
+    const f1 = expr("matrix.f1").equals("1");
+    const k2 = expr("matrix.k2").equals("1");
+    const w1 = expr("matrix.w1").equals("1");
+
+    const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
+    const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
+    const F = step({ id: "f", name: "F", run: "f", outputs: ["f"] });
+    const E = step({ id: "e", name: "E", run: "e", outputs: ["e"] });
+    const H = step({
+      id: "h",
+      name: "H",
+      if: r.and(A.outputs.a.equals("1")),
+      run: "h",
+      outputs: ["h"],
+    });
+    const D = step({
+      id: "d",
+      name: "D",
+      if: k2.or(A.outputs.a.equals("1")),
+      run: "d",
+      outputs: ["d"],
+    });
+    const G = step({
+      id: "g",
+      name: "G",
+      if: w1.and(k2).and(E.outputs.e.equals("1")),
+      run: "g",
+      outputs: ["g"],
+    });
+
+    const out = stepsYaml([
+      step.if(f1.and(k2)).dependsOn(B)(F),
+      step.if(f1.and(k2).and(G.outputs.g.equals("1")))(F),
+      step.if(k2.not().and(z))(E),
+      step.if(
+        k2.not().and(z).and(conditions.status.always()).and(
+          F.outputs.f.equals("1"),
+        ),
+      )(E),
+      step.if(w1.and(k2).and(conditions.status.failure()))(E),
+      G,
+      step.if(k2.and(p))(A),
+      step.if(
+        k2.and(p).and(conditions.status.always()).and(B.outputs.b.equals("1")),
+      )(A),
+      step.if(r.and(conditions.status.failure()))(A),
+      H,
+      step.if(p.and(k2).and(D.outputs.d.equals("1")))(B),
+      step.if(
+        f1.and(k2).and(conditions.status.failure()).and(
+          H.outputs.h.equals("1"),
+        ),
+      )(B),
+      step.if(w1.and(k2).and(conditions.status.failure()))(B),
+      step.if(k2.and(conditions.status.always()))(D),
+    ]);
+    assertEquals(out.includes("steps.b.outputs.b"), false);
+    assertStringIncludes(out, "steps.a.outputs.a == '1'");
+    assertEquals(
+      out.indexOf("- name: A\n") < out.indexOf("- name: H\n") &&
+        out.indexOf("- name: A\n") < out.indexOf("- name: D\n") &&
+        out.indexOf("- name: D\n") < out.indexOf("- name: B\n") &&
+        out.indexOf("- name: H\n") < out.indexOf("- name: B\n") &&
+        out.indexOf("- name: B\n") < out.indexOf("- name: F\n") &&
+        out.indexOf("- name: F\n") < out.indexOf("- name: E\n") &&
+        out.indexOf("- name: E\n") < out.indexOf("- name: G\n"),
+      true,
+    );
+  }
+});
