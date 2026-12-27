@@ -576,6 +576,85 @@ jobs:
         run: echo shared
 `,
   );
+
+  // absorbed, complement-cancelled, and always-true/false job output conditions do not infer needs
+  const wf4 = workflow({
+    name: "ci",
+    on: {},
+    jobs: [
+      job("absorbed", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step.if(conditions.isBranch("main"))(shared),
+          step.if(
+            conditions.isBranch("main").and(external.outputs.value.equals("1")),
+          )(shared),
+        ],
+      }),
+      job("tautology", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step.if(external.outputs.value.equals("1"))(shared),
+          step.if(external.outputs.value.notEquals("1"))(shared),
+        ],
+      }),
+      job("always_true_job_if", {
+        runsOn: "ubuntu-latest",
+        if: external.outputs.value.equals("1").or(true),
+        steps: [shared],
+      }),
+      job("always_false_job_if", {
+        runsOn: "ubuntu-latest",
+        if: external.outputs.value.equals("1").and(false),
+        steps: [shared],
+      }),
+      job("step_always_true", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step.if(external.outputs.value.equals("1").or(true))(shared),
+        ],
+      }),
+      job("step_status_or_true", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          step.if(
+            conditions.status.failure()
+              .and(external.outputs.value.equals("1"))
+              .or(true),
+          )(shared),
+        ],
+      }),
+      job("job_status_or_true", {
+        runsOn: "ubuntu-latest",
+        if: conditions.status.failure()
+          .and(external.outputs.value.equals("1"))
+          .or(true),
+        steps: [shared],
+      }),
+      job("fail_fast_always_true", {
+        runsOn: "ubuntu-latest",
+        strategy: {
+          matrix: { os: ["linux"] },
+          failFast: external.outputs.value.equals("1").or(true),
+        },
+        steps: [shared],
+      }),
+    ],
+  });
+  const parsed4 = parse(wf4.toYamlString()) as {
+    jobs: Record<string, { needs?: string[]; if?: string }>;
+  };
+  assertEquals(parsed4.jobs.absorbed.needs, undefined);
+  assertEquals(parsed4.jobs.tautology.needs, undefined);
+  assertEquals(parsed4.jobs.always_true_job_if.needs, undefined);
+  assertEquals(parsed4.jobs.always_true_job_if.if, undefined);
+  assertEquals(parsed4.jobs.always_false_job_if.needs, undefined);
+  assertEquals(parsed4.jobs.always_false_job_if.if, "false");
+  assertEquals(parsed4.jobs.step_always_true.needs, undefined);
+  assertEquals(parsed4.jobs.step_status_or_true.needs, undefined);
+  assertEquals(parsed4.jobs.job_status_or_true.needs, undefined);
+  assertEquals(parsed4.jobs.job_status_or_true.if, "always()");
+  assertEquals(parsed4.jobs.fail_fast_always_true.needs, undefined);
 });
 
 Deno.test("a job output referencing a step shared between jobs is allowed", () => {

@@ -1564,7 +1564,7 @@ Deno.test("status check functions are preserved when ORed with always-true", () 
   );
   const sourced = conditions.status.always().and(cmp("a", "1", [s])).or(true);
   assertEquals(sourced.toExpression(), "always()");
-  assertEquals(sourced.sources.has(s), true);
+  assertEquals(sourced.sources.size, 0);
   // case-insensitive raw status calls are recognized
   assertEquals(
     raw("ALWAYS()").or(conditions.isTrue()).toExpression(),
@@ -1795,27 +1795,27 @@ Deno.test("getAndTerms returns and terms but not or terms", () => {
 
 // --- and/or source propagation ---
 
-Deno.test("and(false) keeps the sources of both sides", () => {
+Deno.test("and(false) drops sources of both sides", () => {
   const s1 = { id: "s1" };
   const s2 = { id: "s2" };
   const c = cmp("a", "1", [s1]).and(new RawCondition("false", new Set([s2])));
   assertEquals(c.toExpression(), "false");
-  assertEquals(c.sources.size, 2);
+  assertEquals(c.sources.size, 0);
 });
 
-Deno.test("or(true) keeps the sources of both sides", () => {
+Deno.test("or(true) drops sources of both sides", () => {
   const s1 = { id: "s1" };
   const s2 = { id: "s2" };
   const c = cmp("a", "1", [s1]).or(new RawCondition("true", new Set([s2])));
   assertEquals(c.toExpression(), "true");
-  assertEquals(c.sources.size, 2);
+  assertEquals(c.sources.size, 0);
 });
 
-Deno.test("and/or with boolean arguments contribute no sources", () => {
+Deno.test("and/or with boolean arguments preserve or drop sources based on surviving operands", () => {
   const s1 = { id: "s1" };
   assertEquals(cmp("a", "1", [s1]).and(true).sources.size, 1);
-  assertEquals(cmp("a", "1", [s1]).and(false).sources.size, 1);
-  assertEquals(cmp("a", "1", [s1]).or(true).sources.size, 1);
+  assertEquals(cmp("a", "1", [s1]).and(false).sources.size, 0);
+  assertEquals(cmp("a", "1", [s1]).or(true).sources.size, 0);
   assertEquals(cmp("a", "1", [s1]).or(false).sources.size, 1);
 });
 
@@ -1944,6 +1944,14 @@ Deno.test("absorption drops sources of absorbed terms even when multiple terms s
   assertEquals(wrapperPreserved.toExpression(), "b == '2' && c == '3'");
   assertEquals(wrapperPreserved.sources.has(sA), false);
   assertEquals(wrapperPreserved.sources.has(sC), true);
+
+  // deduplicating nested OR compounds preserves inner leaf sources across subsequent absorption
+  const untypedC = cmp("c", "3");
+  const nestedDedupThenAbsorb = b.or(untypedC)
+    .and(b.or(cmp("c", "3", [sC])))
+    .and(untypedC);
+  assertEquals(nestedDedupThenAbsorb.toExpression(), "c == '3'");
+  assertEquals(nestedDedupThenAbsorb.sources.has(sC), true);
 });
 
 // --- concat edge cases ---
