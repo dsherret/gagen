@@ -2601,3 +2601,55 @@ Deno.test("deduplicatedLogical transfers matching child sources onto surviving c
     assertEquals(multiRound.sources.has(sDrop), false);
   }
 });
+
+Deno.test("deduplicatedLogical preserves nested wrapper-only sources on dropped children", () => {
+  const sChk: ExpressionSource = { id: "chk" };
+  const sWrap: ExpressionSource = { id: "wrap" };
+  const sDrop: ExpressionSource = { id: "drop" };
+  const b = expr("matrix.b").equals("2");
+  const d = expr("matrix.d").equals("4");
+  const x = expr("matrix.x").equals("1");
+  const untypedChk = expr("steps.chk.outputs.ok").equals("true");
+
+  // 1. nested || wrapper inside && is not dropped by || absorption
+  const rawOrWithWrapper = new ExpressionValue(
+    b.or(untypedChk).toExpression(),
+    sChk,
+  ).not();
+  const orWrapper = b.or(untypedChk).not().and(rawOrWithWrapper).not();
+  const andWithOrWrapper = orWrapper.and(untypedChk);
+  const orRes = andWithOrWrapper.or(untypedChk);
+  assertEquals(orRes.sources.has(sChk), true);
+
+  // 2. symmetric nested && wrapper inside || is not dropped by && absorption
+  const rawAndWithWrapper = new ExpressionValue(
+    b.and(untypedChk).toExpression(),
+    sChk,
+  ).not();
+  const andWrapper = b.and(untypedChk).not().and(rawAndWithWrapper).not();
+  const orWithAndWrapper = untypedChk.or(andWrapper);
+  const andRes = orWithAndWrapper.and(untypedChk);
+  assertEquals(andRes.sources.has(sChk), true);
+
+  // 3. nested NotCondition wrapper inside && is not dropped by || absorption
+  const notWrapper = untypedChk.and(d).not()[internal.withSources](
+    new Set([sChk]),
+  );
+  const notRes = untypedChk.and(notWrapper).or(untypedChk);
+  assertEquals(notRes.sources.has(sChk), true);
+
+  // 4. wrapper-bearing child that matches an unwrapped surviving sibling still
+  //    allows absorption and propagates the wrapper source onto the survivor
+  const unwrappedNot = b.and(d).not();
+  const wrappedNot = unwrappedNot[internal.withSources](new Set([sWrap]));
+  const dropLeaf = new ExpressionValue("steps.drop.outputs.v", sDrop).equals(
+    "1",
+  );
+  const absorbed = unwrappedNot.or(wrappedNot.and(x).and(dropLeaf));
+  assertEquals(
+    absorbed.toExpression(),
+    "!(matrix.b == '2' && matrix.d == '4')",
+  );
+  assertEquals(absorbed.sources.has(sWrap), true);
+  assertEquals(absorbed.sources.has(sDrop), false);
+});

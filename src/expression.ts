@@ -953,7 +953,8 @@ function deduplicatedLogical(
     !fromOperandWithWrapper[i]
   );
   // iterate to a fixed point so a term is only absorbed when at least one
-  // matching sibling survives rather than also being absorbed in the same pass
+  // matching sibling survives rather than also being absorbed in the same pass,
+  // and every child with nested wrapper-only sources matches a surviving sibling
   let changed = true;
   while (changed) {
     changed = false;
@@ -963,7 +964,12 @@ function deduplicatedLogical(
         const idx = termIndexByExpr.get(c.toExpression());
         return idx !== undefined && !isAbsorbed[idx];
       });
-      if (!hasSurvivingMatch) {
+      const dropsNestedWrapper = childLists[i].some((c) => {
+        if (!hasAnyWrapperOnlySources(c)) return false;
+        const idx = termIndexByExpr.get(c.toExpression());
+        return idx === undefined || isAbsorbed[idx];
+      });
+      if (!hasSurvivingMatch || dropsNestedWrapper) {
         isAbsorbed[i] = false;
         changed = true;
       }
@@ -1404,6 +1410,23 @@ export function hasWrapperOnlySources(
   op: "&&" | "||",
 ): boolean {
   return wrapperSourcesOf(condition, op).size > 0;
+}
+
+/**
+ * Checks whether `condition` or any nested `LogicalCondition` / `NotCondition`
+ * carries explicit unattributed wrapper sources.
+ */
+export function hasAnyWrapperOnlySources(condition: Condition): boolean {
+  if (condition instanceof LogicalCondition) {
+    return condition.wrapperSources.size > 0 ||
+      hasAnyWrapperOnlySources(condition.left) ||
+      hasAnyWrapperOnlySources(condition.right);
+  }
+  if (condition instanceof NotCondition) {
+    return condition.wrapperSources.size > 0 ||
+      hasAnyWrapperOnlySources(condition.inner);
+  }
+  return false;
 }
 
 function collectLogicalWrapperSources(
