@@ -17172,3 +17172,292 @@ Deno.test("runAbsorptionPass Phase C iterates to a fixed point after RawConditio
     }
   }
 });
+
+Deno.test("simplifyFactoredGroups simplifies proper subsets sharing disjunctive AND-terms", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const bCond = expr("matrix.b").equals("1");
+  const d = expr("matrix.d").equals("1");
+  const e = expr("matrix.e").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const failure = conditions.status.failure();
+
+  // 1. 2-way and 4-way shared disjunctive AND-terms (`a || b`, `a || b || d || e`)
+  //    collapse alongside an unrelated sibling `w`, dropping cyclic `b.outputs.b`
+  for (
+    const [id, shared] of [
+      ["sfg1", a.or(bCond)],
+      ["sfg2", a.or(bCond).or(d).or(e)],
+    ] as const
+  ) {
+    const c = step({
+      id: `${id}_c`,
+      name: `${id.toUpperCase()}_C`,
+      run: "c",
+      outputs: ["c"],
+    });
+    const b = step({
+      id: `${id}_b`,
+      name: `${id.toUpperCase()}_B`,
+      if: c.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const items: StepLike[] = [
+      step.if(shared.and(k).and(p))(c),
+      step.if(shared.and(k.and(p.not()).or(k.not())))(c),
+      step.if(shared.and(b.outputs.b.equals("1")))(c),
+      step.if(w)(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${id.toUpperCase()}_B\n`), false);
+      assertEquals(out.includes(`steps.${id}_b.outputs.b`), false);
+    }
+    // genuine cyclic counterpart without `k && p` throws
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(shared.and(k.and(p.not()).or(k.not())))(c),
+          step.if(shared.and(b.outputs.b.equals("1")))(c),
+          step.if(w)(c),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 2. shared disjunctive AND-term carrying wrapper-only source keeps its
+  //    source while simplifying remainders and dropping cyclic `b.outputs.b`
+  {
+    const wSrc = step({ id: "sfg_wsrc", name: "SFG_WSrc", run: "w" });
+    const wrappedAb = a.or(bCond)[internal.withSources](new Set([wSrc]));
+    const c = step({ id: "sfg3_c", name: "SFG3_C", run: "c", outputs: ["c"] });
+    const b = step({
+      id: "sfg3_b",
+      name: "SFG3_B",
+      if: c.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const items: StepLike[] = [
+      step.if(wrappedAb.and(k).and(p))(c),
+      step.if(wrappedAb.and(k.and(p.not()).or(k.not())))(c),
+      step.if(wrappedAb.and(b.outputs.b.equals("1")))(c),
+      step.if(w)(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: SFG_WSrc\n        id: sfg_wsrc");
+      assertEquals(out.includes("- name: SFG3_B\n"), false);
+      assertEquals(out.includes("steps.sfg3_b.outputs.b"), false);
+    }
+  }
+
+  // 3. 4-way shared disjunctive AND-term with tautological remainders alongside
+  //    `failure()` preserves `failure()` and drops dead non-status branches in both orders
+  {
+    const abde = a.or(bCond).or(d).or(e);
+    const t = step({ id: "sfg4_t", name: "SFG4_T", run: "t" });
+    const items: StepLike[] = [
+      step.if(abde.and(k).and(p))(t),
+      step.if(abde.and(k.and(p.not()).or(k.not())))(t),
+      step.if(abde.and(y).and(failure))(t),
+      step.if(w)(t),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("always()"), false);
+      assertEquals(out.includes("matrix.k"), false);
+      assertEquals(out.includes("matrix.p"), false);
+      assertStringIncludes(out, "matrix.a == '1'");
+      assertStringIncludes(out, "failure()");
+      assertStringIncludes(out, "matrix.w == '1'");
+    }
+  }
+
+  // 4. non-reducing sub-factoring of remainders is rejected so unrelated
+  //    branches are not fused ahead of collapsing covers
+  {
+    const cCond = expr("matrix.c").equals("1");
+    const m = expr("matrix.m").equals("1");
+    const n = expr("matrix.n").equals("1");
+    const r = expr("matrix.r").equals("1");
+    const u = expr("matrix.u").equals("1");
+    const v = expr("matrix.v").equals("1");
+    const target = step({
+      id: "sfg5_t",
+      name: "SFG5_T",
+      run: "t",
+      outputs: ["t"],
+    });
+    const cyc = step({
+      id: "sfg5_cyc",
+      name: "SFG5_Cyc",
+      if: target.outputs.t.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const items: StepLike[] = [
+      step.if(
+        a.and(
+          cCond.and(u.or(v)).and(cyc.outputs.v.equals("1")).or(cCond.and(u)),
+        ),
+      )(target),
+      step.if(a.and(cCond).and(p))(target),
+      step.if(u.and(k).and(r))(target),
+      step.if(u.and(k.and(r.not()).or(k.not())))(target),
+      step.if(v.and(m).and(n))(target),
+      step.if(v.and(m.and(n.not()).or(m.not())))(target),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: SFG5_Cyc\n"), false);
+      assertEquals(out.includes("steps.sfg5_cyc.outputs.v"), false);
+    }
+  }
+
+  // 5. wrapper-bearing `||` remainder is not spuriously fused into an unrelated
+  //    sibling branch, avoiding wrapper taint and order-dependent cycles
+  {
+    const m = expr("matrix.m").equals("1");
+    const n = expr("matrix.n").equals("1");
+    const q = expr("matrix.q").equals("1");
+    const r = expr("matrix.r").equals("1");
+    const x = expr("matrix.x").equals("1");
+    const wSrc = step({ id: "sfg6_w", name: "SFG6_W", run: "w" });
+    const wrappedXY = x.or(y)[internal.withSources](new Set([wSrc]));
+    const target = step({
+      id: "sfg6_t",
+      name: "SFG6_T",
+      run: "t",
+      outputs: ["t"],
+    });
+    const cyc = step({
+      id: "sfg6_cyc",
+      name: "SFG6_Cyc",
+      if: target.outputs.t.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const items: StepLike[] = [
+      step.if(a.and(wrappedXY))(target),
+      step.if(a.and(p.or(q)).and(cyc.outputs.v.equals("1")))(target),
+      step.if(p.and(k).and(r))(target),
+      step.if(p.and(k.and(r.not()).or(k.not())))(target),
+      step.if(q.and(m).and(n))(target),
+      step.if(q.and(m.and(n.not()).or(m.not())))(target),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: SFG6_Cyc\n"), false);
+      assertEquals(out.includes("steps.sfg6_cyc.outputs.v"), false);
+      assertStringIncludes(out, "- name: SFG6_W\n        id: sfg6_w");
+    }
+  }
+
+  // 6. complement elimination exposing a disjunctive surviving factor (`p || q`
+  //    or `p || q || s`) commits even when disjunct count does not shrink
+  {
+    const q = expr("matrix.q").equals("1");
+    const r = expr("matrix.r").equals("1");
+    const s = expr("matrix.s").equals("1");
+    const x = expr("matrix.x").equals("1");
+
+    const tA = step({
+      id: "sfg7a_t",
+      name: "SFG7A_T",
+      run: "t",
+      outputs: ["t"],
+    });
+    const cycA = step({
+      id: "sfg7a_cyc",
+      name: "SFG7A_Cyc",
+      if: tA.outputs.t.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const itemsA: StepLike[] = [
+      step.if(a.and(p.or(q).and(cycA.outputs.v.equals("1")).or(r)))(tA),
+      step.if(a.and(p.or(q)).and(cycA.outputs.v.notEquals("1")))(tA),
+      step.if(w)(tA),
+    ];
+    for (const list of [itemsA, [...itemsA].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: SFG7A_Cyc\n"), false);
+      assertEquals(out.includes("steps.sfg7a_cyc.outputs.v"), false);
+    }
+
+    const tB = step({
+      id: "sfg7b_t",
+      name: "SFG7B_T",
+      run: "t",
+      outputs: ["t"],
+    });
+    const cycB = step({
+      id: "sfg7b_cyc",
+      name: "SFG7B_Cyc",
+      if: tB.outputs.t.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const pqs = p.or(q).or(s);
+    const itemsB: StepLike[] = [
+      step.if(a.and(pqs).and(x))(tB),
+      step.if(
+        a.and(pqs.and(x.not()).or(pqs.and(cycB.outputs.v.equals("1")))),
+      )(tB),
+      step.if(w)(tB),
+    ];
+    for (const list of [itemsB, [...itemsB].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: SFG7B_Cyc\n"), false);
+      assertEquals(out.includes("steps.sfg7b_cyc.outputs.v"), false);
+    }
+  }
+
+  // 7. pairs sharing multiple disjunctive AND-terms (none surviving into
+  //    remainders) are skipped so they cannot starve `factorBudget`
+  {
+    const s = expr("matrix.s").equals("1");
+    const target = step({
+      id: "sfg8_t",
+      name: "SFG8_T",
+      run: "t",
+      outputs: ["t"],
+    });
+    const cyc = step({
+      id: "sfg8_cyc",
+      name: "SFG8_Cyc",
+      if: target.outputs.t.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const items: StepLike[] = [];
+    for (let i = 0; i < 35; i++) {
+      const d1 = expr(`matrix.g${i}a`).equals("1").or(
+        expr(`matrix.g${i}b`).equals("1"),
+      );
+      const d2 = expr(`matrix.g${i}c`).equals("1").or(
+        expr(`matrix.g${i}d`).equals("1"),
+      );
+      items.push(
+        step.if(d1.and(d2).and(expr(`matrix.u${i}`).equals("1")))(target),
+      );
+      items.push(
+        step.if(d1.and(d2).and(expr(`matrix.v${i}`).equals("1")))(target),
+      );
+    }
+    items.push(
+      step.if(s.and(k).and(p))(target),
+      step.if(s.and(k.and(p.not()).or(k.not())))(target),
+      step.if(s.and(cyc.outputs.v.equals("1")))(target),
+    );
+    const out = stepsYaml(items);
+    assertEquals(out.includes("- name: SFG8_Cyc\n"), false);
+    assertEquals(out.includes("steps.sfg8_cyc.outputs.v"), false);
+  }
+});
