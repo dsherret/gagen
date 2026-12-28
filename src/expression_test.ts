@@ -19,6 +19,7 @@ import {
   literal,
   mergeDuplicateSources,
   mergeMatchingDisjunctiveChildSources,
+  mergeMatchingSubtreeSources,
   orConditions,
   RawCondition,
   sourcesFrom,
@@ -2743,4 +2744,137 @@ Deno.test("deduplicatedLogical transfers whole-compound RawCondition sources ont
   assertEquals(upgradedAnd.sources.has(sChk), true);
   assertEquals(upgradedAnd.sources.has(sDep), true);
   assertEquals(upgradedAnd.sources.has(sDrop), false);
+});
+
+Deno.test("mergeMatchingSubtreeSources transfers matching leaf sources without leaking dropped or wrapper sources", () => {
+  const sChk: ExpressionSource = { id: "chk" };
+  const sDrop: ExpressionSource = { id: "drop" };
+  const sWrap: ExpressionSource = { id: "wrap" };
+  const b = expr("matrix.b").equals("1");
+  const d = expr("matrix.d").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const untypedChk = expr("steps.chk.outputs.ok").equals("true");
+  const typedChk = new ExpressionValue("steps.chk.outputs.ok", sChk).equals(
+    "true",
+  );
+  const dropLeaf = new ExpressionValue("steps.drop.outputs.v", sDrop).equals(
+    "1",
+  );
+
+  // 1. transfers leaf source from inside a negated compound onto surviving leaf
+  const negatedDonor = b.or(typedChk.and(dropLeaf)).not();
+  const merged = mergeMatchingSubtreeSources(untypedChk.or(z), negatedDonor);
+  assertEquals(merged.sources.has(sChk), true);
+  assertEquals(merged.sources.has(sDrop), false);
+
+  // 2. wrapper-only source on a non-matching donor compound is not leaked onto
+  //    inner leaves
+  const wrappedDonor = untypedChk.and(d)[internal.withSources](
+    new Set([sWrap]),
+  );
+  const noLeak = mergeMatchingSubtreeSources(untypedChk.or(z), wrappedDonor);
+  assertEquals(noLeak.sources.has(sWrap), false);
+
+  // 3. source-free RawCondition -> structured upgrade commits only when a
+  //    missing source is actually gained inside its children
+  const rawShared = new RawCondition(
+    untypedChk.or(z).toExpression(),
+    new Set(),
+  );
+  const noGain = mergeMatchingSubtreeSources(rawShared, [
+    untypedChk.or(z),
+    dropLeaf,
+  ]);
+  assertStrictEquals(noGain, rawShared);
+  const withGain = mergeMatchingSubtreeSources(rawShared, [
+    untypedChk.or(z),
+    typedChk.and(dropLeaf),
+  ]);
+  assertEquals(withGain.sources.has(sChk), true);
+  assertEquals(withGain.sources.has(sDrop), false);
+
+  // 4. deduplicatedLogical transfers matching leaf sources from negated and
+  //    cross-branch absorbed compounds in both || and &&
+  const negOr = untypedChk.or(
+    untypedChk.and(b.or(typedChk.and(dropLeaf)).not()),
+  );
+  assertEquals(negOr.sources.has(sChk), true);
+  assertEquals(negOr.sources.has(sDrop), false);
+
+  const crossOr = orConditions([
+    x,
+    x.and(typedChk).and(dropLeaf),
+    untypedChk.and(w),
+  ]);
+  assertEquals(crossOr.sources.has(sChk), true);
+  assertEquals(crossOr.sources.has(sDrop), false);
+
+  const negAnd = untypedChk.and(
+    untypedChk.or(b.and(typedChk.or(dropLeaf)).not()),
+  );
+  assertEquals(negAnd.sources.has(sChk), true);
+  assertEquals(negAnd.sources.has(sDrop), false);
+
+  const crossAnd = x.and(x.or(typedChk).or(dropLeaf).and(untypedChk.or(w)));
+  assertEquals(crossAnd.sources.has(sChk), true);
+  assertEquals(crossAnd.sources.has(sDrop), false);
+
+  // 5. wrapped modifier sources (via internal.baseSource) only transfer the
+  //    underlying base source and never augment a node that already tracks it
+  const sMod: ExpressionSource = { id: "chk", [internal.baseSource]: sChk };
+  const modChk = new ExpressionValue("steps.chk.outputs.ok", sMod).equals(
+    "true",
+  );
+  const alreadyTyped = mergeMatchingSubtreeSources(typedChk, modChk);
+  assertStrictEquals(alreadyTyped, typedChk);
+  assertEquals(alreadyTyped.sources.has(sMod), false);
+
+  const untypedGetsBase = mergeMatchingSubtreeSources(untypedChk, modChk);
+  assertEquals(untypedGetsBase.sources.has(sChk), true);
+  assertEquals(untypedGetsBase.sources.has(sMod), false);
+
+  // 6. post-upgrade parenthesization change re-checks donorByExpr for both && and ||
+  const sDep: ExpressionSource = { id: "dep" };
+  const sW: ExpressionSource = { id: "w" };
+  const p = expr("matrix.p").equals("1");
+  const rawNot = expr("steps.dep.outputs.a == '1' && matrix.b == '1'").not();
+  const structNot = new ExpressionValue("steps.dep.outputs.a", sDep)
+    .equals("1")
+    .and(b)
+    .not();
+  const postAndTarget = rawNot.and(untypedChk);
+  const postAndMerged = mergeMatchingSubtreeSources(postAndTarget, [
+    structNot,
+    new RawCondition(structNot.and(untypedChk).toExpression(), new Set([sChk])),
+  ]);
+  assertEquals(postAndMerged.sources.has(sDep), true);
+  assertEquals(postAndMerged.sources.has(sChk), true);
+
+  const rawOr = new RawCondition(untypedChk.or(p).toExpression(), new Set());
+  const postOrMerged = mergeMatchingSubtreeSources(rawOr.or(w), [
+    typedChk.or(p),
+    new RawCondition(typedChk.or(p).or(w).toExpression(), new Set([sW])),
+  ]);
+  assertEquals(postOrMerged.sources.has(sChk), true);
+  assertEquals(postOrMerged.sources.has(sW), true);
+
+  // 7. intermediate same-op binary subtrees on target and donor sides match
+  const a = expr("matrix.a").equals("1");
+  const c = expr("matrix.c").equals("1");
+  const ab = a.and(untypedChk);
+  const rawAB = new RawCondition(ab.toExpression(), new Set([sChk]));
+  const targetSide = mergeMatchingSubtreeSources(
+    ab.and(c),
+    b.or(rawAB).not(),
+  );
+  assertEquals(targetSide.sources.has(sChk), true);
+
+  const donorSide = mergeMatchingSubtreeSources(
+    new RawCondition(ab.toExpression(), new Set()),
+    a.and(typedChk).and(dropLeaf),
+  );
+  assertEquals(donorSide.sources.has(sChk), true);
+  assertEquals(donorSide.sources.has(sDrop), false);
 });

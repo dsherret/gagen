@@ -600,6 +600,10 @@ export class StepRef<O extends string = never> implements ExpressionSource {
       afterDependencies: this.afterDependencies,
     });
   }
+
+  get [internal.baseSource](): ExpressionSource {
+    return this.step;
+  }
 }
 
 // --- validation and serialization helpers ---
