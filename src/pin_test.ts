@@ -143,6 +143,205 @@ Deno.test("pinYamlContent keeps the quotes around a quoted uses value", () => {
   );
 });
 
+Deno.test("pinYamlContent unescapes and re-escapes quoted uses scalars", async () => {
+  // single-quoted ref and subpath with apostrophe + `#` (as serialized by @std/yaml)
+  for (
+    const { uses, expectedRef, expectedAction } of [
+      {
+        uses: "owner/repo@foo'bar#1",
+        expectedRef: "foo'bar#1",
+        expectedAction: "owner/repo",
+      },
+      {
+        uses: "owner/repo/a'b#c@v1",
+        expectedRef: "v1",
+        expectedAction: "owner/repo/a'b#c",
+      },
+      {
+        uses: "owner/repo/my action#1@v1",
+        expectedRef: "v1",
+        expectedAction: "owner/repo/my action#1",
+      },
+      {
+        uses: "owner/repo/my action@v1",
+        expectedRef: "v1",
+        expectedAction: "owner/repo/my action",
+      },
+      {
+        uses: "owner/repo/a\tb@v1",
+        expectedRef: "v1",
+        expectedAction: "owner/repo/a\tb",
+      },
+    ]
+  ) {
+    const original = stringify({
+      jobs: { build: { steps: [{ uses }] } },
+    });
+    const resolvedRefs: string[] = [];
+    const { content, pins } = pinYamlContent(original, (_o, _r, ref) => {
+      resolvedRefs.push(ref);
+      return HASH;
+    });
+    assertEquals(resolvedRefs, [expectedRef], uses);
+    assertEquals(pins, [{ original: uses, pinned: HASH }], uses);
+    assertEquals(
+      parse(content),
+      {
+        jobs: {
+          build: { steps: [{ uses: `${expectedAction}@${HASH}` }] },
+        },
+      },
+      uses,
+    );
+    assertEquals(parsePinComments(content), pins, uses);
+    assertEquals(
+      [...collectActionVersions([content]).versions],
+      [[expectedAction, expectedRef]],
+      uses,
+    );
+    assertEquals(hasUnpinnedUses(original, pins, "hash"), false, uses);
+
+    // second pinYamlContent pass is idempotent without re-resolving
+    const again = pinYamlContent(content, failingResolver());
+    assertEquals(again.content, content, `idempotent failed for ${uses}`);
+    assertEquals(again.pins, pins, `idempotent pins failed for ${uses}`);
+
+    // full writeOrLint -> --lint round-trip
+    const wf = workflow({
+      name: "Test",
+      on: ["push"],
+      jobs: [{ id: "build", runsOn: "ubuntu-latest", steps: [{ uses }] }],
+    });
+    const { dir, filePath } = tempFilePath();
+    try {
+      wf.writeOrLint({ filePath, pinDeps: { resolve: () => HASH } });
+      const { exitCode } = await captureRun(
+        ["--lint"],
+        () => wf.writeOrLint({ filePath, pinDeps: true }),
+      );
+      assertEquals(exitCode, undefined, `lint failed for ${uses}`);
+    } finally {
+      Deno.removeSync(dir, { recursive: true });
+    }
+  }
+
+  // single-quoted boundary apostrophes and CRLF line endings
+  const boundaryCases = [
+    {
+      line: `      - uses: 'owner/repo/''a''@v1'\r\n`,
+      expectedLine: `      - uses: 'owner/repo/''a''@${HASH}' # v1\r\n`,
+      original: "owner/repo/'a'@v1",
+      parsedUses: `owner/repo/'a'@${HASH}`,
+    },
+    {
+      line: `      - uses: 'owner/repo@v1'''\r\n`,
+      expectedLine: `      - uses: 'owner/repo@${HASH}' # v1'\r\n`,
+      original: "owner/repo@v1'",
+      parsedUses: `owner/repo@${HASH}`,
+    },
+  ];
+  for (const tc of boundaryCases) {
+    const pinned = pinYamlContent(tc.line, () => HASH);
+    assertEquals(pinned.content, tc.expectedLine);
+    assertEquals(pinned.pins, [{ original: tc.original, pinned: HASH }]);
+    assertEquals(parse(pinned.content), [{ uses: tc.parsedUses }]);
+    assertEquals(parsePinComments(pinned.content), pinned.pins);
+    assertEquals(pinYamlContent(pinned.content, failingResolver()), pinned);
+  }
+
+  // double-quoted scalar with backslash, quote, trailing `\\`, and YAML control/line-separator escapes
+  const dblOriginal =
+    `jobs:\n  build:\n    steps:\n      - uses: "owner/repo/a\\"b\\\\c@v1"\n      - uses: "owner/repo/dir\\\\@v1"\n      - uses: "owner/repo/a\\u0085b\\u2028c\\u2029d\\ufffee\\ufffff@v1"\n`;
+  const dblPinned = pinYamlContent(dblOriginal, () => HASH);
+  assertEquals(
+    dblPinned.content,
+    `jobs:\n  build:\n    steps:\n      - uses: "owner/repo/a\\"b\\\\c@${HASH}" # v1\n      - uses: "owner/repo/dir\\\\@${HASH}" # v1\n      - uses: "owner/repo/a\\u0085b\\u2028c\\u2029d\\ufffee\\ufffff@${HASH}" # v1\n`,
+  );
+  assertEquals(dblPinned.pins, [
+    { original: 'owner/repo/a"b\\c@v1', pinned: HASH },
+    { original: "owner/repo/dir\\@v1", pinned: HASH },
+    {
+      original: "owner/repo/a\u0085b\u2028c\u2029d\ufffee\ufffff@v1",
+      pinned: HASH,
+    },
+  ]);
+  assertEquals(parse(dblPinned.content), {
+    jobs: {
+      build: {
+        steps: [
+          { uses: `owner/repo/a"b\\c@${HASH}` },
+          { uses: `owner/repo/dir\\@${HASH}` },
+          {
+            uses: `owner/repo/a\u0085b\u2028c\u2029d\ufffee\ufffff@${HASH}`,
+          },
+        ],
+      },
+    },
+  });
+  assertEquals(parsePinComments(dblPinned.content), dblPinned.pins);
+  assertEquals(
+    pinYamlContent(dblPinned.content, failingResolver()),
+    dblPinned,
+  );
+  assertEquals(
+    [...collectActionVersions([dblPinned.content]).versions],
+    [
+      ['owner/repo/a"b\\c', "v1"],
+      ["owner/repo/dir\\", "v1"],
+      ["owner/repo/a\u0085b\u2028c\u2029d\ufffee\ufffff", "v1"],
+    ],
+  );
+
+  // narrowYamlContent also re-escapes single-quoted subpaths
+  const narrowOriginal = stringify({
+    jobs: { build: { steps: [{ uses: "owner/repo/a'b#c@v6" }] } },
+  });
+  const narrowed = narrowYamlContent(narrowOriginal, () => "v6.0.1");
+  assertEquals(narrowed.pins, [{
+    original: "owner/repo/a'b#c@v6",
+    pinned: "v6.0.1",
+  }]);
+  assertEquals(parse(narrowed.content), {
+    jobs: { build: { steps: [{ uses: "owner/repo/a'b#c@v6.0.1" }] } },
+  });
+  assertEquals(parseLockfilePins(narrowed.content), narrowed.pins);
+
+  // invalid refs (control chars, line breaks, whitespace), YAML tags/anchors,
+  // stray CR, empty scalars, and malformed/trailing-token quoted lines are untouched
+  for (
+    const bad of [
+      `      - uses: 'owner/repo@v1' trailing\n`,
+      `      - uses: 'owner/repo@v1'# v1\n`,
+      `      - uses: "owner/repo@\\q"\n`,
+      `      - uses: "owner/repo@v1\\"\n`,
+      `      - uses: 'owner/repo@v1\n`,
+      `      - uses: ''\n`,
+      `      - uses: ""\n`,
+      `      - uses: # comment\n`,
+      `      - uses:   \n`,
+      `      - uses: "owner/repo@v1\\n      - run: injected"\n`,
+      `      - uses: "owner/repo@v1\\rfoo"\n`,
+      `      - uses: "owner/repo@v1\\0"\n`,
+      `      - uses: "owner/repo@v1\\tbeta"\n`,
+      `      - uses: 'owner/repo@v1 beta'\n`,
+      `      - uses: owner/repo@v1 beta\n`,
+      `      - uses: !!str actions/checkout@v6\n`,
+      `      - uses: &a actions/checkout@v6\n`,
+      `      - uses: [actions/checkout@v6]\n`,
+      `      - uses: - actions/checkout@v6\n`,
+      `\ruses: owner/repo@v1\n`,
+      `  uses:\rowner/repo@v1\n`,
+      `  uses: 'owner/repo@v1'\r# comment\r\n`,
+    ]
+  ) {
+    assertEquals(pinYamlContent(bad, failingResolver()).content, bad, bad);
+    assertEquals(narrowYamlContent(bad, () => undefined).content, bad, bad);
+    assertEquals(hasUnpinnedUses(bad, [], "hash"), false, bad);
+    assertEquals(hasUnpinnedUses(bad, [], "tag"), false, bad);
+    assertEquals(parsePinComments(bad), [], bad);
+  }
+});
+
 Deno.test("pinYamlContent pins a job level reusable workflow uses", () => {
   const original = stringify({
     jobs: {

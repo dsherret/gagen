@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { parse as parseYaml } from "@std/yaml/parse";
 
 export interface PinEntry {
   /** the original uses value, e.g. "actions/checkout@v6" */
@@ -41,7 +42,15 @@ export function parseActionUses(
   if (parts.length < 2) return undefined;
   const owner = parts[0];
   const repo = parts[1];
-  if (owner.length === 0 || repo.length === 0) return undefined;
+  if (
+    owner.length === 0 ||
+    repo.length === 0 ||
+    hasWhitespaceOrControl(owner) ||
+    hasWhitespaceOrControl(repo) ||
+    hasWhitespaceOrControl(ref)
+  ) {
+    return undefined;
+  }
   return {
     owner,
     repo,
@@ -447,7 +456,9 @@ export function hasUnpinnedUses(
   for (const line of yamlStr.split("\n")) {
     const usesLine = parseUsesLine(line);
     if (usesLine == null) continue;
-    const { value: usesValue } = splitQuotedScalar(usesLine.scalar);
+    const unquoted = splitQuotedScalar(usesLine.scalar);
+    if (unquoted == null) continue;
+    const { value: usesValue } = unquoted;
     const parsed = parseActionUses(usesValue);
     if (parsed == null) continue;
     if (!needsPinning(parsed, kind)) continue;
@@ -572,14 +583,17 @@ function rewriteUsesLines(
 
     // the yaml serializer quotes some values (ex. `docker://` images), so
     // work with the unquoted value and put the quotes back on the way out
-    const { quote, value: usesValue } = splitQuotedScalar(scalar);
+    const unquoted = splitQuotedScalar(scalar);
+    if (unquoted == null) continue;
+    const { quote, value: usesValue } = unquoted;
     const parsed = parseActionUses(usesValue);
     if (!parsed) continue;
 
     const result = rewrite(usesValue, parsed, rest);
     if (result == null) continue;
-    lines[index] =
-      `${prefix}${quote}${result.value}${quote} # ${result.comment}${cr}`;
+    lines[index] = `${prefix}${
+      formatQuotedScalar(quote, result.value)
+    } # ${result.comment}${cr}`;
   }
   return lines.join("\n");
 }
@@ -654,21 +668,79 @@ function parseUsesLine(line: string): UsesLine | undefined {
   if (!line.startsWith(key, index)) return undefined;
   const valueStart = skipSpaces(line, index + key.length);
   if (valueStart === index + key.length) return undefined;
+  const hasCr = line.endsWith("\r");
+  const lineEnd = hasCr ? line.length - 1 : line.length;
+  if (valueStart >= lineEnd) return undefined;
 
-  let valueEnd = valueStart;
-  while (valueEnd < line.length && !isLineSpace(line[valueEnd])) {
-    valueEnd++;
+  let valueEnd: number;
+  const firstChar = line[valueStart];
+  if (firstChar === "'" || firstChar === '"') {
+    valueEnd = firstChar === "'"
+      ? scanSingleQuotedEnd(line, valueStart, lineEnd)
+      : scanDoubleQuotedEnd(line, valueStart, lineEnd);
+    if (valueEnd === -1) return undefined;
+    if (valueEnd < lineEnd) {
+      if (!isLineSpace(line[valueEnd])) return undefined;
+      const afterSpaces = skipSpaces(line, valueEnd);
+      if (afterSpaces < lineEnd && line[afterSpaces] !== "#") return undefined;
+    }
+  } else {
+    if (isPlainScalarBlockedStart(line, valueStart, lineEnd)) return undefined;
+    valueEnd = lineEnd;
+    for (let i = valueStart + 1; i < lineEnd; i++) {
+      if (line[i] === "#" && isLineSpace(line[i - 1])) {
+        valueEnd = i;
+        break;
+      }
+    }
+    while (valueEnd > valueStart && isLineSpace(line[valueEnd - 1])) {
+      valueEnd--;
+    }
+    if (valueEnd === valueStart) return undefined;
   }
-  if (valueEnd === valueStart) return undefined;
 
-  const trailing = line.substring(valueEnd);
-  const hasCr = trailing.endsWith("\r");
   return {
     prefix: line.substring(0, valueStart),
     scalar: line.substring(valueStart, valueEnd),
-    rest: hasCr ? trailing.substring(0, trailing.length - 1) : trailing,
+    rest: line.substring(valueEnd, lineEnd),
     cr: hasCr ? "\r" : "",
   };
+}
+
+function scanSingleQuotedEnd(
+  line: string,
+  start: number,
+  lineEnd: number,
+): number {
+  let i = start + 1;
+  while (i < lineEnd) {
+    if (line[i] === "'") {
+      if (i + 1 < lineEnd && line[i + 1] === "'") {
+        i += 2;
+        continue;
+      }
+      return i + 1;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function scanDoubleQuotedEnd(
+  line: string,
+  start: number,
+  lineEnd: number,
+): number {
+  let i = start + 1;
+  while (i < lineEnd) {
+    if (line[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (line[i] === '"') return i + 1;
+    i++;
+  }
+  return -1;
 }
 
 /** Gets the index of the first character that is not a space or tab. */
@@ -680,7 +752,55 @@ function skipSpaces(line: string, index: number): number {
 }
 
 function isLineSpace(char: string): boolean {
-  return char === " " || char === "\t" || char === "\r";
+  return char === " " || char === "\t";
+}
+
+const PLAIN_SCALAR_BLOCKED_FIRST = new Set([
+  ",",
+  "[",
+  "]",
+  "{",
+  "}",
+  "#",
+  "&",
+  "*",
+  "!",
+  "|",
+  ">",
+  "%",
+  "@",
+  "`",
+]);
+
+function isPlainScalarBlockedStart(
+  line: string,
+  start: number,
+  lineEnd: number,
+): boolean {
+  const ch = line[start];
+  if (PLAIN_SCALAR_BLOCKED_FIRST.has(ch)) return true;
+  if (ch === "-" || ch === "?" || ch === ":") {
+    return start + 1 >= lineEnd || isLineSpace(line[start + 1]);
+  }
+  return false;
+}
+
+function hasWhitespaceOrControl(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0xfffe ||
+      code === 0xffff ||
+      /\s/.test(value[i])
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -693,7 +813,9 @@ function parseInlinePin(
   scalar: string,
   rest: string,
 ): PinEntry & { kind: PinKind } | undefined {
-  const { value } = splitQuotedScalar(scalar);
+  const unquoted = splitQuotedScalar(scalar);
+  if (unquoted == null) return undefined;
+  const { value } = unquoted;
   const atIndex = value.lastIndexOf("@");
   if (atIndex === -1) return undefined;
   const pinned = value.substring(atIndex + 1);
@@ -821,18 +943,41 @@ function findCachedRef(
   return undefined;
 }
 
-/** Splits the surrounding quotes, if any, off a yaml scalar. */
-function splitQuotedScalar(scalar: string): { quote: string; value: string } {
-  for (const quote of ["'", '"']) {
-    if (
-      scalar.length >= 2 &&
-      scalar.startsWith(quote) &&
-      scalar.endsWith(quote)
-    ) {
-      return { quote, value: scalar.slice(1, -1) };
+type QuoteStyle = "" | "'" | '"';
+
+/** Splits and unescapes the surrounding quotes, if any, of a yaml scalar. */
+function splitQuotedScalar(
+  scalar: string,
+): { quote: QuoteStyle; value: string } | undefined {
+  if (scalar.length >= 2 && scalar.startsWith("'") && scalar.endsWith("'")) {
+    return { quote: "'", value: scalar.slice(1, -1).replaceAll("''", "'") };
+  }
+  if (scalar.length >= 2 && scalar.startsWith('"') && scalar.endsWith('"')) {
+    try {
+      const parsed = parseYaml(scalar);
+      if (typeof parsed === "string") {
+        return { quote: '"', value: parsed };
+      }
+    } catch {
+      return undefined;
     }
+    return undefined;
   }
   return { quote: "", value: scalar };
+}
+
+/** Re-wraps and escapes a yaml scalar in its original quote style. */
+function formatQuotedScalar(quote: QuoteStyle, value: string): string {
+  if (quote === "'") {
+    return `'${value.replaceAll("'", "''")}'`;
+  }
+  if (quote === '"') {
+    return JSON.stringify(value).replace(
+      /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
+  }
+  return value;
 }
 
 /**
