@@ -5497,29 +5497,33 @@ function coversCondition(
   need: Condition,
 ): boolean {
   if (forwarded.length === 0) return false;
-  const unexpandedInput = forwarded.flatMap((c) => c[internal.flattenOr]()).map(
+  const rawInput = forwarded.flatMap((c) => c[internal.flattenOr]()).map(
     deduplicateAndTerms,
   );
-  const rawMerged = simplifyOrConditions(unexpandedInput);
-  if (rawMerged == null || isDeadCondition(rawMerged)) return false;
+  const unexpandedInput = rawInput
+    .flatMap((c) => distributeStatusDisjuncts(c))
+    .map(deduplicateAndTerms);
+  const rawBranches = simplifyOrBranches(unexpandedInput);
+  if (rawBranches.length === 0 || rawBranches.every(isDeadCondition)) {
+    return false;
+  }
 
-  const expandedInput = forwarded.flatMap((c) => expandOrBranches(c)).map(
-    deduplicateAndTerms,
-  );
-  const expandedRaw = simplifyOrConditions(expandedInput);
-  if (expandedRaw == null || isDeadCondition(expandedRaw)) return false;
-  const expandedBranches = expandOrBranches(expandedRaw).map(
-    deduplicateAndTerms,
-  );
-  const merged = simplifyOrConditions(expandedBranches) ?? expandedRaw;
-  if (isDeadCondition(merged)) return false;
+  const expandedInput = rawBranches
+    .flatMap((c) => expandOrBranches(c))
+    .map(deduplicateAndTerms);
+  const mergedBranches = simplifyOrBranches(expandedInput);
+  if (mergedBranches.length === 0 || mergedBranches.every(isDeadCondition)) {
+    return false;
+  }
   if (isAlwaysFalse(need)) return true;
 
-  const mergedHasStatus = containsStatusCheck(rawMerged) ||
-    containsStatusCheck(merged);
+  const mergedHasStatus = rawBranches.some(containsStatusCheck) ||
+    mergedBranches.some(containsStatusCheck);
   const needHasStatus = containsStatusCheck(need);
   if (needHasStatus && !mergedHasStatus) return false;
-  if (isAlwaysTrue(rawMerged) || isAlwaysTrue(merged)) return !needHasStatus;
+  if (rawBranches.some(isAlwaysTrue) || mergedBranches.some(isAlwaysTrue)) {
+    return !needHasStatus;
+  }
 
   // retain both unexpanded (factored) and expanded branches so expanding
   // `forwarded` can only strengthen coverage and never regress when a narrower
@@ -5552,55 +5556,75 @@ function coversCondition(
       hasStatus: containsStatusCheck(cond),
     });
   };
+  for (const c of rawInput) addCover(c);
   for (const c of unexpandedInput) addCover(c);
-  for (const c of rawMerged[internal.flattenOr]()) {
-    addCover(deduplicateAndTerms(c));
-  }
-  for (const c of expandedBranches) addCover(c);
-  for (const c of merged[internal.flattenOr]()) {
-    addCover(deduplicateAndTerms(c));
-  }
+  for (const c of rawBranches) addCover(c);
+  for (const c of expandedInput) addCover(c);
+  for (const c of mergedBranches) addCover(c);
 
-  // mirror `applyAbsorption` (including OR-cover subsumption when a status
-  // branch stays unexpanded under the branch cap): a non-status-check branch
-  // only covers a status-check need when `merged` has an unabsorbed
-  // status-check branch
+  // mirror `applyAbsorption` (including recursive OR-cover subsumption when a
+  // status branch stays unexpanded under the branch cap): a non-status-check
+  // branch only covers a status-check need when `mergedBranches` has an
+  // unabsorbed status-check branch
   let hasUnabsorbedStatusCover = false;
   if (mergedHasStatus) {
-    const mergedExpanded = expandOrBranches(merged)
-      .map(deduplicateAndTerms)
-      .filter((c) => !isAlwaysFalse(c));
     const nonStatusTerms: Set<string>[] = [];
+    const nonStatusAtomSet = new Set<string>();
+    const seenNonStatus = new Set<string>();
+    const addNonStatus = (c: Condition) => {
+      const d = deduplicateAndTerms(c);
+      if (isAlwaysFalse(d) || containsStatusCheck(d)) return;
+      const expr = d.toExpression();
+      if (seenNonStatus.has(expr)) return;
+      seenNonStatus.add(expr);
+      const terms = new Set(d[internal.getAndTerms]());
+      nonStatusTerms.push(terms);
+      for (const t of terms) nonStatusAtomSet.add(t);
+    };
+    for (const c of unexpandedInput) addNonStatus(c);
+    for (const c of rawBranches) addNonStatus(c);
+    for (const c of expandedInput) addNonStatus(c);
     const statusConds: Condition[] = [];
-    for (const c of mergedExpanded) {
-      if (containsStatusCheck(c)) statusConds.push(c);
-      else nonStatusTerms.push(new Set(c[internal.getAndTerms]()));
+    for (const c of mergedBranches) {
+      if (!containsStatusCheck(c)) {
+        addNonStatus(c);
+        continue;
+      }
+      for (const expanded of expandOrBranches(c)) {
+        const d = deduplicateAndTerms(expanded);
+        if (isAlwaysFalse(d)) continue;
+        if (containsStatusCheck(d)) statusConds.push(d);
+        else addNonStatus(d);
+      }
     }
     const isSubsumedByNonStatus = (cond: Condition): boolean => {
-      const rawTerms = new Set(cond[internal.getAndTerms]());
-      if (nonStatusTerms.some((uTerms) => isSubsetOf(uTerms, rawTerms))) {
-        return true;
-      }
-      const children = cond[internal.flattenAnd]();
-      for (const disjunct of children) {
-        const disjunctBranches = disjunct[internal.flattenOr]();
-        if (disjunctBranches.length <= 1) continue;
-        const disjunctExpr = disjunct.toExpression();
-        let allSubCovered = true;
-        for (const sub of disjunctBranches) {
-          const subTerms = new Set<string>();
-          for (const t of rawTerms) {
-            if (t !== disjunctExpr) subTerms.add(t);
-          }
-          for (const t of sub[internal.getAndTerms]()) subTerms.add(t);
-          if (!nonStatusTerms.some((uTerms) => isSubsetOf(uTerms, subTerms))) {
-            allSubCovered = false;
-            break;
-          }
+      const budget = { remaining: MAX_OR_COVER_STEPS };
+      const check = (children: readonly Condition[]): boolean => {
+        const terms = new Set(children.map((c) => c.toExpression()));
+        if (nonStatusTerms.some((uTerms) => isSubsetOf(uTerms, terms))) {
+          return true;
         }
-        if (allSubCovered) return true;
-      }
-      return false;
+        for (const idx of orderedDisjunctIndices(children, nonStatusAtomSet)) {
+          if (budget.remaining <= 0) break;
+          budget.remaining--;
+          const disjunctBranches = children[idx][internal.flattenOr]();
+          const rest = children.filter((_, k) => k !== idx);
+          let allSubCovered = true;
+          for (const sub of disjunctBranches) {
+            const next = dedupAndChildren([
+              ...sub[internal.flattenAnd](),
+              ...rest,
+            ]);
+            if (!check(next)) {
+              allSubCovered = false;
+              break;
+            }
+          }
+          if (allSubCovered) return true;
+        }
+        return false;
+      };
+      return check(dedupAndChildren(cond[internal.flattenAnd]()));
     };
     hasUnabsorbedStatusCover = statusConds.some((c) =>
       !isSubsumedByNonStatus(c)
@@ -5664,38 +5688,39 @@ function coversCondition(
     return false;
   };
 
+  const coverTermSet = new Set(coverTermConds.keys());
   const isBranchCovered = (rawNb: Condition): boolean => {
     const nb = deduplicateAndTerms(rawNb);
     if (isAlwaysFalse(nb)) return true;
-    const nbTerms = new Set(nb[internal.getAndTerms]());
-    const nbHasStatus = containsStatusCheck(nb);
-    if (termsCovered(nbTerms, nbHasStatus)) return true;
+    const budget = { remaining: MAX_OR_COVER_STEPS };
+    const check = (children: readonly Condition[]): boolean => {
+      if (children.some(isAlwaysFalse)) return true;
+      const terms = new Set(children.map((c) => c.toExpression()));
+      const hasStatus = children.some(containsStatusCheck);
+      if (termsCovered(terms, hasStatus)) return true;
 
-    // OR-cover fallback when `nb` itself stayed unexpanded due to branch cap
-    const nbChildren = nb[internal.flattenAnd]();
-    for (const disjunct of nbChildren) {
-      const disjunctBranches = disjunct[internal.flattenOr]();
-      if (disjunctBranches.length <= 1) continue;
-      const disjunctExpr = disjunct.toExpression();
-      const outerHasStatus = nbChildren.some((c) =>
-        c !== disjunct && containsStatusCheck(c)
-      );
-      let allSubCovered = true;
-      for (const sub of disjunctBranches) {
-        const subTerms = new Set<string>();
-        for (const t of nbTerms) {
-          if (t !== disjunctExpr) subTerms.add(t);
+      // recursive OR-cover fallback when `nb` stayed unexpanded due to branch cap
+      for (const idx of orderedDisjunctIndices(children, coverTermSet)) {
+        if (budget.remaining <= 0) break;
+        budget.remaining--;
+        const disjunctBranches = children[idx][internal.flattenOr]();
+        const rest = children.filter((_, k) => k !== idx);
+        let allSubCovered = true;
+        for (const sub of disjunctBranches) {
+          const next = dedupAndChildren([
+            ...sub[internal.flattenAnd](),
+            ...rest,
+          ]);
+          if (!check(next)) {
+            allSubCovered = false;
+            break;
+          }
         }
-        for (const t of sub[internal.getAndTerms]()) subTerms.add(t);
-        const subHasStatus = outerHasStatus || containsStatusCheck(sub);
-        if (!termsCovered(subTerms, subHasStatus)) {
-          allSubCovered = false;
-          break;
-        }
+        if (allSubCovered) return true;
       }
-      if (allSubCovered) return true;
-    }
-    return false;
+      return false;
+    };
+    return check(dedupAndChildren(nb[internal.flattenAnd]()));
   };
 
   if (need[internal.flattenOr]().every(isBranchCovered)) return true;
@@ -5703,6 +5728,105 @@ function coversCondition(
     if (!isBranchCovered(nb)) return false;
   }
   return true;
+}
+
+/**
+ * Distributes outer AND-factors across any disjunctive child containing a
+ * status check (keeping non-status factored conjuncts unexpanded) so
+ * common-factor-wrapped expressions such as `common && (y0 || ... || (y0 && failure()))`
+ * expose their individual non-status and status branches without blowing up
+ * unrelated factored conjuncts.
+ */
+function distributeStatusDisjuncts(
+  cond: Condition,
+  maxBranches = 256,
+): Condition[] {
+  const result: Condition[] = [];
+  const queue: Condition[] = [...cond[internal.flattenOr]()];
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i];
+    const children = cur[internal.flattenAnd]();
+    const statusDisjIdx = children.findIndex(
+      (c) => c[internal.flattenOr]().length > 1 && containsStatusCheck(c),
+    );
+    if (statusDisjIdx === -1) {
+      result.push(cur);
+      continue;
+    }
+    const disjBranches = children[statusDisjIdx][internal.flattenOr]();
+    const pending = queue.length - i - 1;
+    if (result.length + pending + disjBranches.length > maxBranches) {
+      result.push(cur);
+      continue;
+    }
+    const rest = children.filter((_, k) => k !== statusDisjIdx);
+    for (const sub of disjBranches) {
+      let combined: ConditionLike | undefined = sub;
+      for (const r of rest) {
+        combined = combineAndConditions(r, combined);
+        if (combined == null || isDeadCondition(combined)) break;
+      }
+      if (combined != null && !isDeadCondition(combined)) {
+        queue.push(toCondition(combined));
+      }
+    }
+  }
+  return result.length > 0 ? result : [conditions.isFalse()];
+}
+
+/**
+ * Returns indices of disjunctive children in `children` that contain at least
+ * one term from `knownTerms`, ordered by:
+ * 1. disjuncts not in `knownTerms` where every OR-branch contains a known term,
+ * 2. disjuncts not in `knownTerms` where at least one OR-branch contains a known term,
+ * 3. disjuncts present as whole terms in `knownTerms` that also contain a known term.
+ *
+ * Disjuncts with no sub-term in `knownTerms` are omitted because splitting
+ * them cannot introduce any term needed to form a subset cover.
+ */
+function orderedDisjunctIndices(
+  children: readonly Condition[],
+  knownTerms: ReadonlySet<string>,
+): number[] {
+  const allBranchesMatch: number[] = [];
+  const someBranchMatches: number[] = [];
+  const alreadyKnown: number[] = [];
+  for (let idx = 0; idx < children.length; idx++) {
+    const child = children[idx];
+    const branches = child[internal.flattenOr]();
+    if (branches.length <= 1) continue;
+    let matchedCount = 0;
+    for (const b of branches) {
+      if (containsKnownTerm(b, knownTerms)) matchedCount++;
+    }
+    if (matchedCount === 0) continue;
+    if (knownTerms.has(child.toExpression())) {
+      alreadyKnown.push(idx);
+    } else if (matchedCount === branches.length) {
+      allBranchesMatch.push(idx);
+    } else {
+      someBranchMatches.push(idx);
+    }
+  }
+  return [...allBranchesMatch, ...someBranchMatches, ...alreadyKnown];
+}
+
+function containsKnownTerm(
+  cond: Condition,
+  knownTerms: ReadonlySet<string>,
+): boolean {
+  for (const b of cond[internal.flattenOr]()) {
+    for (const c of b[internal.flattenAnd]()) {
+      if (knownTerms.has(c.toExpression())) return true;
+      if (
+        c[internal.flattenOr]().length > 1 &&
+        containsKnownTerm(c, knownTerms)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -8597,35 +8721,9 @@ function waitCancelTargetRefs(
 function simplifyOrConditions(
   input: Condition[],
 ): Condition | undefined {
-  if (input.length === 0) return undefined;
-  if (input.length === 1) return input[0];
-
-  // 1. dedup by expression string and drop always-false branches when any
-  // non-false branch exists
-  let terms = deduplicateConditions([...input]);
-  const liveTerms = terms.filter((t) => !isAlwaysFalse(t));
-  if (liveTerms.length > 0) terms = liveTerms;
-  if (terms.length <= 1) return terms[0];
-  if (terms.some(isAlwaysTrue)) {
-    return terms.some(containsStatusCheck)
-      ? conditions.status.always()
-      : conditions.isTrue();
-  }
-
-  // 2. dedup AND-terms within each condition
-  terms = terms.map(deduplicateAndTerms);
-
-  // 3. complement elimination (iterative, with inline OR-flattening)
-  terms = complementEliminate(terms);
-  if (terms.length <= 1) return terms[0];
-
-  // 4. dedup again after complement merges
-  terms = deduplicateConditions(terms);
-  if (terms.length <= 1) return terms[0];
-
-  // 5. absorption: if A's AND-terms ⊆ B's AND-terms, B is redundant
-  terms = applyAbsorption(terms);
-  if (terms.length <= 1) return terms[0];
+  const terms = simplifyOrBranches(input);
+  if (terms.length === 0) return undefined;
+  if (terms.length === 1) return terms[0];
 
   // 6. common factor extraction: (A && B) || (A && C) → A && (B || C)
   const factored = extractCommonFactors(terms);
@@ -8633,6 +8731,44 @@ function simplifyOrConditions(
 
   // OR the remaining conditions together so absorption sees every branch
   return orConditions(terms);
+}
+
+/**
+ * Runs steps 1–5 of `simplifyOrConditions` (dedup, complement elimination,
+ * absorption) and returns the resulting disjunctive branches before common
+ * factor extraction.
+ */
+function simplifyOrBranches(input: readonly Condition[]): Condition[] {
+  if (input.length === 0) return [];
+  if (input.length === 1) return [input[0]];
+
+  // 1. dedup by expression string and drop always-false branches when any
+  // non-false branch exists
+  let terms = deduplicateConditions([...input]);
+  const liveTerms = terms.filter((t) => !isAlwaysFalse(t));
+  if (liveTerms.length > 0) terms = liveTerms;
+  if (terms.length <= 1) return terms;
+  if (terms.some(isAlwaysTrue)) {
+    return [
+      terms.some(containsStatusCheck)
+        ? conditions.status.always()
+        : conditions.isTrue(),
+    ];
+  }
+
+  // 2. dedup AND-terms within each condition
+  terms = terms.map(deduplicateAndTerms);
+
+  // 3. complement elimination (iterative, with inline OR-flattening)
+  terms = complementEliminate(terms);
+  if (terms.length <= 1) return terms;
+
+  // 4. dedup again after complement merges
+  terms = deduplicateConditions(terms);
+  if (terms.length <= 1) return terms;
+
+  // 5. absorption: if A's AND-terms ⊆ B's AND-terms, B is redundant
+  return applyAbsorption(terms);
 }
 
 function deduplicateConditions(terms: Condition[]): Condition[] {
@@ -8950,6 +9086,11 @@ function findOrCover(
     containsStatusCheck(jCond);
 
   const budget = { remaining: MAX_OR_COVER_STEPS };
+  const siblingTermSet = new Set<string>();
+  for (let i = 0; i < termSets.length; i++) {
+    if (i === j || absorbed.has(i)) continue;
+    for (const t of termSets[i].terms) siblingTermSet.add(t);
+  }
 
   const directCoverOf = (
     terms: ReadonlySet<string>,
@@ -8982,10 +9123,9 @@ function findOrCover(
       }
       | undefined;
 
-    for (let idx = 0; idx < children.length; idx++) {
+    for (const idx of orderedDisjunctIndices(children, siblingTermSet)) {
       const disjunct = children[idx];
       const disjunctBranches = disjunct[internal.flattenOr]();
-      if (disjunctBranches.length <= 1) continue;
       if (hasWrapperOnlySources(disjunct, "||")) continue;
       if (disjunctBranches.some((o) => hasWrapperOnlySources(o, "&&"))) {
         continue;
@@ -8995,13 +9135,14 @@ function findOrCover(
 
       const restChildren = children.filter((_, k) => k !== idx);
       const cover: { donors: Condition[]; coverIndices: number[] }[] = [];
+      const deferredStatusChecks: Condition[][] = [];
       let allCovered = true;
       let anyStatusCheckCover = false;
 
       for (const branch of disjunctBranches) {
         const nextChildren = dedupAndChildren([
-          ...restChildren,
           ...branch[internal.flattenAnd](),
+          ...restChildren,
         ]);
         const nextTerms = new Set(nextChildren.map((c) => c.toExpression()));
         const direct = directCoverOf(nextTerms);
@@ -9012,12 +9153,8 @@ function findOrCover(
           });
           if (direct.hasStatusCheck) {
             anyStatusCheckCover = true;
-          } else if (requireStatusCheckCover && !anyStatusCheckCover) {
-            const statusSub = coverConjunction(nextChildren, true);
-            if (statusSub) {
-              cover.push(...statusSub.cover);
-              anyStatusCheckCover = true;
-            }
+          } else if (requireStatusCheckCover) {
+            deferredStatusChecks.push(nextChildren);
           }
           continue;
         }
@@ -9028,6 +9165,17 @@ function findOrCover(
         }
         cover.push(...sub.cover);
         if (sub.hasStatusCheck) anyStatusCheckCover = true;
+      }
+
+      if (allCovered && requireStatusCheckCover && !anyStatusCheckCover) {
+        for (const nextChildren of deferredStatusChecks) {
+          const statusSub = coverConjunction(nextChildren, true);
+          if (statusSub) {
+            cover.push(...statusSub.cover);
+            anyStatusCheckCover = true;
+            break;
+          }
+        }
       }
 
       if (allCovered) {
