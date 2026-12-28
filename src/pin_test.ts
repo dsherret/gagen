@@ -661,16 +661,52 @@ Deno.test("parsePinComments reads a tag bumped out of its comment's family", () 
     parsePinComments(`      - uses: actions/checkout@v7.0.0 # v6\n`, "tag"),
     [{ original: "actions/checkout@v7", pinned: "v7.0.0" }],
   );
-  // keeps the comment's prefix
+  // keeps the comment's prefix for full tags
   assertEquals(
     parsePinComments(`      - uses: owner/repo@7.0.0 # v6.1\n`, "tag"),
     [{ original: "owner/repo@v7.0", pinned: "7.0.0" }],
   );
-  // the precision of a suffixed comment is unclear, so it's not a pin
+  // bumped un-narrowable partial tags with matching precision stand for themselves
   assertEquals(
-    parsePinComments(`      - uses: owner/repo@v7.0.0 # v6-beta\n`, "tag"),
-    [],
+    parsePinComments(`      - uses: owner/repo@v7 # v6\n`, "tag"),
+    [{ original: "owner/repo@v7", pinned: "v7" }],
   );
+  assertEquals(
+    parsePinComments(`      - uses: owner/repo@7 # 6\n`, "tag"),
+    [{ original: "owner/repo@7", pinned: "7" }],
+  );
+  assertEquals(
+    parsePinComments(`      - uses: owner/repo@7 # v6\n`, "tag"),
+    [{ original: "owner/repo@7", pinned: "7" }],
+  );
+  assertEquals(
+    parsePinComments(`      - uses: owner/repo@v4.2 # v4.1\n`, "tag"),
+    [{ original: "owner/repo@v4.2", pinned: "v4.2" }],
+  );
+  assertEquals(
+    parsePinComments(`      - uses: owner/repo@v5.0 # v4.1\n`, "tag"),
+    [{ original: "owner/repo@v5.0", pinned: "v5.0" }],
+  );
+  assertEquals(
+    parseLockfilePins(`      - uses: owner/repo@v7 # v6\n`),
+    [{ original: "owner/repo@v7", pinned: "v7" }],
+  );
+  // mismatched precision, same-family partial tags, and suffixed refs are not pins
+  for (
+    const line of [
+      `      - uses: owner/repo@v7.0.0 # v6-beta\n`,
+      `      - uses: owner/repo@v7 # v6-beta\n`,
+      `      - uses: owner/repo@v7-beta # v6\n`,
+      `      - uses: owner/repo@v6.0.1-rc.1 # v6\n`,
+      `      - uses: owner/repo@v6.1 # v6\n`,
+      `      - uses: owner/repo@v7.1 # v6\n`,
+      `      - uses: owner/repo@v7 # v6.1\n`,
+      `      - uses: owner/repo@6 # v6\n`,
+      `      - uses: owner/repo@4.1 # v4.1\n`,
+    ]
+  ) {
+    assertEquals(parsePinComments(line, "tag"), [], line.trim());
+  }
 });
 
 // --- collectActionVersions ---
@@ -720,14 +756,18 @@ Deno.test("collectActionVersions reads the original ref of a narrowed tag", () =
 });
 
 Deno.test("collectActionVersions reads a tag bumped out of its comment's family", () => {
-  // ex. dependabot bumped `v6.0.1 # v6` without touching the comment
+  // ex. dependabot bumped `v6.0.1 # v6` or `v6 # v6` without touching the comment
   const yaml = `      - uses: actions/checkout@v7.0.0 # v6
       - uses: actions/setup-node@v5.1.0 # v4.2
+      - uses: owner/major-only@v7 # v6
+      - uses: owner/minor-only@v4.2 # v4.1
 `;
   const { versions } = collectActionVersions([yaml]);
   assertEquals([...versions], [
     ["actions/checkout", "v7"],
     ["actions/setup-node", "v5.1"],
+    ["owner/major-only", "v7"],
+    ["owner/minor-only", "v4.2"],
   ]);
 });
 
@@ -912,6 +952,49 @@ Deno.test("writeOrLint lockfile mode keeps a bump within the family", async () =
 
     wf.writeOrLint({ filePath, pinDeps: { narrow: failingResolver() } });
     assertEquals(fs.readFileSync(filePath, "utf8"), bumped);
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("writeOrLint lockfile mode handles a bumped un-narrowable partial tag", async () => {
+  // ex. Dependabot bumping `v6 # v6` to `v7 # v6` without updating the comment
+  const wfV6 = lockfileWorkflow("owner/repo@v6");
+  const wfV7 = lockfileWorkflow("owner/repo@v7");
+  const { dir, filePath } = tempFilePath();
+  try {
+    wfV6.writeOrLint({ filePath, pinDeps: { narrow: () => undefined } });
+    const bumped = fs.readFileSync(filePath, "utf8").replace(
+      "owner/repo@v6 # v6",
+      "owner/repo@v7 # v6",
+    );
+    fs.writeFileSync(filePath, bumped);
+
+    // still fails --lint against the old v6 source
+    const lintOld = await captureRun(
+      ["--lint"],
+      () => wfV6.writeOrLint({ filePath, pinDeps: "lockfile" }),
+    );
+    assertEquals(lintOld.exitCode, 1);
+
+    // passes --lint once the source is pulled to v7
+    const lintNew = await captureRun(
+      ["--lint"],
+      () => wfV7.writeOrLint({ filePath, pinDeps: "lockfile" }),
+    );
+    assertEquals(lintNew.exitCode, undefined);
+
+    // rewriting reuses the cached partial pin and updates the comment cleanly
+    wfV7.writeOrLint({ filePath, pinDeps: { narrow: failingResolver() } });
+    assertStringIncludes(
+      fs.readFileSync(filePath, "utf8"),
+      "owner/repo@v7 # v7",
+    );
+    const lintAfterWrite = await captureRun(
+      ["--lint"],
+      () => wfV7.writeOrLint({ filePath, pinDeps: "lockfile" }),
+    );
+    assertEquals(lintAfterWrite.exitCode, undefined);
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }
