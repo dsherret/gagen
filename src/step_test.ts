@@ -16570,3 +16570,352 @@ Deno.test("simplifyOrConditions simplifies nested disjunctions, factored remaind
     }
   }
 });
+
+Deno.test("runAbsorptionPass transfers sources from Phase A and Phase B donors onto surviving disjunctive covers", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const s = expr("matrix.s").equals("1");
+  const w = expr("matrix.w").equals("1");
+
+  // 1. Phase A strict-subset donor transfers step source to surviving disjunctive cover
+  {
+    const chk = step({
+      id: "ast_chk1",
+      name: "AST_Chk1",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.ast_chk1.outputs.ok").equals("true");
+    const t = step({ id: "ast_t1", name: "AST_T1", run: "t" });
+    const items: StepLike[] = [
+      step.if(x.and(r))(t),
+      step.if(x.and(r).and(chk.outputs.ok.equals("true")).and(q))(t),
+      step.if(x.and(untypedChk.or(p)))(t),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: AST_Chk1\n        id: ast_chk1");
+      assertEquals(out.includes("matrix.q"), false);
+    }
+  }
+
+  // 2. Phase A donor transfers cross-job `Job` source so `needs: [setup]` is preserved
+  {
+    const producer = step({
+      id: "ast_prod",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const setupJob = job("setup", {
+      runsOn: "ubuntu-latest",
+      steps: [producer],
+      outputs: { ok: producer.outputs.ok },
+    });
+    const untypedOut = expr("needs.setup.outputs.ok").equals("true");
+    const t = step({ id: "ast_t2", name: "AST_T2", run: "t" });
+    const out = workflow({
+      name: "test",
+      on: {},
+      jobs: [
+        setupJob,
+        job("deploy", {
+          runsOn: "ubuntu-latest",
+          steps: [
+            step.if(x.and(untypedOut.or(p)))(t),
+            step.if(x.and(q))(t),
+            step.if(x.and(setupJob.outputs.ok.equals("true")).and(q))(t),
+          ],
+        }),
+      ],
+    }).toYamlString();
+    assertStringIncludes(out, "needs:\n      - setup");
+    assertStringIncludes(out, "needs.setup.outputs.ok == 'true'");
+  }
+
+  // 3. Phase A donor transfers typed `StepRef.dependsOn` source onto surviving disjunctive cover
+  {
+    const dep = step({ id: "ast_dep3", name: "AST_Dep3", run: "dep" });
+    const chk = step({
+      id: "ast_chk3",
+      name: "AST_Chk3",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const chkRef = chk.dependsOn(dep);
+    const t = step({ id: "ast_t3", name: "AST_T3", run: "t" });
+    const out = stepsYaml([
+      step.if(x.and(chk.outputs.ok.equals("true").or(p)))(t),
+      step.if(x.and(q))(t),
+      step.if(x.and(chkRef.outputs.ok.equals("true")).and(q))(t),
+    ]);
+    assertStringIncludes(out, "- name: AST_Dep3\n");
+    assertStringIncludes(out, "- name: AST_Chk3\n        id: ast_chk3");
+    assertEquals(
+      out.indexOf("- name: AST_Dep3\n") < out.indexOf("- name: AST_Chk3\n"),
+      true,
+    );
+  }
+
+  // 4. Phase B (`findOrCover`) root and inner-disjunct expanded donors transfer
+  //    typed sources onto surviving disjunctive covers
+  {
+    const chkRoot = step({
+      id: "ast_chk4a",
+      name: "AST_Chk4A",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedRoot = expr("steps.ast_chk4a.outputs.ok").equals("true");
+    const tA = step({ id: "ast_t4a", name: "AST_T4A", run: "t" });
+    const outA = stepsYaml([
+      step.if(x.and(r))(tA),
+      step.if(x.and(q))(tA),
+      step.if(x.and(r.or(q)).and(chkRoot.outputs.ok.equals("true")))(tA),
+      step.if(x.and(untypedRoot.or(p)))(tA),
+    ]);
+    assertStringIncludes(outA, "- name: AST_Chk4A\n        id: ast_chk4a");
+
+    const chkInner = step({
+      id: "ast_chk4b",
+      name: "AST_Chk4B",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedInner = expr("steps.ast_chk4b.outputs.ok").equals("true");
+    const tB = step({ id: "ast_t4b", name: "AST_T4B", run: "t" });
+    const outB = stepsYaml([
+      step.if(x.and(r))(tB),
+      step.if(x.and(q))(tB),
+      step.if(
+        x.and(r.or(chkInner.outputs.ok.equals("true").and(q))),
+      )(tB),
+      step.if(x.and(untypedInner.or(p)))(tB),
+    ]);
+    assertStringIncludes(outB, "- name: AST_Chk4B\n        id: ast_chk4b");
+  }
+
+  // 5. Phase A absorbed donor transfers source to a surviving cover whose
+  //    RawCondition was only upgraded to a LogicalCondition in Phase C
+  {
+    const chk = step({
+      id: "ast_chk5",
+      name: "AST_Chk5",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.ast_chk5.outputs.ok").equals("true");
+    const rawOr = toCondition(untypedChk.or(p).toExpression());
+    const t = step({ id: "ast_t5", name: "AST_T5", run: "t" });
+    const out = stepsYaml([
+      step.if(x.and(r))(t),
+      step.if(x.and(r).and(chk.outputs.ok.equals("true")).and(q))(t),
+      step.if(x.and(untypedChk.or(p)).and(s))(t),
+      step.if(x.and(rawOr.or(w)))(t),
+      step.if(s.not().and(w.not()))(t),
+    ]);
+    assertStringIncludes(out, "- name: AST_Chk5\n        id: ast_chk5");
+    assertEquals(out.includes("matrix.q"), false);
+  }
+
+  // 6. strict-subset merges run before disjunctive RawCondition upgrades and
+  //    refresh cached AND-term strings so Phase A and Phase B preserve sources
+  {
+    const k = expr("matrix.k").equals("1");
+    const chkA = step({
+      id: "ast_chk6a",
+      name: "AST_Chk6A",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedA = expr("steps.ast_chk6a.outputs.ok").equals("true");
+    const rawOrA = toCondition(untypedA.or(p).toExpression());
+    const rawOuterA = toCondition(
+      new ExpressionValue(rawOrA.or(w).toExpression(), chkA),
+    );
+    const tA = step({ id: "ast_t6a", name: "AST_T6A", run: "t" });
+    const outA = stepsYaml([
+      step.if(x.and(r))(tA),
+      step.if(x.and(r).and(untypedA.or(p)).and(s))(tA),
+      step.if(x.and(rawOrA.or(w)))(tA),
+      step.if(x.and(rawOuterA).and(q))(tA),
+    ]);
+    assertStringIncludes(outA, "- name: AST_Chk6A\n        id: ast_chk6a");
+
+    // Phase B counterpart: refreshed `termSets[2].terms` prevents stale cover hit
+    const chkB = step({
+      id: "ast_chk6b",
+      name: "AST_Chk6B",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedB = expr("steps.ast_chk6b.outputs.ok").equals("true");
+    const rawOrB = toCondition(untypedB.or(p).toExpression());
+    const rawOuterB = toCondition(
+      new ExpressionValue(rawOrB.or(w).toExpression(), chkB),
+    );
+    const tB = step({ id: "ast_t6b", name: "AST_T6B", run: "t" });
+    const outB = stepsYaml([
+      step.if(x.and(r))(tB),
+      step.if(x.and(r).and(untypedB.or(p)).and(s))(tB),
+      step.if(x.and(rawOrB.or(w)))(tB),
+      step.if(x.and(k.or(rawOuterB.and(q))))(tB),
+      step.if(x.and(k))(tB),
+    ]);
+    assertStringIncludes(outB, "- name: AST_Chk6B\n        id: ast_chk6b");
+  }
+
+  // 7. post-Phase-C source propagation iterates to a fixed point so earlier
+  //    absorbed donors transfer sources once a later donor upgrades a RawCondition
+  {
+    const k = expr("matrix.k").equals("1");
+    const v = expr("matrix.v").equals("1");
+    const chk = step({
+      id: "ast_chk7",
+      name: "AST_Chk7",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.ast_chk7.outputs.ok").equals("true");
+    const rawOr = toCondition(untypedChk.or(p).toExpression());
+    const t = step({ id: "ast_t7", name: "AST_T7", run: "t" });
+    const out = stepsYaml([
+      step.if(x.and(r))(t),
+      step.if(x.and(r).and(chk.outputs.ok.equals("true")).and(q))(t),
+      step.if(x.and(k.or(v)))(t),
+      step.if(x.and(k).and(untypedChk.or(p)).and(s))(t),
+      step.if(x.and(rawOr.or(w)))(t),
+    ]);
+    assertStringIncludes(out, "- name: AST_Chk7\n        id: ast_chk7");
+    assertEquals(out.includes("matrix.q"), false);
+    assertEquals(out.includes("matrix.s"), false);
+  }
+
+  // 8. absorbed donors with an unexpanded disjunctive AND-child transfer leaf
+  //    sources to surviving disjunctive and non-disjunctive covers
+  {
+    const v = expr("matrix.v").equals("1");
+    const chkA = step({
+      id: "ast_chk8a",
+      name: "AST_Chk8A",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedA = expr("steps.ast_chk8a.outputs.ok").equals("true");
+    const tA = step({ id: "ast_t8a", name: "AST_T8A", run: "t" });
+    const outA = stepsYaml([
+      step.if(x.and(r))(tA),
+      step.if(x.and(r).and(chkA.outputs.ok.equals("true").or(p)).and(v))(tA),
+      step.if(x.and(untypedA.or(p).or(v)))(tA),
+    ]);
+    assertStringIncludes(outA, "- name: AST_Chk8A\n        id: ast_chk8a");
+
+    const chkB = step({
+      id: "ast_chk8b",
+      name: "AST_Chk8B",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedB = expr("steps.ast_chk8b.outputs.ok").equals("true");
+    const tB = step({ id: "ast_t8b", name: "AST_T8B", run: "t" });
+    const outB = stepsYaml([
+      step.if(x.and(r))(tB),
+      step.if(x.and(r).and(chkB.outputs.ok.equals("true").or(p)))(tB),
+      step.if(x.and(p.or(untypedB).or(w)))(tB),
+    ]);
+    assertStringIncludes(outB, "- name: AST_Chk8B\n        id: ast_chk8b");
+
+    const chkC = step({
+      id: "ast_chk8c",
+      name: "AST_Chk8C",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedC = expr("steps.ast_chk8c.outputs.ok").equals("true");
+    const tC = step({ id: "ast_t8c", name: "AST_T8C", run: "t" });
+    const outC = stepsYaml([
+      step.if(x.and(r))(tC),
+      step.if(x.and(r).and(chkC.outputs.ok.equals("true").or(p)))(tC),
+      step.if(x.and(untypedC))(tC),
+      step.if(x.and(p))(tC),
+    ]);
+    assertStringIncludes(outC, "- name: AST_Chk8C\n        id: ast_chk8c");
+  }
+
+  // 9. multi-donor Phase B array indexes all donors together so a typed child
+  //    listed before a structured OR-child still merges into a RawCondition cover
+  {
+    const chk = step({
+      id: "ast_chk9",
+      name: "AST_Chk9",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const wSrc = step({ id: "ast_w9", name: "AST_W9", run: "w" });
+    const untypedChk = expr("steps.ast_chk9.outputs.ok").equals("true");
+    const rawOr = toCondition(untypedChk.or(p).toExpression());
+    const t = step({ id: "ast_t9", name: "AST_T9", run: "t" });
+    const out = stepsYaml([
+      step.if(x.and(r))(t),
+      step.if(x.and(q))(t),
+      step.if(
+        x.and(r.or(chk.outputs.ok.equals("true").and(q)))
+          .and(untypedChk.or(p)[internal.withSources](new Set([wSrc]))),
+      )(t),
+      step.if(x.and(rawOr.or(w)))(t),
+    ]);
+    assertStringIncludes(out, "- name: AST_Chk9\n        id: ast_chk9");
+    assertStringIncludes(out, "- name: AST_W9\n        id: ast_w9");
+  }
+
+  // 10. Phase B strict-subset merges do not mutate `toExpression()` across
+  //     cover entries, and multi-donor disjunctive merges attach outer-expression
+  //     sources before inner RawCondition upgrades drop parens
+  {
+    const k = expr("matrix.k").equals("1");
+    const chkA = step({
+      id: "ast_chk10a",
+      name: "AST_Chk10A",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedA = expr("steps.ast_chk10a.outputs.ok").equals("true");
+    const rawOrA = toCondition(untypedA.or(p).toExpression());
+    const untypedRawOuterA = toCondition(rawOrA.or(w).toExpression());
+    const rawOuterWithChkA = toCondition(
+      new ExpressionValue(rawOrA.or(w).toExpression(), chkA),
+    );
+    const tA = step({ id: "ast_t10a", name: "AST_T10A", run: "t" });
+    const outA = stepsYaml([
+      step.if(x.and(rawOrA.or(w)))(tA),
+      step.if(
+        x.and(
+          untypedA.or(p).and(untypedRawOuterA).or(rawOuterWithChkA.and(q)),
+        ),
+      )(tA),
+    ]);
+    assertStringIncludes(outA, "- name: AST_Chk10A\n        id: ast_chk10a");
+
+    const chkB = step({
+      id: "ast_chk10b",
+      name: "AST_Chk10B",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedB = expr("steps.ast_chk10b.outputs.ok").equals("true");
+    const rawOrB = toCondition(untypedB.or(p).toExpression());
+    const rawOuterWithChkB = toCondition(
+      new ExpressionValue(rawOrB.or(w).toExpression(), chkB),
+    );
+    const tB = step({ id: "ast_t10b", name: "AST_T10B", run: "t" });
+    const outB = stepsYaml([
+      step.if(x.and(r))(tB),
+      step.if(x.and(r).and(untypedB.or(p)).and(s))(tB),
+      step.if(x.and(r).and(rawOuterWithChkB).and(q))(tB),
+      step.if(x.and(r.or(rawOrB.or(w).and(k))))(tB),
+    ]);
+    assertStringIncludes(outB, "- name: AST_Chk10B\n        id: ast_chk10b");
+  }
+});
