@@ -19397,3 +19397,475 @@ Deno.test("causalStopNodes searches contributing minimal covers alongside coveri
     );
   }
 });
+
+Deno.test("isAbsorbedBySharedRoots accounts for boundary-pruned, split, and narrower acyclic injectors above sender", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const z = expr("matrix.z").equals("1");
+
+  // 1. two diamond roots feeding `cur` (both referenced by `B` alongside their
+  //    absorbing arms `E1`/`E2`):
+  //    - Phase-1 `P1(x)` + Phase-2 `P2(x && cur.o)`
+  //    - equal Phase-1 `P1(x)` + `P2(x)`
+  //    - equal Phase-2 `P1(x && cur.o)` + `P2(x && cur.o)`
+  //    - wider Phase-1 `P1(x)` + narrower Phase-1 `P2(x && y)`
+  //    - wider Phase-1 `P1(x)` + narrower Phase-2 `P2(x && y && cur.o)`
+  for (
+    const mode of [
+      "p1_p2_phase2",
+      "p1_p2_phase1",
+      "p2_p2_phase2",
+      "p1_narrow_p1",
+      "p1_narrow_p2",
+    ] as const
+  ) {
+    const d = step({
+      id: `sr_${mode}_d`,
+      name: `SR_${mode}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const p1 = step({
+      id: `sr_${mode}_p1`,
+      name: `SR_${mode}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `sr_${mode}_p2`,
+      name: `SR_${mode}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const e1 = step({
+      id: `sr_${mode}_e1`,
+      name: `SR_${mode}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+      outputs: ["o"],
+    });
+    const e2 = step({
+      id: `sr_${mode}_e2`,
+      name: `SR_${mode}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+      outputs: ["o"],
+    });
+    const b = step({
+      id: `sr_${mode}_b`,
+      name: `SR_${mode}_B`,
+      if: z
+        .and(p1.outputs.o.equals("1"))
+        .and(e1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1"))
+        .and(e2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const cur = step({
+      id: `sr_${mode}_c`,
+      name: `SR_${mode}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+      outputs: ["o"],
+    });
+
+    const p1Item = mode === "p2_p2_phase2"
+      ? step.if(x.and(cur.outputs.o.equals("1"))).dependsOn(e1)(p1)
+      : step.if(x).dependsOn(cur, e1)(p1);
+    const p2Item = mode === "p1_p2_phase2" || mode === "p2_p2_phase2"
+      ? step.if(x.and(cur.outputs.o.equals("1"))).dependsOn(e2)(p2)
+      : mode === "p1_p2_phase1"
+      ? step.if(x).dependsOn(cur, e2)(p2)
+      : mode === "p1_narrow_p1"
+      ? step.if(x.and(y)).dependsOn(cur, e2)(p2)
+      : step.if(x.and(y).and(cur.outputs.o.equals("1"))).dependsOn(e2)(p2);
+    const p2Bad = mode === "p1_p2_phase2" || mode === "p2_p2_phase2"
+      ? step.if(x.and(cur.outputs.o.equals("1")))(p2)
+      : mode === "p1_p2_phase1"
+      ? step.if(x).dependsOn(cur)(p2)
+      : mode === "p1_narrow_p1"
+      ? step.if(x.and(y)).dependsOn(cur)(p2)
+      : step.if(x.and(y).and(cur.outputs.o.equals("1")))(p2);
+
+    const items: StepLike[] = [p1Item, p2Item];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: SR_${mode}_B\n`), false);
+      assertEquals(out.includes(`steps.sr_${mode}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: SR_${mode}_D\n`) <
+            out.indexOf(`- name: SR_${mode}_C\n`) &&
+          out.indexOf(`- name: SR_${mode}_D\n`) <
+            out.indexOf(`- name: SR_${mode}_E1\n`) &&
+          out.indexOf(`- name: SR_${mode}_D\n`) <
+            out.indexOf(`- name: SR_${mode}_E2\n`) &&
+          out.indexOf(`- name: SR_${mode}_C\n`) <
+            out.indexOf(`- name: SR_${mode}_P1\n`) &&
+          out.indexOf(`- name: SR_${mode}_C\n`) <
+            out.indexOf(`- name: SR_${mode}_P2\n`) &&
+          out.indexOf(`- name: SR_${mode}_E1\n`) <
+            out.indexOf(`- name: SR_${mode}_P1\n`) &&
+          out.indexOf(`- name: SR_${mode}_E2\n`) <
+            out.indexOf(`- name: SR_${mode}_P2\n`),
+        true,
+      );
+    }
+
+    // cyclic counterpart: `P2` has no absorbing arm `E2`
+    const bad: StepLike[] = [p1Item, p2Bad];
+    for (const list of [bad, [...bad].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 2. covering diamond root `PCov` alongside split-diamond roots `R1`/`R2`
+  //    with all intermediate and absorbing arms referenced by `B`
+  {
+    const d = step({
+      id: "sr_cov_d",
+      name: "SR_COV_D",
+      run: "d",
+      outputs: ["d"],
+    });
+    const pCov = step({
+      id: "sr_cov_pc",
+      name: "SR_COV_PC",
+      run: "pcov",
+      outputs: ["o"],
+    });
+    const m1 = step({
+      id: "sr_cov_m1",
+      name: "SR_COV_M1",
+      run: "m1",
+      outputs: ["o"],
+    });
+    const m2 = step({
+      id: "sr_cov_m2",
+      name: "SR_COV_M2",
+      run: "m2",
+      outputs: ["o"],
+    });
+    const eCov = step({
+      id: "sr_cov_ec",
+      name: "SR_COV_EC",
+      if: d.outputs.d.equals("1"),
+      run: "ecov",
+      outputs: ["o"],
+    });
+    const e1 = step({
+      id: "sr_cov_e1",
+      name: "SR_COV_E1",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+      outputs: ["o"],
+    });
+    const e2 = step({
+      id: "sr_cov_e2",
+      name: "SR_COV_E2",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+      outputs: ["o"],
+    });
+    const r1 = step({ id: "sr_cov_r1", name: "SR_COV_R1", run: "r1" });
+    const r2 = step({ id: "sr_cov_r2", name: "SR_COV_R2", run: "r2" });
+    const sBad = step({ id: "sr_cov_sb", name: "SR_COV_SB", run: "sb" });
+    const b = step({
+      id: "sr_cov_b",
+      name: "SR_COV_B",
+      if: z
+        .and(pCov.outputs.o.equals("1"))
+        .and(eCov.outputs.o.equals("1"))
+        .and(m1.outputs.o.equals("1"))
+        .and(m2.outputs.o.equals("1"))
+        .and(e1.outputs.o.equals("1"))
+        .and(e2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const cur = step({
+      id: "sr_cov_c",
+      name: "SR_COV_C",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+    });
+    const pred = step({ id: "sr_cov_p", name: "SR_COV_P", run: "pred" });
+    const predWithCur = pred.dependsOn(cur);
+    const items: StepLike[] = [
+      step.if(x).dependsOn(predWithCur, eCov)(pCov),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(predWithCur), e1)(r1),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(predWithCur), e2)(r2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: SR_COV_B\n"), false);
+      assertEquals(out.includes("steps.sr_cov_b.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: SR_COV_D\n") < out.indexOf("- name: SR_COV_C\n") &&
+          out.indexOf("- name: SR_COV_C\n") <
+            out.indexOf("- name: SR_COV_P\n") &&
+          out.indexOf("- name: SR_COV_P\n") <
+            out.indexOf("- name: SR_COV_PC\n") &&
+          out.indexOf("- name: SR_COV_P\n") <
+            out.indexOf("- name: SR_COV_M1\n") &&
+          out.indexOf("- name: SR_COV_P\n") <
+            out.indexOf("- name: SR_COV_M2\n") &&
+          out.indexOf("- name: SR_COV_M1\n") <
+            out.indexOf("- name: SR_COV_R1\n") &&
+          out.indexOf("- name: SR_COV_M2\n") <
+            out.indexOf("- name: SR_COV_R2\n"),
+        true,
+      );
+    }
+
+    // cyclic counterparts: `R2` lacks `E2`, an independent `sBad` has no
+    // absorbing arm, a Phase-2 `qBorrow` borrows `M1 -> pred -> cur` on the
+    // opposite `x && !k` slice, and cycle-member spoilers (`uAbs` alone or
+    // narrowly touched by `R1`, plus `wSpoiler` via `predRefD` with no `PCov`)
+    // try to absorb `qBorrow` while `M1` is pruned into
+    // `avoidCycle ∩ reachesSender`
+    const w = expr("matrix.w").equals("1");
+    const qBorrow = step({
+      id: "sr_cov_qb",
+      name: "SR_COV_QB",
+      if: x.and(k.not()).and(y).and(m1.outputs.o.equals("1")),
+      run: "qb",
+    });
+    const uAbs = step({
+      id: "sr_cov_ua",
+      name: "SR_COV_UA",
+      if: d.outputs.d.equals("1"),
+      run: "ua",
+      outputs: ["u"],
+    });
+    const bSpoiler = step({
+      id: "sr_cov_bs",
+      name: "SR_COV_BS",
+      if: z
+        .and(pCov.outputs.o.equals("1"))
+        .and(eCov.outputs.o.equals("1"))
+        .and(m1.outputs.o.equals("1"))
+        .and(m2.outputs.o.equals("1"))
+        .and(e1.outputs.o.equals("1"))
+        .and(e2.outputs.o.equals("1"))
+        .and(uAbs.outputs.u.equals("1")),
+      run: "bs",
+      outputs: ["b"],
+    });
+    const curS = step({
+      id: "sr_cov_cs",
+      name: "SR_COV_CS",
+      if: step.if(bSpoiler.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "cs",
+    });
+    const predS = step({
+      id: "sr_cov_ps",
+      name: "SR_COV_PS",
+      run: "ps",
+      outputs: ["p"],
+    });
+    const predWithCurS = predS.dependsOn(curS);
+    const predRefD = step.dependsOn(d)(predS);
+    const wSpoiler = step({
+      id: "sr_cov_ws",
+      name: "SR_COV_WS",
+      if: predRefD.outputs.p.equals("1"),
+      run: "ws",
+      outputs: ["w"],
+    });
+    const bWSpoiler = step({
+      id: "sr_cov_bws",
+      name: "SR_COV_BWS",
+      if: z
+        .and(m1.outputs.o.equals("1"))
+        .and(m2.outputs.o.equals("1"))
+        .and(e1.outputs.o.equals("1"))
+        .and(e2.outputs.o.equals("1"))
+        .and(wSpoiler.outputs.w.equals("1")),
+      run: "bws",
+      outputs: ["b"],
+    });
+    const curW = step({
+      id: "sr_cov_cw",
+      name: "SR_COV_CW",
+      if: step.if(bWSpoiler.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "cw",
+    });
+    const predWithCurW = predS.dependsOn(curW);
+    const rSpoil = step({ id: "sr_cov_rsp", name: "SR_COV_RSP", run: "rsp" });
+    for (
+      const bad of [
+        [
+          items[0],
+          items[1],
+          step.if(x.and(k.not())).dependsOn(m2.dependsOn(predWithCur))(r2),
+        ],
+        [
+          ...items,
+          step.if(x.and(k)).dependsOn(m1.dependsOn(predWithCur))(sBad),
+        ],
+        [...items, qBorrow],
+        [
+          step.if(x).dependsOn(predWithCurS, eCov)(pCov),
+          step.if(x.and(k)).dependsOn(m1.dependsOn(predWithCurS), e1)(r1),
+          step.if(x.and(k.not())).dependsOn(m2.dependsOn(predWithCurS), e2)(r2),
+          step.if(x.and(k.not()).and(y)).dependsOn(m1)(uAbs),
+          qBorrow,
+        ],
+        [
+          step.if(x).dependsOn(predWithCurS, eCov)(pCov),
+          step.if(x.and(k)).dependsOn(
+            m1.dependsOn(predWithCurS),
+            e1,
+            step.if(w)(uAbs.dependsOn(m1)),
+          )(r1),
+          step.if(x.and(k.not())).dependsOn(m2.dependsOn(predWithCurS), e2)(r2),
+          step.if(x.and(k.not()).and(y)).dependsOn(m1)(uAbs),
+          qBorrow,
+        ],
+        [
+          step.if(x.and(k)).dependsOn(m1.dependsOn(predWithCurW), e1)(r1),
+          step.if(x.and(k.not())).dependsOn(m2.dependsOn(predWithCurW), e2)(r2),
+          step.if(x.and(k.not()).and(y)).dependsOn(wSpoiler)(rSpoil),
+          qBorrow,
+        ],
+        [
+          step.if(x.and(k)).dependsOn(
+            m1.dependsOn(predWithCurW),
+            e1,
+            step.if(w)(wSpoiler),
+          )(r1),
+          step.if(x.and(k.not())).dependsOn(m2.dependsOn(predWithCurW), e2)(r2),
+          step.if(x.and(k.not()).and(y)).dependsOn(wSpoiler)(rSpoil),
+          qBorrow,
+        ],
+      ]
+    ) {
+      for (const list of [bad, [...bad].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+
+  // 3. non-vacuous cyclic probes: when `blockedTargets` (`b`/`b2`) is causally
+  //    needed either for `sender` (`c`) to cover `senderNeed`
+  //    (`!clean.excludesBlocked`) or to deliver an uncovered `sender -> from`
+  //    slice (Phase-1 `c -> d(b.b)` edge rooted in `b`/`b2`), an unrelated
+  //    `reachesSender` root `a` with an absorbing arm `e` in `avoidCycle` must
+  //    not claim absorption via `isAbsorbedBySharedRoots`
+  {
+    const d = step({
+      id: "sr_b3_d",
+      name: "SR_B3_D",
+      run: "d",
+      outputs: ["d"],
+    });
+    const a = step({
+      id: "sr_b3_a",
+      name: "SR_B3_A",
+      run: "a",
+      outputs: ["a"],
+    });
+    const b = step({
+      id: "sr_b3_b",
+      name: "SR_B3_B",
+      if: a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const c1 = step({
+      id: "sr_b3_c1",
+      name: "SR_B3_C1",
+      if: x.and(y.not()).and(dRef.outputs.d.equals("1")),
+      run: "c1",
+    });
+    const c2 = step({
+      id: "sr_b3_c2",
+      name: "SR_B3_C2",
+      if: x.and(dRef.outputs.d.equals("1")),
+      run: "c2",
+    });
+    const cPlain = step({ id: "sr_b3_cp", name: "SR_B3_CP", run: "cp" });
+    const m = step({ id: "sr_b3_m", name: "SR_B3_M", run: "m" });
+    const e = step({
+      id: "sr_b3_e",
+      name: "SR_B3_E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const p1 = step({
+      id: "sr_b3_p1",
+      name: "SR_B3_P1",
+      run: "p1",
+      outputs: ["o"],
+    });
+    const e1 = step({
+      id: "sr_b3_e1",
+      name: "SR_B3_E1",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+      outputs: ["o"],
+    });
+    const b2 = step({
+      id: "sr_b3_b2",
+      name: "SR_B3_B2",
+      if: a.outputs.a
+        .equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(e1.outputs.o.equals("1")),
+      run: "b2",
+      outputs: ["b"],
+    });
+    for (
+      const bad of [
+        [
+          step.if(x.and(y.not())).dependsOn(m.dependsOn(c1))(b),
+          step.dependsOn(step.if(y)(m), step.if(x.and(y.not()))(e))(a),
+        ],
+        [
+          step.if(x.and(y.not())).dependsOn(m.dependsOn(c2))(b),
+          step.dependsOn(step.if(x.and(y))(m.dependsOn(c2)), step.if(x)(e))(a),
+        ],
+        [
+          step.if(x).dependsOn(
+            cPlain.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+          )(b),
+          step.if(x)(cPlain),
+          step.dependsOn(step.if(y)(cPlain), step.if(x)(e))(a),
+        ],
+        [
+          step.if(x.and(k.not())).dependsOn(
+            cPlain.dependsOn(step.if(b2.outputs.b.equals("1"))(d)),
+          )(b2),
+          step.if(x.and(k)).dependsOn(
+            cPlain.dependsOn(step.if(b2.outputs.b.equals("1"))(d)),
+            e1,
+          )(p1),
+          step.if(x)(cPlain),
+          step.dependsOn(step.if(y)(cPlain), step.if(x)(e))(a),
+        ],
+      ]
+    ) {
+      for (const list of [bad, [...bad].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+});
