@@ -13511,3 +13511,231 @@ Deno.test("causalStopNodes restricts contributing predecessor needs to essential
     "Cycle detected in step ordering",
   );
 });
+
+Deno.test("composite nested Phase-1 dependsOn aligns phase1StepDepContexts with per-sibling deliveries", () => {
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const k = expr("matrix.k").equals("1");
+
+  const a = step({ id: "cp1_a", name: "CP1_A", run: "a", outputs: ["a"] });
+  const a2 = step({ id: "cp1_a2", name: "CP1_A2", run: "a2", outputs: ["a2"] });
+  const bSingle = step({
+    id: "cp1_bs",
+    name: "CP1_BS",
+    if: a.outputs.a.equals("1"),
+    run: "bs",
+    outputs: ["b"],
+  });
+  const bPair = step({
+    id: "cp1_bp",
+    name: "CP1_BP",
+    if: a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+    run: "bp",
+    outputs: ["b"],
+  });
+  const d = step({ id: "cp1_d", name: "CP1_D", run: "d", outputs: ["d"] });
+  const dRef = step.if(bPair.outputs.b.equals("1"))(d);
+  const c2 = step({
+    id: "cp1_c2",
+    name: "CP1_C2",
+    if: dRef.outputs.d.equals("1"),
+    run: "c2",
+  });
+  const e = step({
+    id: "cp1_e",
+    name: "CP1_E",
+    if: d.outputs.d.equals("1"),
+    run: "e",
+  });
+  const e2 = step({
+    id: "cp1_e2",
+    name: "CP1_E2",
+    if: d.outputs.d.equals("1"),
+    run: "e2",
+  });
+  const mid = step({ id: "cp1_mid", name: "CP1_MID", run: "mid" });
+  const mid2 = step({ id: "cp1_mid2", name: "CP1_MID2", if: k, run: "mid2" });
+  const m1 = step({ id: "cp1_m1", name: "CP1_M1", run: "m1" });
+  const m2 = step({ id: "cp1_m2", name: "CP1_M2", run: "m2" });
+  const r1 = step({ id: "cp1_r1", name: "CP1_R1", run: "r1" });
+  const r2 = step({ id: "cp1_r2", name: "CP1_R2", run: "r2" });
+
+  // top-level composite with nested `mid -> (b)d` under siblings `x` and `y`,
+  // and under complementary siblings `x` and `!x` whose aggregate simplifies to `true`
+  for (
+    const list of [
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bSingle.outputs.b.equals("1"))(d)),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(y)(r2)),
+      ],
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bSingle.outputs.b.equals("1"))(d)),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(x.not())(r2)),
+      ],
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bSingle.outputs.b.equals("1"))(d)),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(x).dependsOn(step.dependsOn(e)(a))(r1),
+        step.if(y).dependsOn(step.dependsOn(e)(a))(r2),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: CP1_BS\n"), false);
+    assertEquals(out.includes("steps.cp1_bs.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: CP1_D\n") < out.indexOf("- name: CP1_MID\n"),
+      true,
+    );
+    assertEquals(
+      out.indexOf("- name: CP1_D\n") < out.indexOf("- name: CP1_E\n"),
+      true,
+    );
+    assertEquals(
+      out.indexOf("- name: CP1_E\n") < out.indexOf("- name: CP1_A\n"),
+      true,
+    );
+  }
+
+  // aggregate Phase-1 contexts from flat, nested, and 3-level composites
+  // alongside an independent in-scope sender `c2`
+  for (
+    const list of [
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bPair.outputs.b.equals("1"))(d)),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bPair.outputs.b.equals("1"))(d)),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(x.not())(r2)),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.dependsOn(
+          step.dependsOn(step.if(bPair.outputs.b.equals("1"))(d))(
+            step.if(p)(m1),
+            step.if(q)(m2),
+          ),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.if(x).dependsOn(
+          step.dependsOn(step.if(bPair.outputs.b.equals("1"))(d))(
+            step.if(p)(m1),
+            step.if(q)(m2),
+          ),
+          step.dependsOn(e)(a),
+        )(r1),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.dependsOn(
+          step.if(bPair.outputs.b.equals("1"))(d),
+          step.dependsOn(e)(a),
+        )(step.if(p)(m1), step.if(q)(m2)),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.dependsOn(
+          step.dependsOn(
+            mid2.dependsOn(step.if(bPair.outputs.b.equals("1"))(d)),
+          )(step.if(p)(m1), step.if(q)(m2)),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      // sibling contradicting `dep`'s StepRef guard must not inherit another
+      // live sibling's aggregate delivery in top-level or nested composites
+      [
+        step.dependsOn(
+          step.if(x.not().and(bPair.outputs.b.equals("1")))(d),
+          step.dependsOn(e)(a),
+        )(step.if(x)(a2), step.if(y)(r2)),
+        step.if(z).dependsOn(e2)(a2),
+      ],
+      [
+        step.dependsOn(
+          step.if(x.not().and(bPair.outputs.b.equals("1")))(d),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.if(k).dependsOn(
+          step.dependsOn(
+            step.if(x.not().and(bPair.outputs.b.equals("1")))(d),
+          )(step.if(x)(a2), step.if(y)(m2)),
+          step.dependsOn(e)(a),
+        )(r1),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+    ]
+  ) {
+    const out = stepsYaml(list);
+    assertEquals(out.includes("- name: CP1_BP\n"), false);
+    assertEquals(out.includes("steps.cp1_bp.outputs.b"), false);
+  }
+
+  // cyclic counterparts: unabsorbed sibling `r2`, or independent unabsorbed
+  // external/in-scope sender delivering the exact same aggregate expression
+  const sBadExt = step({ id: "cp1_sbe", name: "CP1_SBE", run: "sbe" });
+  const sBadIn = step({ id: "cp1_sbi", name: "CP1_SBI", run: "sbi" });
+  for (
+    const list of [
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bSingle.outputs.b.equals("1"))(d)),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(x).dependsOn(step.dependsOn(e)(a))(r1),
+      ],
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bPair.outputs.b.equals("1"))(d)),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(x).dependsOn(step.dependsOn(e)(a))(r1),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bPair.outputs.b.equals("1"))(d)),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(x.or(y)).dependsOn(step.if(bPair.outputs.b.equals("1"))(d))(
+          sBadExt,
+        ),
+        step.if(z).dependsOn(c2, e2)(a2),
+      ],
+      [
+        step.dependsOn(
+          mid.dependsOn(step.if(bPair.outputs.b.equals("1"))(d)),
+          step.dependsOn(e)(a),
+        )(step.if(x)(r1), step.if(y)(r2)),
+        step.if(x.or(y)).dependsOn(step.if(bPair.outputs.b.equals("1"))(d))(
+          sBadIn,
+        ),
+        step.if(z).dependsOn(c2, e2, sBadIn)(a2),
+      ],
+    ]
+  ) {
+    assertThrows(
+      () => stepsYaml(list),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+});
