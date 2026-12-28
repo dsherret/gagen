@@ -14309,6 +14309,352 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
           outNoPhantom.indexOf("- name: SR_FD\n"),
       true,
     );
+
+    // 2e. complement merge across pre-existing `sim.propagatedOf(step)` (`y`
+    //     from `q`) and incoming `!y` from `refB` unlocks `mGate.config.if`
+    //     (`y || z`) and resurrects `n -> d`, both when `mGate -> n` is already
+    //     in `simEntry.deps` and when attached dynamically via `extraDeps`
+    {
+      const sa = step({ id: "sr_sa", name: "SR_SA", run: "a", outputs: ["a"] });
+      const sd = step({ id: "sr_sd", name: "SR_SD", run: "d", outputs: ["d"] });
+      const sb = step({ id: "sr_sb", name: "SR_SB", run: "b", outputs: ["b"] });
+      const sn = step({ id: "sr_sn", name: "SR_SN", run: "n" });
+      const mGate = step({
+        id: "sr_smg",
+        name: "SR_SMG",
+        if: y.or(z),
+        run: "mg",
+        outputs: ["m"],
+      });
+      const refMGate = step.dependsOn(sn)(mGate);
+      const qWithDep = step({
+        id: "sr_sq1",
+        name: "SR_SQ1",
+        if: y.and(refMGate.outputs.m.equals("1")),
+        run: "q",
+      });
+      const qPlain = step({
+        id: "sr_sq2",
+        name: "SR_SQ2",
+        if: y.and(mGate.outputs.m.equals("1")),
+        run: "q",
+      });
+      const refSB = step.dependsOn(step.if(y.not())(refMGate))(sb);
+      for (const qStep of [qWithDep, qPlain]) {
+        const items = [
+          step.if(refSB.outputs.b.equals("1"))(sa),
+          step.if(sa.outputs.a.equals("1"))(sd),
+          qStep,
+          step.if(p)(sn),
+          step.if(y.and(failure))(sn),
+          step.if(z.and(failure))(sn),
+          step.if(p.and(failure).and(sd.outputs.d.equals("1")))(sn),
+        ];
+        for (const list of [items, [...items].reverse()]) {
+          assertThrows(
+            () => stepsYaml(list),
+            Error,
+            "Cycle detected in step ordering",
+          );
+        }
+      }
+
+      // factoring parity (`mergeIncomingBranches` mirrors `forwardStep`):
+      // unfactored -> factored (`ca && cb` + `ca && cc` -> `ca && (cb || cc)`)
+      // and factored -> unfactored (`[ca && cb, ca && cc]` + `cd` -> `ca && cb`)
+      const ca = expr("matrix.ca").equals("1");
+      const cb = expr("matrix.cb").equals("1");
+      const cc = expr("matrix.cc").equals("1");
+      const cd = expr("matrix.cd").equals("1");
+      {
+        const fa1 = step({
+          id: "sr_fa1",
+          name: "SR_FA1",
+          run: "a",
+          outputs: ["a"],
+        });
+        const fd1 = step({
+          id: "sr_fd1",
+          name: "SR_FD1",
+          run: "d",
+          outputs: ["d"],
+        });
+        const fb1 = step({
+          id: "sr_fb1",
+          name: "SR_FB1",
+          run: "b",
+          outputs: ["b"],
+        });
+        const fn1 = step({ id: "sr_fn1", name: "SR_FN1", run: "n" });
+        const fm1 = step({
+          id: "sr_fm1",
+          name: "SR_FM1",
+          run: "m",
+          outputs: ["m"],
+        });
+        const fq1 = step({
+          id: "sr_fq1",
+          name: "SR_FQ1",
+          if: ca.and(cb).and(fm1.outputs.m.equals("1")),
+          run: "q",
+        });
+        const refFB1 = step.dependsOn(step.if(ca.and(cc))(fm1))(fb1);
+        const items = [
+          step.if(refFB1.outputs.b.equals("1"))(fa1),
+          step.if(fa1.outputs.a.equals("1"))(fd1),
+          fq1,
+          step.if(k).dependsOn(fn1)(fm1),
+          step.if(p)(fn1),
+          step.if(ca.and(cb.or(cc).not()))(fn1),
+          step.if(ca.and(failure))(fn1),
+          step.if(p.and(failure).and(fd1.outputs.d.equals("1")))(fn1),
+        ];
+        for (const list of [items, [...items].reverse()]) {
+          assertThrows(
+            () => stepsYaml(list),
+            Error,
+            "Cycle detected in step ordering",
+          );
+        }
+      }
+      {
+        const fa2 = step({
+          id: "sr_fa2",
+          name: "SR_FA2",
+          run: "a",
+          outputs: ["a"],
+        });
+        const fd2 = step({
+          id: "sr_fd2",
+          name: "SR_FD2",
+          run: "d",
+          outputs: ["d"],
+        });
+        const fb2 = step({
+          id: "sr_fb2",
+          name: "SR_FB2",
+          run: "b",
+          outputs: ["b"],
+        });
+        const fn2 = step({ id: "sr_fn2", name: "SR_FN2", run: "n" });
+        const fm2 = step({
+          id: "sr_fm2",
+          name: "SR_FM2",
+          run: "m",
+          outputs: ["m"],
+        });
+        const fq2a = step({
+          id: "sr_fq2a",
+          name: "SR_FQ2A",
+          if: ca.and(cb).and(fm2.outputs.m.equals("1")),
+          run: "qa",
+        });
+        const fq2b = step({
+          id: "sr_fq2b",
+          name: "SR_FQ2B",
+          if: ca.and(cc).and(fm2.outputs.m.equals("1")),
+          run: "qb",
+        });
+        const refFB2 = step.dependsOn(step.if(cd)(fm2))(fb2);
+        const items = [
+          step.if(refFB2.outputs.b.equals("1"))(fa2),
+          step.if(fa2.outputs.a.equals("1"))(fd2),
+          fq2a,
+          fq2b,
+          step.if(k).dependsOn(fn2)(fm2),
+          step.if(p)(fn2),
+          step.if(ca.not().and(cb))(fn2),
+          step.if(cb.and(failure))(fn2),
+          step.if(p.and(failure).and(fd2.outputs.d.equals("1")))(fn2),
+        ];
+        for (const list of [items, [...items].reverse()]) {
+          assertThrows(
+            () => stepsYaml(list),
+            Error,
+            "Cycle detected in step ordering",
+          );
+        }
+      }
+
+      // non-vacuous acyclic controls hung off an in-SCC phantom-cycle scaffold
+      // (`d -> sd -> r -> m -> d`, triggered if stale `sa -> sb` is not
+      // excluded), plus their positive counterpart proving the scaffold throws
+      // whenever `canReachInSim` returns true
+      const qCond = expr("matrix.q").equals("1");
+      const vCond = expr("matrix.v").equals("1");
+      const u1 = expr("matrix.u1").equals("1");
+      const u2 = expr("matrix.u2").equals("1");
+      const buildControlItems = (
+        idPrefix: string,
+        mode: "positive" | "noMerge" | "uncond",
+      ) => {
+        const cSa = step({
+          id: `${idPrefix}_sa`,
+          name: "SR_CSA",
+          run: "a",
+          outputs: ["a"],
+        });
+        const cSb = step({
+          id: `${idPrefix}_sb`,
+          name: "SR_CSB",
+          run: "b",
+          outputs: ["b"],
+        });
+        const cSd = step({
+          id: `${idPrefix}_sd`,
+          name: "SR_CSD",
+          run: "sd",
+          outputs: ["d"],
+        });
+        const cSq = step({
+          id: `${idPrefix}_sq`,
+          name: "SR_CSQ",
+          run: "sq",
+          outputs: ["q"],
+        });
+        const cD = step({ id: `${idPrefix}_d`, name: "SR_CD", run: "d" });
+        const cM = step({
+          id: `${idPrefix}_m`,
+          name: "SR_CM",
+          run: "m",
+          outputs: ["m"],
+        });
+        const cR = step({
+          id: `${idPrefix}_r`,
+          name: "SR_CR",
+          if: u2.and(cM.outputs.m.equals("1")),
+          run: "r",
+          outputs: ["r"],
+        });
+        const cSn = step({ id: `${idPrefix}_sn`, name: "SR_CSN", run: "sn" });
+        const cMg = step({
+          id: `${idPrefix}_mg`,
+          name: "SR_CMG",
+          if: y.or(z),
+          run: "mg",
+          outputs: ["mg"],
+        });
+        const cRefMg = step.dependsOn(cSn)(cMg);
+        const cQ = step({
+          id: `${idPrefix}_q`,
+          name: "SR_CQ",
+          if: y.and(cRefMg.outputs.mg.equals("1")),
+          run: "q",
+        });
+        const cRefSb = step.dependsOn(
+          step.if(mode === "noMerge" ? qCond : y.not())(cRefMg),
+          step.if(w)(cD),
+        )(cSb);
+        return [
+          step.if(cRefSb.outputs.b.equals("1"))(cSa),
+          step.if(cSa.outputs.a.equals("1"))(cSq),
+          step.if(cR.outputs.r.equals("1"))(cSd),
+          step.if(u1).dependsOn(cD, cSn)(cM),
+          step.if(x)(cD),
+          step.if(w.and(failure))(cD),
+          step.if(x.and(failure).and(cSd.outputs.d.equals("1")))(cD),
+          mode === "uncond" ? cMg : cQ,
+          step.if(p.and(k))(cSn),
+          step.if(y.and(vCond.or(z)).and(failure))(cSn),
+          step.if(z.and(failure))(cSn),
+          step.if(p.and(k).and(failure).and(cSq.outputs.q.equals("1")))(cSn),
+        ];
+      };
+
+      const posItems = buildControlItems("sr_pos", "positive");
+      for (const list of [posItems, [...posItems].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+
+      for (
+        const [prefix, mode] of [
+          ["sr_nm", "noMerge"],
+          ["sr_um", "uncond"],
+        ] as const
+      ) {
+        const items = buildControlItems(prefix, mode);
+        for (const list of [items, [...items].reverse()]) {
+          const outCtrl = stepsYaml(list);
+          assertEquals(outCtrl.includes("- name: SR_CSB\n"), false);
+          assertEquals(
+            outCtrl.includes(`steps.${prefix}_sd.outputs.d`),
+            false,
+          );
+        }
+      }
+
+      // shadowed `addExtraDep`: an already-unconditional `simEntry.deps` edge
+      // (`m -> d`) ignores a redundant conditional `refM` edge (`sq.q`) instead
+      // of forwarding `sim.propagatedOf(m)` (`y`) down it to trigger a phantom
+      // cycle
+      {
+        const sSa = step({
+          id: "sr_sha",
+          name: "SR_SHA",
+          run: "a",
+          outputs: ["a"],
+        });
+        const sSb = step({
+          id: "sr_shb",
+          name: "SR_SHB",
+          run: "b",
+          outputs: ["b"],
+        });
+        const sSd = step({
+          id: "sr_shd",
+          name: "SR_SHD",
+          run: "sd",
+          outputs: ["d"],
+        });
+        const sSq = step({
+          id: "sr_shq",
+          name: "SR_SHQ",
+          run: "sq",
+          outputs: ["q"],
+        });
+        const sD = step({ id: "sr_shx", name: "SR_SHX", run: "d" });
+        const sM = step({
+          id: "sr_shm",
+          name: "SR_SHM",
+          run: "m",
+          outputs: ["m"],
+        });
+        const sR = step({
+          id: "sr_shr",
+          name: "SR_SHR",
+          if: y.and(sM.outputs.m.equals("1")),
+          run: "r",
+          outputs: ["r"],
+        });
+        const sRefM = step.dependsOn(step.if(sSq.outputs.q.equals("1"))(sD))(
+          sM,
+        );
+        const sRefSb = step.dependsOn(step.if(x)(sRefM), step.if(w)(sD))(sSb);
+        const items = [
+          step.if(sRefSb.outputs.b.equals("1"))(sSa),
+          step.if(sSa.outputs.a.equals("1"))(sSq),
+          step.if(sR.outputs.r.equals("1"))(sSd),
+          step.if(z).dependsOn(sD)(sM),
+          step.if(x)(sD),
+          step.if(w.and(failure))(sD),
+          step.if(x.and(failure).and(sSd.outputs.d.equals("1")))(sD),
+        ];
+        for (const list of [items, [...items].reverse()]) {
+          const outShadow = stepsYaml(list);
+          assertEquals(outShadow.includes("- name: SR_SHB\n"), false);
+          assertEquals(outShadow.includes("steps.sr_shd.outputs.d"), false);
+          assertEquals(
+            outShadow.indexOf("- name: SR_SHX\n") <
+              outShadow.indexOf("- name: SR_SHM\n"),
+            true,
+          );
+        }
+      }
+    }
   }
 });
 
