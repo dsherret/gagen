@@ -978,7 +978,6 @@ function deduplicatedLogical(
       (!survivingHasStatusCheck && containsStatusCheck(term)),
   );
   const restoredStatusIndices: number[] = [];
-  let restoredChildSets: Map<number, Set<string>> | undefined;
   if (!survivingHasStatusCheck) {
     for (let i = 0; i < allTerms.length; i++) {
       if (isAbsorbed[i] && containsStatusCheck(allTerms[i])) {
@@ -988,7 +987,7 @@ function deduplicatedLogical(
     if (restoredStatusIndices.length > 1) {
       // when restoring status-check compounds, drop any restored compound
       // covered by a narrower-child-set restored status-check compound
-      restoredChildSets = new Map();
+      const restoredChildSets = new Map<number, Set<string>>();
       for (const idx of restoredStatusIndices) {
         restoredChildSets.set(
           idx,
@@ -1012,31 +1011,74 @@ function deduplicatedLogical(
     }
   }
   const hasAnyKept = kept.some(Boolean);
-  if (hasAnyKept) {
-    // if an absorbed compound contains a child matching a surviving sibling
-    // (or surviving covering restored status-check compound), carry those
+  if (hasAnyKept && kept.some((k) => !k)) {
+    // if an absorbed compound contains children matching a surviving sibling
+    // (single term, subset compound, or nested opposite-op cover), carry those
     // matching child sources onto the surviving terms
+    const childSets = childLists.map((children) =>
+      new Set(children.map((c) => c.toExpression()))
+    );
+    const donorGroups: {
+      terms: ReadonlySet<string>;
+      donors: readonly Condition[];
+    }[] = [];
     for (let i = 0; i < allTerms.length; i++) {
       if (kept[i]) continue;
-      for (const child of childLists[i]) {
-        const idx = termIndexByExpr.get(child.toExpression());
-        if (idx !== undefined && kept[idx]) {
-          allTerms[idx] = mergeDuplicateSources(allTerms[idx], child);
+      donorGroups.push({ terms: childSets[i], donors: [allTerms[i]] });
+      for (
+        const branch of expandCompoundDonorBranches(allTerms[i], oppOp, 64)
+      ) {
+        donorGroups.push({
+          terms: new Set(branch.map((d) => d.toExpression())),
+          donors: branch,
+        });
+      }
+    }
+
+    // run exact subset merges first so parenthesization stays invariant across
+    // all matching donors before nested RawCondition upgrades descend
+    for (let coverIdx = 0; coverIdx < allTerms.length; coverIdx++) {
+      if (!kept[coverIdx]) continue;
+      const matchingDonors: Condition[] = [];
+      for (const group of donorGroups) {
+        if (isExprSubset(childSets[coverIdx], group.terms)) {
+          matchingDonors.push(...group.donors);
         }
       }
-      const jSet = restoredChildSets?.get(i);
-      if (jSet) {
-        for (const coverIdx of restoredStatusIndices) {
-          if (!kept[coverIdx]) continue;
-          const coverSet = restoredChildSets!.get(coverIdx)!;
-          if (isExprSubset(coverSet, jSet)) {
-            allTerms[coverIdx] = mergeMatchingChildSources(
-              allTerms[coverIdx],
-              allTerms[i],
-              oppOp,
-            );
+      if (matchingDonors.length > 0) {
+        allTerms[coverIdx] = mergeMatchingChildSources(
+          allTerms[coverIdx],
+          matchingDonors,
+          oppOp,
+        );
+      }
+    }
+
+    // propagate matching sources onto each surviving cover independently to a
+    // fixed point via nested opposite-op implication (e.g. `chk && (y || w)`
+    // covering `x && chk && y` in `||`, or `chk || (y && w)` covering
+    // `x || chk || y` in `&&`)
+    for (let coverIdx = 0; coverIdx < allTerms.length; coverIdx++) {
+      if (!kept[coverIdx]) continue;
+      while (true) {
+        const matchingDonors: Condition[] = [];
+        for (const group of donorGroups) {
+          if (
+            compoundCovers(allTerms[coverIdx], group.terms, oppOp, {
+              remaining: 64,
+            })
+          ) {
+            matchingDonors.push(...group.donors);
           }
         }
+        if (matchingDonors.length === 0) break;
+        const updated = mergeMatchingDisjunctiveChildSources(
+          allTerms[coverIdx],
+          matchingDonors,
+          oppOp,
+        );
+        if (updated === allTerms[coverIdx]) break;
+        allTerms[coverIdx] = updated;
       }
     }
   }
@@ -1167,20 +1209,24 @@ export function mergeMatchingAndChildSources(
 }
 
 /**
- * Merges sources of matching AND-children from an absorbed `donor` into
- * `target`, descending through nested logical AND/OR nodes so a covering
- * disjunctive branch (e.g. `x && (untypedCheck || y)`) inherits typed sources
- * from an absorbed branch (e.g. `x && check.ok && z`) without copying sources
- * of dropped terms.
+ * Merges sources of matching `donorOp`-children (`"&&"` or `"||"`) from an
+ * absorbed `donor` (or donor array) into `target`, descending through nested
+ * logical AND/OR nodes so a covering compound (e.g. `x && (untypedCheck || y)`
+ * or `x || (untypedCheck && y)`) inherits typed sources from an absorbed donor
+ * without copying sources of dropped terms.
  */
 export function mergeMatchingDisjunctiveChildSources(
   target: Condition,
   donor: Condition | readonly Condition[],
+  donorOp: "&&" | "||" = "&&",
 ): Condition {
   const donorByExpr = new Map<string, Condition>();
   const donorList = donor instanceof Condition ? [donor] : donor;
   for (const item of donorList) {
-    for (const dc of item[internal.flattenAnd]()) {
+    const donorChildren = donorOp === "&&"
+      ? item[internal.flattenAnd]()
+      : item[internal.flattenOr]();
+    for (const dc of donorChildren) {
       const expr = dc.toExpression();
       const prev = donorByExpr.get(expr);
       donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
@@ -1251,6 +1297,86 @@ function isExprSubset(
 ): boolean {
   for (const expr of a) {
     if (!b.has(expr)) return false;
+  }
+  return true;
+}
+
+function expandCompoundDonorBranches(
+  cond: Condition,
+  oppOp: "&&" | "||",
+  maxBranches: number,
+): Condition[][] {
+  const innerOp: "&&" | "||" = oppOp === "&&" ? "||" : "&&";
+  const flattenOuter = (c: Condition) =>
+    oppOp === "&&" ? c[internal.flattenAnd]() : c[internal.flattenOr]();
+  const flattenInner = (c: Condition) =>
+    innerOp === "||" ? c[internal.flattenOr]() : c[internal.flattenAnd]();
+
+  const outerTerms = flattenOuter(cond);
+  if (!outerTerms.some((c) => flattenInner(c).length > 1)) return [];
+  let acc: Condition[][] = [[]];
+  for (const term of outerTerms) {
+    const innerBranches = flattenInner(term);
+    if (
+      innerBranches.length <= 1 ||
+      hasWrapperOnlySources(term, innerOp) ||
+      innerBranches.some((b) => hasWrapperOnlySources(b, oppOp))
+    ) {
+      for (const prefix of acc) prefix.push(term);
+      continue;
+    }
+    if (acc.length * innerBranches.length > maxBranches) {
+      for (const prefix of acc) prefix.push(term);
+      continue;
+    }
+    const next: Condition[][] = [];
+    let remaining = acc.length * innerBranches.length;
+    for (const prefix of acc) {
+      for (const branch of innerBranches) {
+        remaining--;
+        const subExpanded = expandCompoundDonorBranches(
+          branch,
+          oppOp,
+          Math.max(1, maxBranches - next.length - remaining),
+        );
+        if (
+          subExpanded.length > 0 &&
+          next.length + subExpanded.length + remaining <= maxBranches
+        ) {
+          for (const sub of subExpanded) next.push([...prefix, ...sub]);
+        } else {
+          next.push([...prefix, ...flattenOuter(branch)]);
+        }
+      }
+    }
+    acc = next;
+  }
+  return acc.length > 1 ? acc : [];
+}
+
+function compoundCovers(
+  cover: Condition,
+  donorTerms: ReadonlySet<string>,
+  oppOp: "&&" | "||",
+  budget: { remaining: number },
+): boolean {
+  const children = oppOp === "&&"
+    ? cover[internal.flattenAnd]()
+    : cover[internal.flattenOr]();
+  for (const child of children) {
+    if (donorTerms.has(child.toExpression())) continue;
+    const nested = oppOp === "&&"
+      ? child[internal.flattenOr]()
+      : child[internal.flattenAnd]();
+    if (nested.length <= 1 || budget.remaining <= 0) return false;
+    budget.remaining--;
+    if (
+      !nested.some((branch) =>
+        compoundCovers(branch, donorTerms, oppOp, budget)
+      )
+    ) {
+      return false;
+    }
   }
   return true;
 }
