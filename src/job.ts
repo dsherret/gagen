@@ -6201,15 +6201,12 @@ function causalStopNodes(
     // predecessors in Phase 2
     const phase1Only = !cleanExcludesBlocked &&
       coversCondition(phase1Propagatable(cur, false), curNeed);
-    const covering: { pred: Step<string>; nextNeed: Condition }[] = [];
-    const contributing: {
+    const candidates: {
       pred: Step<string>;
       forwarded: Condition[];
       predProps: Condition[];
       forwardFromPred: (props: readonly Condition[]) => Condition[];
-      expr: string;
     }[] = [];
-    const allForwarded: Condition[] = [];
 
     for (const pred of preds) {
       if (pred === cur || excludedSteps.has(pred)) continue;
@@ -6259,7 +6256,50 @@ function causalStopNodes(
         };
       }
       if (forwarded.length === 0) continue;
-      if (coversWithConfig(forwarded, curNeed, curCfg)) {
+      candidates.push({ pred, forwarded, predProps, forwardFromPred });
+    }
+    if (candidates.length === 0) continue;
+
+    const curBase = graph.get(cur);
+    const curSelfPhase1 = curBase ? selfPhase1Contexts(cur, curBase) : [];
+    const extraAbsorptionNonStatus = containsStatusCheck(curNeed)
+      ? collectAbsorptionNonStatus([
+        ...curSelfPhase1,
+        ...candidates.flatMap((c) => c.forwarded),
+      ])
+      : undefined;
+    const cfgAbsorption = extraAbsorptionNonStatus && curCfg != null &&
+        containsStatusCheck(curCfg)
+      ? collectAbsorptionNonStatus(
+        extraAbsorptionNonStatus.flatMap((c) => {
+          const comb = combineAndConditions(c, curCfg);
+          return comb != null && !isDeadCondition(comb)
+            ? [toCondition(comb)]
+            : [];
+        }),
+      )
+      : extraAbsorptionNonStatus;
+
+    const covering: { pred: Step<string>; nextNeed: Condition }[] = [];
+    const contributing: {
+      pred: Step<string>;
+      forwarded: Condition[];
+      predProps: Condition[];
+      forwardFromPred: (props: readonly Condition[]) => Condition[];
+      expr: string;
+    }[] = [];
+    const allForwarded: Condition[] = [];
+
+    for (const { pred, forwarded, predProps, forwardFromPred } of candidates) {
+      if (
+        coversWithConfig(
+          forwarded,
+          curNeed,
+          curCfg,
+          extraAbsorptionNonStatus,
+          cfgAbsorption,
+        )
+      ) {
         const nextNeed = predProps.length > 0
           ? restrictNeedToForwarded(curNeed, predProps)
           : curNeed;
@@ -6283,24 +6323,9 @@ function causalStopNodes(
       for (const { pred, nextNeed } of covering) {
         enqueue(pred, nextNeed);
       }
-    } else if (contributing.length > 0) {
-      const curBase = graph.get(cur);
-      const curSelfPhase1 = curBase ? selfPhase1Contexts(cur, curBase) : [];
+    }
+    if (contributing.length > 0) {
       const unionForwarded = [...curSelfPhase1, ...allForwarded];
-      const extraAbsorptionNonStatus = containsStatusCheck(curNeed)
-        ? collectAbsorptionNonStatus(unionForwarded)
-        : undefined;
-      const cfgAbsorption = extraAbsorptionNonStatus && curCfg != null &&
-          containsStatusCheck(curCfg)
-        ? collectAbsorptionNonStatus(
-          extraAbsorptionNonStatus.flatMap((c) => {
-            const comb = combineAndConditions(c, curCfg);
-            return comb != null && !isDeadCondition(comb)
-              ? [toCondition(comb)]
-              : [];
-          }),
-        )
-        : extraAbsorptionNonStatus;
       if (
         coversWithConfig(
           unionForwarded,
@@ -6728,12 +6753,87 @@ function coversWithConfig(
   if (curCfg == null || forwarded.length === 0) return false;
   const merged = simplifyOrConditions([...forwarded]);
   if (merged == null || isDeadCondition(merged)) return false;
-  const combined = combineAndConditions(merged, curCfg);
-  if (combined == null || isDeadCondition(combined)) return false;
+
+  // retain individual `forwarded` branches and status-only merges alongside
+  // `merged` so pre-`curCfg` absorption against an unrelated non-status branch
+  // does not erase a direct split-diamond status cover (e.g. `{m1, m2}`)
+  const directCombined: Condition[] = [];
+  const seenDirect = new Set<string>();
+  const addDirect = (cond: ConditionLike | undefined) => {
+    if (cond == null || isDeadCondition(cond)) return;
+    const c = toCondition(cond);
+    const expr = c.toExpression();
+    if (!seenDirect.has(expr)) {
+      seenDirect.add(expr);
+      directCombined.push(c);
+    }
+  };
+  addDirect(combineAndConditions(merged, curCfg));
+  const needHasStatus = containsStatusCheck(need);
+  if (needHasStatus) {
+    const flatForwarded = forwarded.flatMap((c) =>
+      hasWrapperOnlySources(c, "||") ? [c] : c[internal.flattenOr]()
+    );
+    const statusBranches = flatForwarded.filter(containsStatusCheck);
+    if (
+      statusBranches.length > 0 && statusBranches.length < flatForwarded.length
+    ) {
+      addDirect(
+        combineAndConditions(simplifyOrConditions(statusBranches), curCfg),
+      );
+    }
+  }
+  for (const f of forwarded) {
+    addDirect(combineAndConditions(f, curCfg));
+  }
+  if (directCombined.length === 0) return false;
+
+  // strip status branches already subsumed before `curCfg` when computing
+  // `hasUnabsorbedStatusCover` so a pre-`curCfg`-subsumed status branch cannot
+  // multiply with `curCfg`'s status disjunct and escape `cfgAbsorption`
+  let statusSource: readonly Condition[] | undefined;
+  if (
+    needHasStatus &&
+    extraAbsorptionNonStatus &&
+    extraAbsorptionNonStatus.length > 0
+  ) {
+    const rawPre = forwarded
+      .flatMap((c) =>
+        hasWrapperOnlySources(c, "||") ? [c] : c[internal.flattenOr]()
+      )
+      .map(deduplicateAndTerms);
+    const simpPre = simplifyOrBranches(rawPre);
+    const { nonStatusKept, statusKept } = filterUnsubsumedStatusBranches(
+      rawPre,
+      simpPre,
+      extraAbsorptionNonStatus,
+    );
+    const preCfgKept = [...nonStatusKept, ...statusKept];
+    const statusCombined: Condition[] = [];
+    const seenStatus = new Set<string>();
+    const addStatus = (cond: ConditionLike | undefined) => {
+      if (cond == null || isDeadCondition(cond)) return;
+      const c = toCondition(cond);
+      const expr = c.toExpression();
+      if (!seenStatus.has(expr)) {
+        seenStatus.add(expr);
+        statusCombined.push(c);
+      }
+    };
+    if (preCfgKept.length > 0) {
+      addStatus(combineAndConditions(simplifyOrConditions(preCfgKept), curCfg));
+      for (const f of preCfgKept) {
+        addStatus(combineAndConditions(f, curCfg));
+      }
+    }
+    statusSource = statusCombined;
+  }
+
   return coversCondition(
-    [toCondition(combined)],
+    directCombined,
     need,
     cfgAbsorption ?? extraAbsorptionNonStatus,
+    statusSource,
   );
 }
 
@@ -6811,6 +6911,7 @@ function coversCondition(
   forwarded: readonly Condition[],
   need: Condition,
   extraAbsorptionNonStatus?: readonly Condition[],
+  statusSource?: readonly Condition[],
 ): boolean {
   if (forwarded.length === 0) return false;
   const hasWrappers = forwarded.some(hasAnyWrapperOnlySources);
@@ -6891,6 +6992,16 @@ function coversCondition(
   for (const c of rawBranches) addCover(c);
   for (const c of expandedInput) addCover(c);
   for (const c of mergedBranches) addCover(c);
+  if (
+    needHasStatus &&
+    extraAbsorptionNonStatus &&
+    extraAbsorptionNonStatus.length > 0
+  ) {
+    const rawStatusOnly = rawInput.filter(containsStatusCheck);
+    if (rawStatusOnly.length > 0 && rawStatusOnly.length < rawInput.length) {
+      for (const c of simplifyOrBranches(rawStatusOnly)) addCover(c);
+    }
+  }
   if (hasWrappers) {
     // expand wrapper-bearing disjunctions solely for boolean coverage without
     // re-running complement elimination so wrapped branches cannot synthesize
@@ -6904,123 +7015,41 @@ function coversCondition(
     }
   }
 
-  // mirror `applyAbsorption`: check Phase C (`disjunctiveImplies`) only on
-  // pre-distribution, pre-expansion status branches from `simplifiedInput`,
-  // then check Phase A / Phase B (`isSubsetOf` / `terms.has` and recursive
-  // OR-cover) on surviving status branches with wrapper sources intact
   let hasUnabsorbedStatusCover = false;
-  if (mergedHasStatus) {
-    const nonStatusEntries: {
-      cond: Condition;
-      expr: string;
-      terms: Set<string>;
-    }[] = [];
-    const nonStatusAtomSet = new Set<string>();
-    const seenNonStatus = new Set<string>();
-    const addNonStatus = (c: Condition) => {
-      const d = deduplicateAndTerms(c);
-      if (isAlwaysFalse(d) || containsStatusCheck(d)) return;
-      const expr = d.toExpression();
-      if (seenNonStatus.has(expr)) return;
-      seenNonStatus.add(expr);
-      const terms = new Set(d[internal.getAndTerms]());
-      nonStatusEntries.push({ cond: d, expr, terms });
-      nonStatusAtomSet.add(expr);
-      for (const t of terms) nonStatusAtomSet.add(t);
-    };
-    for (const c of rawInput) addNonStatus(c);
-    for (const c of simplifiedInput) addNonStatus(c);
-    for (const c of collectAbsorptionNonStatus(simplifiedInput)) {
-      addNonStatus(c);
-    }
-    if (extraAbsorptionNonStatus) {
-      for (const c of extraAbsorptionNonStatus) addNonStatus(c);
-    }
-
-    const isDirectlySubsumedByPhaseC = (cond: Condition): boolean => {
-      if (hasWrapperOnlySources(cond, "&&")) return false;
-      const children = dedupAndChildren(cond[internal.flattenAnd]());
-      const terms = new Set(children.map((ch) => ch.toExpression()));
-      return nonStatusEntries.some(
-        ({ cond: uCond, terms: uTerms }) =>
-          !children.some(
-            (ch) =>
-              !uTerms.has(ch.toExpression()) && hasAnyWrapperOnlySources(ch),
-          ) &&
-          disjunctiveImplies(uCond, terms, { remaining: MAX_OR_COVER_STEPS }),
-      );
-    };
-
-    const statusConds: Condition[] = [];
-    for (const c of simplifiedInput) {
-      if (!containsStatusCheck(c) || isDirectlySubsumedByPhaseC(c)) continue;
-      for (const dist of distributeStatusDisjuncts(c, 256, true)) {
-        for (const expanded of expandOrBranches(dist, 32, true)) {
-          const d = deduplicateAndTerms(expanded);
-          if (isAlwaysFalse(d)) continue;
-          if (containsStatusCheck(d)) statusConds.push(d);
-          else addNonStatus(d);
-        }
+  let statusAlways = false;
+  if (statusSource !== undefined) {
+    if (statusSource.length > 0) {
+      const statusRaw = statusSource
+        .flatMap((c) =>
+          hasWrapperOnlySources(c, "||") ? [c] : c[internal.flattenOr]()
+        )
+        .map(deduplicateAndTerms);
+      const statusSimp = simplifyOrBranches(statusRaw);
+      if (statusSimp.some(containsStatusCheck)) {
+        const { statusKept } = filterUnsubsumedStatusBranches(
+          statusRaw,
+          statusSimp,
+          extraAbsorptionNonStatus,
+        );
+        hasUnabsorbedStatusCover = statusKept.length > 0;
+        statusAlways = statusKept.some((c) => c.toExpression() === "always()");
       }
     }
-    const isSubsumedByNonStatus = (cond: Condition): boolean => {
-      if (hasWrapperOnlySources(cond, "&&")) return false;
-      const budget = { remaining: MAX_OR_COVER_STEPS };
-      const check = (children: readonly Condition[]): boolean => {
-        const terms = new Set(children.map((c) => c.toExpression()));
-        if (
-          nonStatusEntries.some(
-            ({ expr: uExpr, terms: uTerms }) =>
-              (isSubsetOf(uTerms, terms) || terms.has(uExpr)) &&
-              !children.some(
-                (c) =>
-                  !uTerms.has(c.toExpression()) &&
-                  c.toExpression() !== uExpr &&
-                  hasAnyWrapperOnlySources(c),
-              ),
-          )
-        ) {
-          return true;
-        }
-        for (const idx of orderedDisjunctIndices(children, nonStatusAtomSet)) {
-          const disjunct = children[idx];
-          const disjunctBranches = disjunct[internal.flattenOr]();
-          if (hasWrapperOnlySources(disjunct, "||")) continue;
-          if (disjunctBranches.some((o) => hasWrapperOnlySources(o, "&&"))) {
-            continue;
-          }
-          if (budget.remaining <= 0) break;
-          budget.remaining--;
-          const rest = children.filter((_, k) => k !== idx);
-          let allSubCovered = true;
-          for (const sub of disjunctBranches) {
-            const next = dedupAndChildren([
-              ...sub[internal.flattenAnd](),
-              ...rest,
-            ]);
-            if (!check(next)) {
-              allSubCovered = false;
-              break;
-            }
-          }
-          if (allSubCovered) return true;
-        }
-        return false;
-      };
-      return check(dedupAndChildren(cond[internal.flattenAnd]()));
-    };
-    hasUnabsorbedStatusCover = statusConds.some((c) =>
-      !isSubsumedByNonStatus(c)
+  } else if (mergedHasStatus) {
+    const { statusKept } = filterUnsubsumedStatusBranches(
+      rawInput,
+      simplifiedInput,
+      extraAbsorptionNonStatus,
     );
+    hasUnabsorbedStatusCover = statusKept.length > 0;
+    statusAlways = mergedBranches.some((c) => c.toExpression() === "always()");
   }
 
   if (
     coverEntries.some(
       (cover) =>
         cover.terms.size === 0 &&
-        (!needHasStatus ||
-          hasUnabsorbedStatusCover ||
-          mergedBranches.some((c) => c.toExpression() === "always()")),
+        (!needHasStatus || hasUnabsorbedStatusCover || statusAlways),
     )
   ) {
     return true;
@@ -7113,6 +7142,126 @@ function coversCondition(
     if (!isBranchCovered(nb)) return false;
   }
   return true;
+}
+
+// mirror `applyAbsorption`: check Phase C (`disjunctiveImplies`) only on
+// pre-distribution, pre-expansion status branches from `simplifiedInput`, then
+// check Phase A / Phase B (`isSubsetOf` / `terms.has` and recursive OR-cover)
+// on surviving status branches with wrapper sources intact
+function filterUnsubsumedStatusBranches(
+  rawInput: readonly Condition[],
+  simplifiedInput: readonly Condition[],
+  extraAbsorptionNonStatus?: readonly Condition[],
+): { nonStatusKept: Condition[]; statusKept: Condition[] } {
+  const nonStatusEntries: {
+    cond: Condition;
+    expr: string;
+    terms: Set<string>;
+  }[] = [];
+  const nonStatusAtomSet = new Set<string>();
+  const seenNonStatus = new Set<string>();
+  const addNonStatus = (c: Condition) => {
+    const d = deduplicateAndTerms(c);
+    if (isAlwaysFalse(d) || containsStatusCheck(d)) return;
+    const expr = d.toExpression();
+    if (seenNonStatus.has(expr)) return;
+    seenNonStatus.add(expr);
+    const terms = new Set(d[internal.getAndTerms]());
+    nonStatusEntries.push({ cond: d, expr, terms });
+    nonStatusAtomSet.add(expr);
+    for (const t of terms) nonStatusAtomSet.add(t);
+  };
+  for (const c of rawInput) addNonStatus(c);
+  for (const c of simplifiedInput) addNonStatus(c);
+  for (const c of collectAbsorptionNonStatus(simplifiedInput)) {
+    addNonStatus(c);
+  }
+  if (extraAbsorptionNonStatus) {
+    for (const c of extraAbsorptionNonStatus) addNonStatus(c);
+  }
+
+  const isDirectlySubsumedByPhaseC = (cond: Condition): boolean => {
+    if (hasWrapperOnlySources(cond, "&&")) return false;
+    const children = dedupAndChildren(cond[internal.flattenAnd]());
+    const terms = new Set(children.map((ch) => ch.toExpression()));
+    return nonStatusEntries.some(
+      ({ cond: uCond, terms: uTerms }) =>
+        !children.some(
+          (ch) =>
+            !uTerms.has(ch.toExpression()) && hasAnyWrapperOnlySources(ch),
+        ) &&
+        disjunctiveImplies(uCond, terms, { remaining: MAX_OR_COVER_STEPS }),
+    );
+  };
+
+  const nonStatusKept: Condition[] = [];
+  const statusConds: Condition[] = [];
+  for (const c of simplifiedInput) {
+    if (!containsStatusCheck(c)) {
+      if (!isAlwaysFalse(c)) nonStatusKept.push(c);
+      continue;
+    }
+    if (isDirectlySubsumedByPhaseC(c)) continue;
+    for (const dist of distributeStatusDisjuncts(c, 256, true)) {
+      for (const expanded of expandOrBranches(dist, 32, true)) {
+        const d = deduplicateAndTerms(expanded);
+        if (isAlwaysFalse(d)) continue;
+        if (containsStatusCheck(d)) statusConds.push(d);
+        else {
+          addNonStatus(d);
+          nonStatusKept.push(d);
+        }
+      }
+    }
+  }
+  const isSubsumedByNonStatus = (cond: Condition): boolean => {
+    if (hasWrapperOnlySources(cond, "&&")) return false;
+    const budget = { remaining: MAX_OR_COVER_STEPS };
+    const check = (children: readonly Condition[]): boolean => {
+      const terms = new Set(children.map((c) => c.toExpression()));
+      if (
+        nonStatusEntries.some(
+          ({ expr: uExpr, terms: uTerms }) =>
+            (isSubsetOf(uTerms, terms) || terms.has(uExpr)) &&
+            !children.some(
+              (c) =>
+                !uTerms.has(c.toExpression()) &&
+                c.toExpression() !== uExpr &&
+                hasAnyWrapperOnlySources(c),
+            ),
+        )
+      ) {
+        return true;
+      }
+      for (const idx of orderedDisjunctIndices(children, nonStatusAtomSet)) {
+        const disjunct = children[idx];
+        const disjunctBranches = disjunct[internal.flattenOr]();
+        if (hasWrapperOnlySources(disjunct, "||")) continue;
+        if (disjunctBranches.some((o) => hasWrapperOnlySources(o, "&&"))) {
+          continue;
+        }
+        if (budget.remaining <= 0) break;
+        budget.remaining--;
+        const rest = children.filter((_, k) => k !== idx);
+        let allSubCovered = true;
+        for (const sub of disjunctBranches) {
+          const next = dedupAndChildren([
+            ...sub[internal.flattenAnd](),
+            ...rest,
+          ]);
+          if (!check(next)) {
+            allSubCovered = false;
+            break;
+          }
+        }
+        if (allSubCovered) return true;
+      }
+      return false;
+    };
+    return check(dedupAndChildren(cond[internal.flattenAnd]()));
+  };
+  const statusKept = statusConds.filter((c) => !isSubsumedByNonStatus(c));
+  return { nonStatusKept, statusKept };
 }
 
 /**

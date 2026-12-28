@@ -18969,3 +18969,431 @@ Deno.test("causalStopNodes traverses Phase-2 predecessors when cur covers need i
     }
   }
 });
+
+Deno.test("causalStopNodes searches contributing minimal covers alongside covering predecessors", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const failure = conditions.status.failure();
+
+  // 1. covering predecessor `PCov` alongside split-diamond contributors
+  //    `M1` (`x && k`) and `M2` (`x && !k`) under shared root `R`; independent
+  //    `E_ind` absorbs `x && !w` so `{R}` alone cannot absorb `D -> B` and `R`
+  //    must enter `stopNodes` via the contributing minimal cover `{M1, M2}`
+  {
+    const d = step({ id: "ccc_d1", name: "CCC_D1", run: "d", outputs: ["d"] });
+    const e1 = step({
+      id: "ccc_e11",
+      name: "CCC_E11",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const eInd = step({
+      id: "ccc_ei1",
+      name: "CCC_EI1",
+      if: d.outputs.d.equals("1"),
+      run: "ei",
+    });
+    const r = step({ id: "ccc_r1", name: "CCC_R1", run: "r", outputs: ["o"] });
+    const b = step({
+      id: "ccc_b1",
+      name: "CCC_B1",
+      if: r.outputs.o.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const pred = step({
+      id: "ccc_p1",
+      name: "CCC_P1",
+      run: "pred",
+      outputs: ["p"],
+    });
+    const dRef = step.if(
+      b.outputs.b.equals("1").and(pred.outputs.p.equals("1")),
+    )(d);
+    const cur = step({
+      id: "ccc_c1",
+      name: "CCC_C1",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+    });
+    const predWithCur = pred.dependsOn(cur);
+    const pCov = step({ id: "ccc_pc1", name: "CCC_PC1", run: "pcov" });
+    const m1 = step({ id: "ccc_m11", name: "CCC_M11", run: "m1" });
+    const m2 = step({ id: "ccc_m21", name: "CCC_M21", run: "m2" });
+    const items: StepLike[] = [
+      step.if(x).dependsOn(pCov.dependsOn(predWithCur))(b),
+      step.if(x).dependsOn(
+        step.if(k)(m1.dependsOn(predWithCur)),
+        step.if(k.not())(m2.dependsOn(predWithCur)),
+        step.if(w)(e1),
+      )(r),
+      step.if(x.and(w.not()))(eInd),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.ccc_b1.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CCC_D1\n") < out.indexOf("- name: CCC_C1\n") &&
+          out.indexOf("- name: CCC_C1\n") < out.indexOf("- name: CCC_P1\n") &&
+          out.indexOf("- name: CCC_P1\n") < out.indexOf("- name: CCC_R1\n") &&
+          out.indexOf("- name: CCC_D1\n") < out.indexOf("- name: CCC_E11\n") &&
+          out.indexOf("- name: CCC_E11\n") < out.indexOf("- name: CCC_R1\n") &&
+          out.indexOf("- name: CCC_R1\n") < out.indexOf("- name: CCC_B1\n"),
+        true,
+      );
+    }
+    // cyclic counterpart: missing `eInd` leaves `x && !w` unabsorbed
+    assertThrows(
+      () => stepsYaml([items[0], items[1]]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 2. covering predecessor `PCov` alongside a single contributor `M1`
+  //    (`x && k`) completed by `pred`'s own direct `curSelfPhase1` (`x && !k`)
+  {
+    const d = step({ id: "ccc_d2", name: "CCC_D2", run: "d", outputs: ["d"] });
+    const e1 = step({
+      id: "ccc_e12",
+      name: "CCC_E12",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const eInd = step({
+      id: "ccc_ei2",
+      name: "CCC_EI2",
+      if: d.outputs.d.equals("1"),
+      run: "ei",
+    });
+    const r = step({ id: "ccc_r2", name: "CCC_R2", run: "r", outputs: ["o"] });
+    const b = step({
+      id: "ccc_b2",
+      name: "CCC_B2",
+      if: r.outputs.o.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const pred = step({
+      id: "ccc_p2",
+      name: "CCC_P2",
+      run: "pred",
+      outputs: ["p"],
+    });
+    const dRef = step.if(
+      b.outputs.b.equals("1").and(pred.outputs.p.equals("1")),
+    )(d);
+    const cur = step({
+      id: "ccc_c2",
+      name: "CCC_C2",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+    });
+    const predWithCur = pred.dependsOn(cur);
+    const pCov = step({ id: "ccc_pc2", name: "CCC_PC2", run: "pcov" });
+    const m1 = step({ id: "ccc_m12", name: "CCC_M12", run: "m1" });
+    const items: StepLike[] = [
+      step.if(x).dependsOn(pCov.dependsOn(predWithCur))(b),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(predWithCur), e1)(r),
+      step.if(x.and(k.not()))(predWithCur),
+      step.if(x.and(k.not()))(eInd),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.ccc_b2.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CCC_D2\n") < out.indexOf("- name: CCC_C2\n") &&
+          out.indexOf("- name: CCC_C2\n") < out.indexOf("- name: CCC_P2\n") &&
+          out.indexOf("- name: CCC_P2\n") < out.indexOf("- name: CCC_R2\n") &&
+          out.indexOf("- name: CCC_R2\n") < out.indexOf("- name: CCC_B2\n"),
+        true,
+      );
+    }
+    assertThrows(
+      () => stepsYaml([items[0], items[1], items[2]]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 3. non-vacuous cyclic probe: covering predecessor `pCov` forwarding
+  //    `x || (a && failure())` supplies non-status `x` to
+  //    `extraAbsorptionNonStatus`, subsuming status contributor `a2`
+  //    (`x && failure()`) so non-status contributor `a1` (`a`) cannot pair with
+  //    `a2` to cover `a && failure()` and spare `e` from `avoidCycle`
+  {
+    const a1 = step({
+      id: "ccc_a3",
+      name: "CCC_A3",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const a2 = step({
+      id: "ccc_a32",
+      name: "CCC_A32",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const pCov = step({
+      id: "ccc_pc3",
+      name: "CCC_PC3",
+      run: "pcov",
+      outputs: ["p"],
+    });
+    const b = step({
+      id: "ccc_b3",
+      name: "CCC_B3",
+      if: a1.outputs.a1.equals("1")
+        .and(a2.outputs.a2.equals("1"))
+        .and(pCov.outputs.p.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "ccc_d3", name: "CCC_D3", run: "d", outputs: ["d"] });
+    const c = step({
+      id: "ccc_c3",
+      name: "CCC_C3",
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: "ccc_e3",
+      name: "CCC_E3",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const m = step.dependsOn(step.if(a.and(failure))(c))(
+      step({ id: "ccc_m3", name: "CCC_M3", run: "m" }),
+    );
+    const items: StepLike[] = [
+      step.if(a.and(failure)).dependsOn(m)(b),
+      step.if(x.or(a.and(failure))).dependsOn(m)(pCov),
+      step.if(a).dependsOn(m)(a1),
+      step.if(x.and(failure)).dependsOn(m)(a2),
+      step.if(y).dependsOn(e)(a1),
+      step.if(a.and(failure))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 4. non-vacuous cyclic probe: covering classification itself applies
+  //    `extraAbsorptionNonStatus` so `mMid` (`a || (x && failure())`) cannot
+  //    enter `covering` when `pCov` supplies non-status `x` subsuming
+  //    `x && failure()`
+  {
+    const a1 = step({
+      id: "ccc_a4",
+      name: "CCC_A4",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const pCov = step({
+      id: "ccc_pc4",
+      name: "CCC_PC4",
+      run: "pcov",
+      outputs: ["p"],
+    });
+    const b = step({
+      id: "ccc_b4",
+      name: "CCC_B4",
+      if: a1.outputs.a1.equals("1").and(pCov.outputs.p.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "ccc_d4", name: "CCC_D4", run: "d", outputs: ["d"] });
+    const c = step({
+      id: "ccc_c4",
+      name: "CCC_C4",
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: "ccc_e4",
+      name: "CCC_E4",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const m = step.dependsOn(step.if(a.and(failure))(c))(
+      step({ id: "ccc_m4", name: "CCC_M4", run: "m" }),
+    );
+    const mMid = step({ id: "ccc_mm4", name: "CCC_MM4", run: "mm4" });
+    const items: StepLike[] = [
+      step.if(a.and(failure)).dependsOn(m)(b),
+      step.if(x.or(a.and(failure))).dependsOn(m)(pCov),
+      step.if(a).dependsOn(m)(mMid),
+      step.if(x.and(failure)).dependsOn(mMid.dependsOn(m))(a1),
+      step.if(y).dependsOn(e)(a1),
+      step.if(a.and(failure))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 5. non-vacuous cyclic probe: under a status-bearing `curCfg`
+  //    (`p || (q && failure())`), pre-`curCfg`-subsumed `a2` (`w && failure()`,
+  //    subsumed by `pCov`'s non-status `w`) cannot multiply with `q && failure()`
+  //    to escape `cfgAbsorption` and pair with `a1` (`a && p`) for `cancelled()`
+  {
+    const p = expr("matrix.p").equals("1");
+    const q = expr("matrix.q").equals("1");
+    const cancelled = conditions.status.cancelled();
+    const a1 = step({
+      id: "ccc_a5",
+      name: "CCC_A5",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const a2 = step({
+      id: "ccc_a52",
+      name: "CCC_A52",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const pCov = step({
+      id: "ccc_pc5",
+      name: "CCC_PC5",
+      run: "pcov",
+      outputs: ["p"],
+    });
+    const b = step({
+      id: "ccc_b5",
+      name: "CCC_B5",
+      if: a1.outputs.a1.equals("1")
+        .and(a2.outputs.a2.equals("1"))
+        .and(pCov.outputs.p.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "ccc_d5", name: "CCC_D5", run: "d", outputs: ["d"] });
+    const c = step({
+      id: "ccc_c5",
+      name: "CCC_C5",
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: "ccc_e5",
+      name: "CCC_E5",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const mStep = step({
+      id: "ccc_m5",
+      name: "CCC_M5",
+      if: p.or(q.and(failure)),
+      run: "m",
+    });
+    const m = step.dependsOn(step.if(a.and(p).and(cancelled))(c))(mStep);
+    const items: StepLike[] = [
+      step.if(a.and(p).and(cancelled)).dependsOn(m)(b),
+      step.if(w.or(cancelled)).dependsOn(m)(pCov),
+      step.if(a.and(p)).dependsOn(m)(a1),
+      step.if(w.and(failure)).dependsOn(step.if(w.and(failure))(m))(a2),
+      step.if(y).dependsOn(e)(a2),
+      step.if(a.and(p).and(cancelled))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 6. acyclic + cyclic counterpart: under `curCfg = p`, pre-`curCfg`
+  //    absorption of `{m1, m2}` (`a && k && failure()`, `a && !k && failure()`)
+  //    against unrelated `u1` (`a`) and `u2` (`w && failure()`, subsumed by
+  //    `pCov`'s `w`) must not hide the direct split-diamond cover `{m1, m2}`
+  {
+    const p = expr("matrix.p").equals("1");
+    const z = expr("matrix.z").equals("1");
+    const d = step({ id: "ccc_d6", name: "CCC_D6", run: "d", outputs: ["d"] });
+    const e1 = step({
+      id: "ccc_e16",
+      name: "CCC_E16",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const eInd = step({
+      id: "ccc_ei6",
+      name: "CCC_EI6",
+      if: d.outputs.d.equals("1"),
+      run: "ei",
+    });
+    const r = step({ id: "ccc_r6", name: "CCC_R6", run: "r", outputs: ["o"] });
+    const b = step({
+      id: "ccc_b6",
+      name: "CCC_B6",
+      if: r.outputs.o.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const pred = step({
+      id: "ccc_p6",
+      name: "CCC_P6",
+      if: p,
+      run: "pred",
+      outputs: ["p"],
+    });
+    const dRef = step.if(
+      b.outputs.b.equals("1").and(pred.outputs.p.equals("1")),
+    )(d);
+    const cur = step({
+      id: "ccc_c6",
+      name: "CCC_C6",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+    });
+    const predWithCur = pred.dependsOn(step.if(a.and(p).and(failure))(cur));
+    const pCov = step({ id: "ccc_pc6", name: "CCC_PC6", run: "pcov" });
+    const m1 = step({ id: "ccc_m16", name: "CCC_M16", run: "m1" });
+    const m2 = step({ id: "ccc_m26", name: "CCC_M26", run: "m2" });
+    const u1 = step({ id: "ccc_u16", name: "CCC_U16", run: "u1" });
+    const u2 = step({ id: "ccc_u26", name: "CCC_U26", run: "u2" });
+    const items: StepLike[] = [
+      step.if(w.or(a.and(p).and(failure))).dependsOn(
+        pCov.dependsOn(predWithCur),
+      )(b),
+      step.if(a.or(w.and(failure))).dependsOn(
+        step.if(a.and(k).and(failure))(m1.dependsOn(predWithCur)),
+        step.if(a.and(k.not()).and(failure))(m2.dependsOn(predWithCur)),
+        step.if(a)(u1.dependsOn(predWithCur)),
+        step.if(w.and(failure))(u2.dependsOn(predWithCur)),
+        step.if(a.and(p).and(z).and(failure))(e1),
+      )(r),
+      step.if(a.and(p).and(z.not()).and(failure))(eInd),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.ccc_b6.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CCC_D6\n") < out.indexOf("- name: CCC_C6\n") &&
+          out.indexOf("- name: CCC_C6\n") < out.indexOf("- name: CCC_P6\n") &&
+          out.indexOf("- name: CCC_P6\n") < out.indexOf("- name: CCC_R6\n") &&
+          out.indexOf("- name: CCC_R6\n") < out.indexOf("- name: CCC_B6\n"),
+        true,
+      );
+    }
+    assertThrows(
+      () => stepsYaml([items[0], items[1]]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+});
