@@ -15631,3 +15631,235 @@ Deno.test("shared external and in-scope diamond roots absorb preserved edges wit
     }
   }
 });
+
+Deno.test("causalStopNodes separates direct self Phase-1 contexts from in-scope dependsOn deliveries", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+
+  const a1 = step({ id: "csp_a1", name: "CSP_A1", run: "a1", outputs: ["a1"] });
+  const b = step({
+    id: "csp_b",
+    name: "CSP_B",
+    if: a1.outputs.a1.equals("1"),
+    run: "b",
+    outputs: ["b"],
+  });
+  const d = step({ id: "csp_d", name: "CSP_D", run: "d", outputs: ["d"] });
+  const dRef = step.if(b.outputs.b.equals("1"))(d);
+  const c = step({
+    id: "csp_c",
+    name: "CSP_C",
+    if: dRef.outputs.d.equals("1"),
+    run: "c",
+  });
+  const e1 = step({
+    id: "csp_e1",
+    name: "CSP_E1",
+    if: d.outputs.d.equals("1"),
+    run: "e1",
+  });
+  const e2 = step({
+    id: "csp_e2",
+    name: "CSP_E2",
+    if: d.outputs.d.equals("1"),
+    run: "e2",
+  });
+  const e3 = step({
+    id: "csp_e3",
+    name: "CSP_E3",
+    if: d.outputs.d.equals("1"),
+    run: "e3",
+  });
+  const ext = step({ id: "csp_ext", name: "CSP_EXT", run: "ext" });
+  const m = step({ id: "csp_m", name: "CSP_M", run: "m", outputs: ["m"] });
+  const dRefBM = step.if(
+    b.outputs.b.equals("1").and(m.outputs.m.equals("1")),
+  )(d);
+  const cBM = step({
+    id: "csp_cbm",
+    name: "CSP_CBM",
+    if: dRefBM.outputs.d.equals("1"),
+    run: "cbm",
+  });
+  const uBlocked = step({
+    id: "csp_ub",
+    name: "CSP_UB",
+    if: a1.outputs.a1.equals("1"),
+    run: "ub",
+    outputs: ["u"],
+  });
+  const dRefBU = step.if(
+    b.outputs.b.equals("1").and(uBlocked.outputs.u.equals("1")),
+  )(d);
+  const cBU = step({
+    id: "csp_cbu",
+    name: "CSP_CBU",
+    if: dRefBU.outputs.d.equals("1"),
+    run: "cbu",
+  });
+
+  // Phase-1 + Phase-2 split on intermediate `c2` (and 3-way split with `c2`'s
+  // own direct listing)
+  const c2 = step({ id: "csp_c2", name: "CSP_C2", run: "c2", outputs: ["c"] });
+  const a2c = step({
+    id: "csp_a2c",
+    name: "CSP_A2C",
+    if: x.and(k.not()).and(c2.outputs.c.equals("1")),
+    run: "a2c",
+    outputs: ["a2"],
+  });
+  const b2 = step({
+    id: "csp_b2",
+    name: "CSP_B2",
+    if: a1.outputs.a1.equals("1").and(a2c.outputs.a2.equals("1")),
+    run: "b2",
+    outputs: ["b"],
+  });
+  const dRef2 = step.if(x.and(b2.outputs.b.equals("1")))(d);
+  const c3 = step({
+    id: "csp_c3",
+    name: "CSP_C3",
+    if: dRef2.outputs.d.equals("1"),
+    run: "c3",
+  });
+
+  const acyclicCases: { items: StepLike[]; dropped: string; bId: string }[] = [
+    // `curHasPhase1 === true`: direct listing on `c` joins with in-scope `a1`
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(c, e1)(a1),
+        step.if(x.and(k.not())).dependsOn(e2)(c),
+      ],
+      dropped: "CSP_B",
+      bId: "csp_b",
+    },
+    // `sender` (`c` / `cBU`) also carries a `blockedTargets`-referencing direct
+    // branch absorbed by `a1`: `selfPhase1Contexts` and `testBoundaryGroup`
+    // skip the absorbed blocked branch so `a1` stays necessary in `stopNodes`
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(c, e1)(a1),
+        step.if(x.and(k.not())).dependsOn(e2)(c),
+        step.if(x.and(k).and(b.outputs.b.equals("1")))(c),
+      ],
+      dropped: "CSP_B",
+      bId: "csp_b",
+    },
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(cBU, e1)(a1),
+        step.if(x.and(k.not())).dependsOn(e2)(cBU),
+        step.if(x.and(k).and(uBlocked.outputs.u.equals("1")))(cBU),
+      ],
+      dropped: "CSP_B",
+      bId: "csp_b",
+    },
+    // `curHasPhase1 === true`: external root `ext` joins with in-scope `a1`
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(c, e1)(a1),
+        step.if(x.and(k.not())).dependsOn(c, e2)(ext),
+      ],
+      dropped: "CSP_B",
+      bId: "csp_b",
+    },
+    // `curHasPhase1 === true` on intermediate `cur !== sender` (`m`)
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(m.dependsOn(c), e1)(a1),
+        step.if(x.and(k.not())).dependsOn(c, e2)(m),
+      ],
+      dropped: "CSP_B",
+      bId: "csp_b",
+    },
+    // `cur !== sender` (`m`) is itself in `blockedTargets` (already admitted
+    // into `visited`), so `m`'s own `{m}` direct listing stays in `curSelfPhase1`
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(m.dependsOn(cBM), e1)(a1),
+        step.if(x.and(k.not())).dependsOn(cBM)(m),
+        step.if(x.and(k.not()))(e2),
+      ],
+      dropped: "CSP_B",
+      bId: "csp_b",
+    },
+    // `curHasPhase1 === false`: in-scope Phase-1 parent `m` joins with Phase-2 `a2c`
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(m.dependsOn(c2.dependsOn(c3)), e1)(a1),
+        step.dependsOn(e2)(a2c),
+      ],
+      dropped: "CSP_B2",
+      bId: "csp_b2",
+    },
+    // `curHasPhase1 === false`: 3-way split across Phase-1 `m`, Phase-2 `a2c`,
+    // and `c2`'s own direct Phase-1 listing
+    {
+      items: [
+        step.if(x.and(k).and(p)).dependsOn(m.dependsOn(c2.dependsOn(c3)), e1)(
+          a1,
+        ),
+        step.if(x.and(k).and(p.not())).dependsOn(
+          c3,
+          step.if(k.and(p.not()))(e3),
+        )(
+          c2,
+        ),
+        step.dependsOn(e2)(a2c),
+      ],
+      dropped: "CSP_B2",
+      bId: "csp_b2",
+    },
+  ];
+  for (const { items, dropped, bId } of acyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${dropped}\n`), false);
+      assertEquals(out.includes(`steps.${bId}.outputs.b`), false);
+      assertEquals(
+        out.indexOf("- name: CSP_D\n") < out.indexOf("- name: CSP_E1\n") &&
+          out.indexOf("- name: CSP_E1\n") < out.indexOf("- name: CSP_A1\n"),
+        true,
+      );
+    }
+  }
+
+  // cyclic counterparts: missing absorbing arm on direct `c` or `m`, and
+  // non-vacuous `avoidCycle` probes where `e1` under `x` would wrongly absorb
+  // `d -> b` if `blockedTargets` (`b` via `dependsOn` or `b.b` on `c`) leaked
+  // into `curSelfPhase1` and admitted `a1` into `stopNodes`
+  const cyclicCases: StepLike[][] = [
+    [
+      step.if(x.and(k)).dependsOn(c, e1)(a1),
+      step.if(x.and(k.not()))(c),
+    ],
+    [
+      step.if(x.and(k)).dependsOn(m.dependsOn(c), e1)(a1),
+      step.if(x.and(k.not())).dependsOn(c)(m),
+    ],
+    [
+      step.if(x.and(k)).dependsOn(c)(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x)(e1),
+      step.if(x.and(k.not())).dependsOn(c)(b),
+    ],
+    [
+      step.if(x.and(k)).dependsOn(c)(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x)(e1),
+      step.if(x.and(k.not()).and(b.outputs.b.equals("1")))(c),
+    ],
+  ];
+  for (const items of cyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});
