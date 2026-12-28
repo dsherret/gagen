@@ -5893,23 +5893,30 @@ function canReachInSim(
   if (excludedSteps?.has(start)) return false;
   const visited = new Set<Step<string>>();
   const nodeQueue: Step<string>[] = [];
-  const seenIncoming = new Map<
-    Step<string>,
-    {
-      byExpr: Map<string, Condition>;
-      nonStepTerms: {
-        terms: Set<string>;
-        hasStatus: boolean;
-        isTrue: boolean;
-      }[];
-    }
-  >();
+  const seenIncoming = new Map<Step<string>, Map<string, Condition>>();
   const contextQueue: { step: Step<string>; branch: Condition }[] = [];
   const extraDeps = new Map<
     Step<string>,
     Map<Step<string>, ConditionLike[] | null>
   >();
   const baseSimContextsCache = new Map<Step<string>, Condition[]>();
+
+  const mergeIncomingBranches = (
+    branches: readonly Condition[],
+  ): Condition[] => {
+    if (branches.length <= 1) return [...branches];
+    let terms = deduplicateConditions(branches.map(deduplicateAndTerms));
+    const liveTerms = terms.filter((t) => !isAlwaysFalse(t));
+    if (liveTerms.length > 0) terms = liveTerms;
+    if (terms.length <= 1) return terms;
+    const hadStatus = terms.some(containsStatusCheck);
+    if (terms.some(isAlwaysTrue)) {
+      return [hadStatus ? conditions.status.always() : conditions.isTrue()];
+    }
+    terms = deduplicateConditions(complementEliminate(terms));
+    if (terms.length <= 1) return terms;
+    return applyAbsorption(terms);
+  };
 
   const getBaseSimContexts = (
     step: Step<string>,
@@ -5921,23 +5928,99 @@ function canReachInSim(
     for (const { source } of sim.liveStepSourcesWithContext(step)) {
       liveSources.add(source);
     }
-    cached = [];
+    const flat: Condition[] = [];
     for (const ctx of simEntry.contexts) {
       for (const b of splitPropagatedOrBranches(toCondition(ctx))) {
-        let allLive = true;
-        for (const s of b.sources) {
-          if (
-            isStepSource(s) &&
-            !isDeadStepSource(s, forcedDropped) &&
-            !liveSources.has(s)
-          ) {
-            allLive = false;
-            break;
-          }
-        }
-        if (allLive) cached.push(b);
+        if (!isAlwaysFalse(b)) flat.push(deduplicateAndTerms(b));
       }
     }
+    const hasNonLiveStepSource = (c: Condition): boolean => {
+      for (const s of c.sources) {
+        if (
+          isStepSource(s) &&
+          !isDeadStepSource(s, forcedDropped) &&
+          !liveSources.has(s)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const deduped = deduplicateConditions(flat);
+    const dedupedHasStatus = deduped.some(containsStatusCheck);
+    if (deduped.some(isAlwaysTrue)) {
+      cached = dedupedHasStatus
+        ? [conditions.isTrue(), conditions.status.always()]
+        : [conditions.isTrue()];
+      baseSimContextsCache.set(step, cached);
+      return cached;
+    }
+    if (!deduped.some(hasNonLiveStepSource)) {
+      // keep pre-merge branches (e.g. `x && ok`, `x && !ok`) so duplicate
+      // incoming branches deduplicate cleanly before complement elimination
+      cached = deduped;
+      baseSimContextsCache.set(step, cached);
+      return cached;
+    }
+    // mirror `simplifyOrConditions` order: complement-eliminate before
+    // status-check-preserving absorption so non-step merges from non-live
+    // step-source branches (e.g. `x && u.u` + `x && !u.u` -> `x`) and
+    // tautologies (`always()`) are preserved, while status-check step-source
+    // branches absorbed only by non-status covers in pass1 stay available for
+    // resurrection and branches subsumed by status-check covers stay dropped
+    let isTautology = false;
+    const merged = deduplicateConditions(
+      complementEliminate([...deduped], () => {
+        isTautology = true;
+      }),
+    );
+    if (isTautology || merged.some(isAlwaysTrue)) {
+      cached = dedupedHasStatus || merged.some(containsStatusCheck)
+        ? [conditions.isTrue(), conditions.status.always()]
+        : [conditions.isTrue()];
+      baseSimContextsCache.set(step, cached);
+      return cached;
+    }
+    const surviving = new Map<string, Condition>();
+    const keptFromDeduped: Condition[] = [];
+    for (const b of deduped) {
+      if (!hasNonLiveStepSource(b)) {
+        keptFromDeduped.push(b);
+        surviving.set(b.toExpression(), b);
+      }
+    }
+    const keptMergedExprs = new Set(
+      deduplicateConditions(complementEliminate([...keptFromDeduped])).map(
+        (c) => c.toExpression(),
+      ),
+    );
+    for (const b of merged) {
+      if (!hasNonLiveStepSource(b)) {
+        const expr = b.toExpression();
+        if (!keptMergedExprs.has(expr) && !surviving.has(expr)) {
+          surviving.set(expr, b);
+        }
+      }
+    }
+    if (
+      merged.some((b) => containsStatusCheck(b) && hasNonLiveStepSource(b))
+    ) {
+      const absorbed = runAbsorptionPass(
+        merged.map((c) => ({
+          condition: c,
+          terms: new Set(c[internal.getAndTerms]()),
+        })),
+        true,
+      );
+      for (const b of absorbed) {
+        if (containsStatusCheck(b) && hasNonLiveStepSource(b)) {
+          const expr = b.toExpression();
+          const prev = surviving.get(expr);
+          surviving.set(expr, prev ? mergeDuplicateSources(prev, b) : b);
+        }
+      }
+    }
+    cached = [...surviving.values()];
     baseSimContextsCache.set(step, cached);
     return cached;
   };
@@ -5965,35 +6048,17 @@ function canReachInSim(
     const simEntry = sim.simEntries.get(step);
     if (simEntry?.hasUnconditionalContext) return false;
 
-    let state = seenIncoming.get(step);
-    if (!state) {
-      state = { byExpr: new Map(), nonStepTerms: [] };
-      seenIncoming.set(step, state);
+    let byExpr = seenIncoming.get(step);
+    if (!byExpr) {
+      byExpr = new Map();
+      seenIncoming.set(step, byExpr);
     }
     for (const branch of splitPropagatedOrBranches(cond)) {
       const expr = branch.toExpression();
-      const prev = state.byExpr.get(expr);
+      const prev = byExpr.get(expr);
       const next = prev ? mergeDuplicateSources(prev, branch) : branch;
       if (next === prev) continue;
-      // only subsume narrower non-step branches when no simEntry base contexts
-      // exist to complement-merge with or be absorbed by a wider branch
-      const isNonStep = !hasLiveStepSource(next, forcedDropped);
-      if (!simEntry && isNonStep && prev == null) {
-        const nextTerms = new Set(next[internal.getAndTerms]());
-        const nextHasStatus = containsStatusCheck(next);
-        const subsumed = state.nonStepTerms.some(
-          (existing) =>
-            (!nextHasStatus || existing.hasStatus) &&
-            (existing.isTrue || isSubsetOf(existing.terms, nextTerms)),
-        );
-        if (subsumed) continue;
-        state.nonStepTerms.push({
-          terms: nextTerms,
-          hasStatus: nextHasStatus,
-          isTrue: isAlwaysTrue(next),
-        });
-      }
-      state.byExpr.set(expr, next);
+      byExpr.set(expr, next);
       contextQueue.push({ step, branch: next });
     }
     return false;
@@ -6073,9 +6138,16 @@ function canReachInSim(
     } else {
       return false;
     }
-    const ownerState = seenIncoming.get(owner);
-    if (ownerState) {
-      for (const branch of ownerState.byExpr.values()) {
+    const ownerByExpr = seenIncoming.get(owner);
+    if (ownerByExpr) {
+      const ownerBranches = [...ownerByExpr.values()];
+      const toForward = ownerBranches.length > 1
+        ? deduplicateConditions([
+          ...ownerBranches,
+          ...mergeIncomingBranches(ownerBranches),
+        ])
+        : ownerBranches;
+      for (const branch of toForward) {
         if (forwardBranchDownEdge(owner, branch, dep, newEdgeConds)) {
           return true;
         }
@@ -6214,15 +6286,23 @@ function canReachInSim(
       const { step, branch } = contextQueue[ctxIdx++];
       if (excludedSteps?.has(step)) continue;
       const simEntry = sim.simEntries.get(step);
+      const incomingByExpr = seenIncoming.get(step);
+      const allIncoming = incomingByExpr
+        ? [...incomingByExpr.values()]
+        : [branch];
       let effective: Condition | undefined;
       if (simEntry) {
         effective = effectiveConditionOf(step, {
           ...simEntry,
-          contexts: [...getBaseSimContexts(step, simEntry), branch],
+          contexts: [...getBaseSimContexts(step, simEntry), ...allIncoming],
         });
       } else {
-        const combined = combineAndConditions(branch, step.config.if);
-        effective = combined != null ? toCondition(combined) : undefined;
+        effective = effectiveConditionOf(step, {
+          deps: new Set(),
+          depEdgeConditions: new Map(),
+          afterDeps: new Set(),
+          contexts: allIncoming,
+        });
       }
       const propagateEffectiveSources = (
         eff: Condition | undefined,
@@ -6268,39 +6348,39 @@ function canReachInSim(
       };
       if (propagateEffectiveSources(effective)) return true;
       // preserve StepRef.if step-output contexts on `branch` against Phase-2
-      // widening already present in `simEntry`
+      // widening in `simEntry` or earlier incoming branches
       if (
-        simEntry &&
-        !simEntry.hasUnconditionalContext &&
+        !simEntry?.hasUnconditionalContext &&
         hasLiveStepSource(branch, forcedDropped)
       ) {
-        const basePhase1 = sim.phase1ContextsOf(step);
+        const basePhase1 = simEntry ? sim.phase1ContextsOf(step) : undefined;
         const preservedEff = effectiveConditionOf(step, {
-          ...simEntry,
+          deps: simEntry?.deps ?? new Set(),
+          depEdgeConditions: simEntry?.depEdgeConditions ?? new Map(),
+          afterDeps: simEntry?.afterDeps ?? new Set(),
           contexts: basePhase1 ? [...basePhase1, branch] : [branch],
         });
         if (propagateEffectiveSources(preservedEff, branch.sources)) {
           return true;
         }
       }
+      const forwardBranches = allIncoming.length > 1
+        ? deduplicateConditions([branch, ...mergeIncomingBranches(allIncoming)])
+        : [branch];
       if (simEntry) {
         for (const dep of simEntry.deps) {
-          if (
-            forwardBranchDownEdge(
-              step,
-              branch,
-              dep,
-              simEntry.depEdgeConditions.get(dep),
-            )
-          ) {
-            return true;
+          const edgeConds = simEntry.depEdgeConditions.get(dep);
+          for (const fwd of forwardBranches) {
+            if (forwardBranchDownEdge(step, fwd, dep, edgeConds)) return true;
           }
         }
       }
       const curExtra = extraDeps.get(step);
       if (curExtra) {
         for (const [dep, edgeConds] of curExtra) {
-          if (forwardBranchDownEdge(step, branch, dep, edgeConds)) return true;
+          for (const fwd of forwardBranches) {
+            if (forwardBranchDownEdge(step, fwd, dep, edgeConds)) return true;
+          }
         }
       }
     }
@@ -8603,7 +8683,10 @@ function deduplicateAndTerms(c: Condition): Condition {
  * Iteratively merges OR-terms that differ in exactly one complementary
  * AND-term: (A && X) || (A && !X) → A
  */
-function complementEliminate(terms: Condition[]): Condition[] {
+function complementEliminate(
+  terms: Condition[],
+  onTautology?: () => void,
+): Condition[] {
   let changed = true;
   while (changed) {
     changed = false;
@@ -8611,6 +8694,7 @@ function complementEliminate(terms: Condition[]): Condition[] {
       for (let j = i + 1; j < terms.length; j++) {
         const merged = tryComplementMerge(terms[i], terms[j]);
         if (merged === "tautology") {
+          onTautology?.();
           // A || !A = always true → return isTrue() (omitted at serialization,
           // while preserving sibling status checks), or always() when a status
           // check function was present (disabling GitHub's implicit success())
