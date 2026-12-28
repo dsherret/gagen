@@ -15,7 +15,7 @@ import {
 } from "./mod.ts";
 import { fromJSON } from "./expression.ts";
 import { matrixDefOf } from "./matrix.ts";
-import { crossJobDepsOf, resetStepCounter } from "./step.ts";
+import { crossJobDepsOf, resetStepCounter, toCondition } from "./step.ts";
 
 const { isBranch, isTag } = conditions;
 
@@ -479,7 +479,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Shared2
-        if: (matrix.os == 'linux' && matrix.arch == 'x64') || matrix.skip == 'true' || (matrix.os != 'linux' && matrix.arch == 'x64')
+        if: matrix.arch == 'x64' || matrix.skip == 'true'
         run: s2
       - name: A
         if: (matrix.os == 'linux' && matrix.arch == 'x64') || matrix.skip == 'true'
@@ -2760,7 +2760,7 @@ jobs:
 `,
   );
 
-  // nested conditional composite inside a tautology keeps failure() on Prep
+  // nested conditional composite inside a tautology keeps always() on Prep
   assertEquals(
     stepsYaml([
       step.dependsOn(prep)(
@@ -2778,7 +2778,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Prep
-        if: github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/main' && failure()) || github.ref != 'refs/heads/main'
+        if: always()
         run: prep
       - name: A
         if: github.ref == 'refs/heads/main'
@@ -16185,6 +16185,383 @@ Deno.test("causalStopNodes keeps overlapping contributing predecessors via minim
   ];
   for (const items of cyclicCases) {
     for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});
+
+Deno.test("simplifyOrConditions simplifies nested disjunctions, factored remainders, and disjunctive covers", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. factored nested-OR remainder `(k && !p) || !k` simplifies with `k && p`
+  //    to eliminate an absorbed cyclic branch, with or without an unrelated branch `w`
+  for (const addW of [false, true]) {
+    const c = step({ id: "nor_c1", name: "NOR_C1", run: "c", outputs: ["c"] });
+    const b = step({
+      id: "nor_b1",
+      name: "NOR_B1",
+      if: c.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const e3 = step.dependsOn(c)({ id: "nor_e3", name: "NOR_E3", run: "e3" });
+    const items: StepLike[] = [
+      step.if(x.and(k).and(p))(c),
+      step.if(x.and(k).and(p.not()))(e3),
+      step.if(x.and(k.not()))(e3),
+      step.if(x.and(b.outputs.b.equals("1")))(c),
+    ];
+    if (addW) items.push(step.if(w)(c));
+    for (
+      const [list, expectedIf] of [
+        [
+          items,
+          addW ? "matrix.x == '1' || matrix.w == '1'" : "matrix.x == '1'",
+        ],
+        [
+          [...items].reverse(),
+          addW ? "matrix.w == '1' || matrix.x == '1'" : "matrix.x == '1'",
+        ],
+      ] as const
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: NOR_B1\n"), false);
+      assertEquals(out.includes("steps.nor_b1.outputs.b"), false);
+      assertStringIncludes(
+        out,
+        `- name: NOR_C1\n        id: nor_c1\n        if: ${expectedIf}`,
+      );
+    }
+
+    // without `x && k && p`, the cycle `C -> B -> C` is genuine and throws
+    const cyclicItems: StepLike[] = [
+      step.if(x.and(k).and(p.not()))(e3),
+      step.if(x.and(k.not()))(e3),
+      step.if(x.and(b.outputs.b.equals("1")))(c),
+    ];
+    if (addW) cyclicItems.push(step.if(w)(c));
+    assertThrows(
+      () => stepsYaml(cyclicItems),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 2. top-level OR branch `(x && !k) || (x && k && b.b)` simplifies with `x && k`
+  {
+    const c = step({ id: "nor_c2", name: "NOR_C2", run: "c", outputs: ["c"] });
+    const b = step({
+      id: "nor_b2",
+      name: "NOR_B2",
+      if: c.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const items: StepLike[] = [
+      step.if(x.and(k))(c),
+      step.if(x.and(k.not()).or(x.and(k).and(b.outputs.b.equals("1"))))(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: NOR_B2\n"), false);
+      assertEquals(out.includes("steps.nor_b2.outputs.b"), false);
+      assertStringIncludes(
+        out,
+        `- name: NOR_C2\n        id: nor_c2\n        if: matrix.x == '1'`,
+      );
+    }
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x.and(k.not()).or(x.and(k).and(b.outputs.b.equals("1"))))(c),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 3. disjunctive-child absorption: `x && (k || p)` absorbs `x && k && b.b`
+  //    even alongside an unrelated sibling `w`, preserves typed sources on
+  //    untyped matches, and protects status-check branches
+  {
+    const c = step({ id: "nor_c3", name: "NOR_C3", run: "c", outputs: ["c"] });
+    const b = step({
+      id: "nor_b3",
+      name: "NOR_B3",
+      if: c.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const items: StepLike[] = [
+      step.if(x.and(k.or(p)))(c),
+      step.if(x.and(k).and(b.outputs.b.equals("1")))(c),
+      step.if(w)(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: NOR_B3\n"), false);
+      assertEquals(out.includes("steps.nor_b3.outputs.b"), false);
+    }
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(x.and(q.or(p)))(c),
+          step.if(x.and(k).and(b.outputs.b.equals("1")))(c),
+          step.if(w)(c),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    const chk = step({
+      id: "nor_chk3",
+      name: "NOR_Chk3",
+      run: "chk",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.nor_chk3.outputs.ok").equals("true");
+    const t = step({ id: "nor_t3", name: "NOR_T3", run: "t" });
+    const srcOut = stepsYaml([
+      step.if(x.and(untypedChk.or(p)))(t),
+      step.if(x.and(chk.outputs.ok.equals("true")).and(q))(t),
+      step.if(w)(t),
+    ]);
+    assertStringIncludes(srcOut, "- name: NOR_Chk3\n        id: nor_chk3");
+    assertEquals(srcOut.includes("matrix.q"), false);
+
+    const ts = step({ id: "nor_ts3", name: "NOR_TS3", run: "ts" });
+    const statusOut = stepsYaml([
+      step.if(x.and(k.or(p)))(ts),
+      step.if(x.and(k).and(failure))(ts),
+      step.if(w)(ts),
+    ]);
+    assertStringIncludes(statusOut, "failure()");
+    assertEquals(statusOut.includes("always()"), false);
+  }
+
+  // 4. remainder tautology alongside `failure()` preserves the status-check
+  //    branch and its condition source without synthesizing `always()`, and
+  //    collapses directly to `common` when `common` already has a status check
+  {
+    const chk = step({
+      id: "nor_chk4",
+      name: "NOR_Chk4",
+      run: "chk",
+      outputs: ["ok"],
+    });
+    const t = step({ id: "nor_t4", name: "NOR_T4", run: "t" });
+    const e3 = step.dependsOn(t)({ id: "nor_e4", name: "NOR_E4", run: "e3" });
+    const out = stepsYaml([
+      step.if(x.and(k).and(p))(t),
+      step.if(x.and(k).and(p.not()))(e3),
+      step.if(x.and(k.not()))(e3),
+      step.if(x.and(y).and(failure).and(chk.outputs.ok.equals("1")))(t),
+    ]);
+    assertEquals(out.includes("always()"), false);
+    assertStringIncludes(
+      out,
+      `- name: NOR_T4\n        id: nor_t4\n        if: matrix.x == '1' || (matrix.x == '1' && matrix.y == '1' && failure() && steps.nor_chk4.outputs.ok == '1')`,
+    );
+    assertStringIncludes(out, "- name: NOR_Chk4\n        id: nor_chk4");
+
+    const t2 = step({ id: "nor_t4b", name: "NOR_T4B", run: "t" });
+    const e4 = step.dependsOn(t2)({
+      id: "nor_e4b",
+      name: "NOR_E4B",
+      run: "e4",
+    });
+    const out2 = stepsYaml([
+      step.if(x.and(failure).and(k).and(p))(t2),
+      step.if(x.and(failure).and(k).and(p.not()))(e4),
+      step.if(x.and(failure).and(k.not()))(e4),
+      step.if(x.and(failure).and(y).and(cancelled))(t2),
+    ]);
+    assertEquals(out2.includes("always()"), false);
+    assertStringIncludes(
+      out2,
+      `- name: NOR_T4B\n        id: nor_t4b\n        if: matrix.x == '1' && failure()`,
+    );
+
+    // when status-check remainders themselves form a tautology
+    // (`failure() || !failure()`), collapse directly to `x && always()` and
+    // drop dead cyclic sibling status branches
+    const c4 = step({ id: "nor_c4", name: "NOR_C4", run: "c", outputs: ["c"] });
+    const b4 = step({
+      id: "nor_b4",
+      name: "NOR_B4",
+      if: c4.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const out3 = stepsYaml([
+      step.if(x.and(failure.or(y)))(c4),
+      step.if(x.and(failure.not()))(c4),
+      step.if(x.and(b4.outputs.b.equals("1")).and(cancelled))(c4),
+    ]);
+    assertEquals(out3.includes("- name: NOR_B4\n"), false);
+    assertEquals(out3.includes("steps.nor_b4.outputs.b"), false);
+    assertStringIncludes(
+      out3,
+      `- name: NOR_C4\n        id: nor_c4\n        if: matrix.x == '1' && always()`,
+    );
+  }
+
+  // 5. Phase C disjunctive absorption merges typed sources across transitive
+  //    RawCondition covers and when a donor carries both a matching OR child
+  //    (with wrapper sources) and a separate typed AND-child
+  {
+    const chk = step({
+      id: "nor_chk5",
+      name: "NOR_Chk5",
+      run: "chk",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.nor_chk5.outputs.ok").equals("true");
+    const rawOr = toCondition(untypedChk.or(q).toExpression());
+    const r = expr("matrix.r").equals("1");
+    const t = step({ id: "nor_t5", name: "NOR_T5", run: "t" });
+    const out = stepsYaml([
+      step.if(x.and(untypedChk.or(q)).and(r))(t),
+      step.if(x.and(chk.outputs.ok.equals("true")).and(r).and(y))(t),
+      step.if(x.and(rawOr.and(r).or(w)))(t),
+      step.if(p)(t),
+    ]);
+    assertStringIncludes(out, "- name: NOR_Chk5\n        id: nor_chk5");
+    assertEquals(out.includes("matrix.y"), false);
+
+    // donor has both a matching `||` child with wrapper source and a separate
+    // typed AND-child; Phase C absorbs donor into `x && (((untypedChk2 || q) && k) || r)`
+    // and target's inner untyped disjunct still inherits `chk2` alongside `wSrc`
+    const chk2 = step({
+      id: "nor_chk5b",
+      name: "NOR_Chk5B",
+      run: "chk2",
+      outputs: ["ok"],
+    });
+    const wSrc = step({
+      id: "nor_w5b",
+      name: "NOR_W5B",
+      run: "w",
+      outputs: ["w"],
+    });
+    const untypedChk2 = expr("steps.nor_chk5b.outputs.ok").equals("true");
+    const wrappedOr = untypedChk2.or(q)[internal.withSources](new Set([wSrc]));
+    const t2 = step({ id: "nor_t5b", name: "NOR_T5B", run: "t2" });
+    const out2 = stepsYaml([
+      step.if(x.and(untypedChk2.or(q).and(k).or(r)))(t2),
+      step.if(
+        x.and(wrappedOr).and(k).and(chk2.outputs.ok.equals("true")).and(y),
+      )(t2),
+      step.if(w)(t2),
+    ]);
+    assertStringIncludes(out2, "- name: NOR_Chk5B\n        id: nor_chk5b");
+    assertStringIncludes(out2, "- name: NOR_W5B\n        id: nor_w5b");
+    assertEquals(out2.includes("matrix.y"), false);
+
+    // under `preserveStatusChecks`, Phase C absorbs the typed status donor via
+    // `x && (r || p) && failure()` (which does not mention `chk3`), so `NOR_Chk5C`
+    // is emitted only when the post-loop propagates `chk3` onto the surviving
+    // non-disjunctive strict-subset cover `x && untypedChk3`
+    const chk3 = step({
+      id: "nor_chk5c",
+      name: "NOR_Chk5C",
+      run: "chk3",
+      outputs: ["ok"],
+    });
+    const untypedChk3 = expr("steps.nor_chk5c.outputs.ok").equals("true");
+    const t3 = step({ id: "nor_t5c", name: "NOR_T5C", run: "t3" });
+    const out3 = stepsYaml([
+      step.if(x.and(r.or(p)).and(failure))(t3),
+      step.if(x.and(r).and(chk3.outputs.ok.equals("true")).and(q).and(failure))(
+        t3,
+      ),
+      step.if(x.and(untypedChk3))(t3),
+      step.if(x.and(r))(t3),
+      step.if(x.and(p))(t3),
+      step.if(w)(t3),
+    ]);
+    assertStringIncludes(out3, "- name: NOR_Chk5C\n        id: nor_chk5c");
+    assertEquals(out3.includes("matrix.q"), false);
+  }
+
+  // 6. shared `e2` in causal-stop-node graph simplifies `((k && !p) || !k) || (k && p)`
+  //    without false cycle; genuine cyclic counterpart without `!k` still throws
+  {
+    const d = step({ id: "nor_d5", name: "NOR_D5", run: "d", outputs: ["d"] });
+    const e1 = step({
+      id: "nor_e51",
+      name: "NOR_E51",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: "nor_e52",
+      name: "NOR_E52",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const a1 = step({
+      id: "nor_a51",
+      name: "NOR_A51",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const a2 = step({
+      id: "nor_a52",
+      name: "NOR_A52",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const b = step({
+      id: "nor_b5",
+      name: "NOR_B5",
+      if: a1.outputs.a1.equals("1").and(a2.outputs.a2.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+    const c = step({
+      id: "nor_c5",
+      name: "NOR_C5",
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const m1 = step({ id: "nor_m51", name: "NOR_M51", run: "m1" });
+    const m2 = step({ id: "nor_m52", name: "NOR_M52", run: "m2" });
+
+    const acyclicItems: StepLike[] = [
+      step.if(x.and(k).and(p)).dependsOn(m1.dependsOn(c), e1)(a1),
+      step.if(x.and(k).and(p.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+      step.if(x.and(k.not())).dependsOn(e2)(c),
+      step.if(x.and(k).and(p)).dependsOn(e1)(c),
+    ];
+    for (const list of [acyclicItems, [...acyclicItems].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: NOR_B5\n"), false);
+      assertEquals(out.includes("steps.nor_b5.outputs.b"), false);
+    }
+
+    // without `e2` covering `x && !k`, `c` still runs under `x` so `x && b.b`
+    // is not absorbed on `d` and the cycle is genuine
+    const cyclicItems: StepLike[] = [
+      step.if(x.and(k).and(p)).dependsOn(m1.dependsOn(c), e1)(a1),
+      step.if(x.and(k).and(p.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+      step.if(x.and(k.not()))(c),
+      step.if(x.and(k).and(p)).dependsOn(e1)(c),
+    ];
+    for (const list of [cyclicItems, [...cyclicItems].reverse()]) {
       assertThrows(
         () => stepsYaml(list),
         Error,

@@ -1166,6 +1166,50 @@ export function mergeMatchingAndChildSources(
   return mergeMatchingChildSources(target, donor, "&&");
 }
 
+/**
+ * Merges sources of matching AND-children from an absorbed `donor` into
+ * `target`, descending through nested logical AND/OR nodes so a covering
+ * disjunctive branch (e.g. `x && (untypedCheck || y)`) inherits typed sources
+ * from an absorbed branch (e.g. `x && check.ok && z`) without copying sources
+ * of dropped terms.
+ */
+export function mergeMatchingDisjunctiveChildSources(
+  target: Condition,
+  donor: Condition,
+): Condition {
+  const donorByExpr = new Map<string, Condition>();
+  for (const dc of donor[internal.flattenAnd]()) {
+    const expr = dc.toExpression();
+    const prev = donorByExpr.get(expr);
+    donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
+  }
+  const mergeNode = (node: Condition): Condition => {
+    const exact = donorByExpr.get(node.toExpression());
+    let updated = exact ? mergeDuplicateSources(node, exact) : node;
+    if (updated instanceof LogicalCondition) {
+      const op = updated.op;
+      const children = op === "&&"
+        ? updated[internal.flattenAnd]()
+        : updated[internal.flattenOr]();
+      let anyChanged = false;
+      const mergedChildren = children.map((child) => {
+        const next = mergeNode(child);
+        if (next !== child) anyChanged = true;
+        return next;
+      });
+      if (anyChanged) {
+        updated = rebuildLogical(
+          op,
+          mergedChildren,
+          wrapperSourcesOf(updated, op),
+        );
+      }
+    }
+    return updated;
+  };
+  return mergeNode(target);
+}
+
 function mergeMatchingChildSources(
   target: Condition,
   donor: Condition,
