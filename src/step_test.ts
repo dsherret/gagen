@@ -14081,3 +14081,297 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
     );
   }
 });
+
+Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches while preserving status checks and sources", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const failure = conditions.status.failure();
+
+  // 1. depth-2 nested disjunction ((z || ((x || y) && k)) && b.b) absorbed by x || y || z
+  {
+    const b = step({ id: "foc_b", name: "FOC_B", run: "b", outputs: ["b"] });
+    const d = step({ id: "foc_d", name: "FOC_D", run: "d" });
+    const out = stepsYaml([
+      step.if(x)(d),
+      step.if(y)(d),
+      step.if(z)(d),
+      step.if(z.or(x.or(y).and(k)).and(b.outputs.b.equals("1")))(d),
+    ]);
+    assertEquals(out.includes("- name: FOC_B\n"), false);
+    assertStringIncludes(
+      out,
+      "if: matrix.x == '1' || matrix.y == '1' || matrix.z == '1'",
+    );
+  }
+
+  // 2. multi-disjunct conjunction (x || y) && (p || q) && b.b absorbed by x && p, x && q, y
+  {
+    const b = step({ id: "foc_b2", name: "FOC_B2", run: "b", outputs: ["b"] });
+    const d = step({ id: "foc_d2", name: "FOC_D2", run: "d" });
+    const out = stepsYaml([
+      step.if(x.and(p))(d),
+      step.if(x.and(q))(d),
+      step.if(y)(d),
+      step.if(x.or(y).and(p.or(q)).and(b.outputs.b.equals("1")))(d),
+    ]);
+    assertEquals(out.includes("- name: FOC_B2\n"), false);
+    assertStringIncludes(
+      out,
+      "if: (matrix.x == '1' && matrix.p == '1') || (matrix.x == '1' && matrix.q == '1') || matrix.y == '1'",
+    );
+  }
+
+  // 3. status-check preservation across nested disjunctions (with plain sibling
+  //    present so pass1 drops status checks and forces preserveStatusChecks = true)
+  {
+    const b = step({ id: "foc_b3", name: "FOC_B3", run: "b", outputs: ["b"] });
+    const d = step({ id: "foc_d3", name: "FOC_D3", run: "d" });
+
+    // no covering sibling carries a status check: failure() must stay
+    const kept = stepsYaml([
+      step.if(x)(d),
+      step.if(y)(d),
+      step.if(z)(d),
+      step.if(z.or(x.or(y).and(failure)).and(b.outputs.b.equals("1")))(d),
+    ]);
+    assertEquals(kept.includes("failure()"), true);
+    assertEquals(kept.includes("- name: FOC_B3\n"), true);
+
+    // sibling y && failure() (absorbed by y in pass1, preserved in pass2)
+    // supplies the status-check cover so b is dropped while failure() stays
+    const dropped = stepsYaml([
+      step.if(x)(d),
+      step.if(y)(d),
+      step.if(y.and(failure))(d),
+      step.if(z)(d),
+      step.if(z.or(x.or(y).and(failure)).and(b.outputs.b.equals("1")))(d),
+    ]);
+    assertEquals(dropped.includes("- name: FOC_B3\n"), false);
+    assertEquals(dropped.includes("failure()"), true);
+
+    // deeper branch supplies the status-check cover in pass2 even after a
+    // direct non-status cover matches (`q` forces pass2; `x` matches before
+    // `statusSub` expands `p || q` to reach `q && failure()`)
+    const deepStatus = stepsYaml([
+      step.if(z)(d),
+      step.if(x)(d),
+      step.if(q)(d),
+      step.if(q.and(failure))(d),
+      step.if(z.or(p.or(q).and(x)).and(failure).and(b.outputs.b.equals("1")))(
+        d,
+      ),
+    ]);
+    assertEquals(deepStatus.includes("- name: FOC_B3\n"), false);
+    assertEquals(deepStatus.includes("failure()"), true);
+
+    // fallback path: first disjunct `(x || y)` has a non-status cover in pass2,
+    // so coverConjunction keeps searching `(p || q)` to find `(x || y) && p && failure()`
+    const fallbackStatus = stepsYaml([
+      step.if(x)(d),
+      step.if(y)(d),
+      step.if(p)(d),
+      step.if(q)(d),
+      step.if(x.or(y).and(p).and(failure))(d),
+      step.if(x.or(y).and(p.or(q)).and(failure).and(b.outputs.b.equals("1")))(
+        d,
+      ),
+    ]);
+    assertEquals(fallbackStatus.includes("- name: FOC_B3\n"), false);
+    assertEquals(fallbackStatus.includes("failure()"), true);
+
+    // direct covers skipped during deeper statusSub expansion (depth 1) and
+    // non-status strict-subset covers at root (depth 0) still inherit sources
+    const p1 = step({
+      id: "foc_p1",
+      name: "FOC_P1",
+      run: "p1",
+      outputs: ["p"],
+    });
+    const untypedP1 = expr("steps.foc_p1.outputs.p").equals("1");
+    const outDirectDepth1 = stepsYaml([
+      step.if(z)(d),
+      step.if(untypedP1.or(q))(d),
+      step.if(x)(d),
+      step.if(q)(d),
+      step.if(q.and(failure))(d),
+      step.if(
+        z.or(p1.outputs.p.equals("1").or(q).and(x)).and(failure).and(
+          b.outputs.b.equals("1"),
+        ),
+      )(d),
+    ]);
+    assertEquals(outDirectDepth1.includes("- name: FOC_B3\n"), false);
+    assertEquals(outDirectDepth1.includes("failure()"), true);
+    assertEquals(outDirectDepth1.includes("- name: FOC_P1\n"), true);
+    assertEquals(
+      outDirectDepth1.indexOf("- name: FOC_P1\n") <
+        outDirectDepth1.indexOf("- name: FOC_D3\n"),
+      true,
+    );
+
+    const p0 = step({
+      id: "foc_p0",
+      name: "FOC_P0",
+      run: "p0",
+      outputs: ["p"],
+    });
+    const untypedP0 = expr("steps.foc_p0.outputs.p").equals("1");
+    const outDirectDepth0 = stepsYaml([
+      step.if(untypedP0.or(q))(d),
+      step.if(x)(d),
+      step.if(q)(d),
+      step.if(q.and(failure))(d),
+      step.if(
+        p0.outputs.p.equals("1").or(q).and(x).and(failure).and(
+          b.outputs.b.equals("1"),
+        ),
+      )(d),
+    ]);
+    assertEquals(outDirectDepth0.includes("- name: FOC_B3\n"), false);
+    assertEquals(outDirectDepth0.includes("failure()"), true);
+    assertEquals(outDirectDepth0.includes("- name: FOC_P0\n"), true);
+    assertEquals(
+      outDirectDepth0.indexOf("- name: FOC_P0\n") <
+        outDirectDepth0.indexOf("- name: FOC_D3\n"),
+      true,
+    );
+  }
+
+  // 4. depth-2 source propagation carries StepRef sources onto covering siblings
+  //    (including across duplicate disjuncts), while wrapper-only sources on an
+  //    inner disjunct block dropping it
+  {
+    const extra = step({ id: "foc_ex", name: "FOC_EX", run: "ex" });
+    const s1 = step({
+      id: "foc_s1",
+      name: "FOC_S1",
+      run: "s1",
+      outputs: ["v"],
+    });
+    const s1Ref = step.dependsOn(extra)(s1);
+    const b = step({ id: "foc_b4", name: "FOC_B4", run: "b", outputs: ["b"] });
+    const d = step({ id: "foc_d4", name: "FOC_D4", run: "d" });
+    const out = stepsYaml([
+      step.if(s1.outputs.v.equals("1"))(d),
+      step.if(y)(d),
+      step.if(z)(d),
+      step.if(
+        z.or(s1Ref.outputs.v.equals("1").or(y).and(k)).and(
+          b.outputs.b.equals("1"),
+        ),
+      )(d),
+    ]);
+    assertEquals(out.includes("- name: FOC_B4\n"), false);
+    assertEquals(out.includes("- name: FOC_EX\n"), true);
+    assertEquals(
+      out.indexOf("- name: FOC_EX\n") < out.indexOf("- name: FOC_S1\n") &&
+        out.indexOf("- name: FOC_S1\n") < out.indexOf("- name: FOC_D4\n"),
+      true,
+    );
+
+    // duplicate disjunct `(s1.v || y)` where outer copy is plain and inner copy
+    // carries `s1Ref`'s dependency `extra`
+    const outDupDisjunct = stepsYaml([
+      step.if(z)(d),
+      step.if(s1.outputs.v.equals("1").and(k))(d),
+      step.if(y.and(k))(d),
+      step.if(
+        z.or(s1Ref.outputs.v.equals("1").or(y).and(k)).and(
+          s1.outputs.v.equals("1").or(y),
+        ),
+      )(d),
+    ]);
+    assertEquals(outDupDisjunct.includes("- name: FOC_EX\n"), true);
+    assertEquals(
+      outDupDisjunct.indexOf("- name: FOC_EX\n") <
+          outDupDisjunct.indexOf("- name: FOC_S1\n") &&
+        outDupDisjunct.indexOf("- name: FOC_S1\n") <
+          outDupDisjunct.indexOf("- name: FOC_D4\n"),
+      true,
+    );
+
+    const wrappedInner = x.or(y)[internal.withSources](new Set([extra]));
+    const outWrapped = stepsYaml([
+      step.if(x)(d),
+      step.if(y)(d),
+      step.if(z)(d),
+      step.if(z.or(wrappedInner.and(k)).and(b.outputs.b.equals("1")))(d),
+    ]);
+    assertEquals(outWrapped.includes("- name: FOC_EX\n"), true);
+    assertEquals(outWrapped.includes("- name: FOC_B4\n"), true);
+  }
+
+  // 5. acyclic composite diamonds producing depth-2 nested disjunctions resolve
+  //    cleanly without false cycles
+  {
+    const a = step({ id: "foc_a", name: "FOC_A", run: "a", outputs: ["a"] });
+    const b = step({
+      id: "foc_b5",
+      name: "FOC_B5",
+      if: a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "foc_d5", name: "FOC_D5", run: "d", outputs: ["d"] });
+    const e = step({
+      id: "foc_e",
+      name: "FOC_E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const r1 = step({ id: "foc_r1", name: "FOC_R1", run: "r1" });
+    const r2 = step({ id: "foc_r2", name: "FOC_R2", run: "r2" });
+    const a2 = step({
+      id: "foc_a2",
+      name: "FOC_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const e2 = step({
+      id: "foc_e2",
+      name: "FOC_E2",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const c2 = step({
+      id: "foc_c2",
+      name: "FOC_C2",
+      if: dRef.outputs.d.equals("1"),
+      run: "c2",
+    });
+
+    for (
+      const list of [
+        [
+          step.dependsOn(
+            step.if(k.and(b.outputs.b.equals("1")))(d),
+            step.dependsOn(e)(a),
+          )(step.if(x)(r1), step.if(y)(r2)),
+          step.if(z).dependsOn(c2, e2)(a2),
+        ],
+        [
+          step.dependsOn(
+            step.if(x.not().and(b.outputs.b.equals("1")))(d),
+            step.dependsOn(e)(a),
+          )(step.if(x)(a2), step.if(y)(r2)),
+          step.if(z).dependsOn(c2, e2)(a2),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: FOC_B5\n"), false);
+      assertEquals(out.includes("steps.foc_b5.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: FOC_D5\n") < out.indexOf("- name: FOC_E\n") &&
+          out.indexOf("- name: FOC_E\n") < out.indexOf("- name: FOC_A\n"),
+        true,
+      );
+    }
+  }
+});
