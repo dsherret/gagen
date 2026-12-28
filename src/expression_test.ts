@@ -2653,3 +2653,94 @@ Deno.test("deduplicatedLogical preserves nested wrapper-only sources on dropped 
   assertEquals(absorbed.sources.has(sWrap), true);
   assertEquals(absorbed.sources.has(sDrop), false);
 });
+
+Deno.test("deduplicatedLogical transfers whole-compound RawCondition sources onto surviving compounds", () => {
+  const sChk: ExpressionSource = { id: "chk" };
+  const sDrop: ExpressionSource = { id: "drop" };
+  const a = expr("matrix.a").equals("1");
+  const d = expr("matrix.d").equals("4");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("2");
+  const untypedChk = expr("steps.chk.outputs.ok").equals("true");
+  const dropLeaf = new ExpressionValue("steps.drop.outputs.v", sDrop).equals(
+    "1",
+  );
+
+  // 1. || absorption: surviving structured `a && untypedChk` inherits sources
+  //    from an absorbed `RawCondition("a && untypedChk") && d && dropLeaf`
+  const ab = a.and(untypedChk);
+  const rawAB = new RawCondition(ab.toExpression(), new Set([sChk]));
+  for (
+    const res of [
+      ab.or(rawAB.and(d).and(dropLeaf)),
+      rawAB.and(d).and(dropLeaf).or(ab),
+    ]
+  ) {
+    assertEquals(res.toExpression(), ab.toExpression());
+    assertEquals(res.sources.has(sChk), true);
+    assertEquals(res.sources.has(sDrop), false);
+  }
+
+  // 2. && absorption: surviving structured `a || untypedChk` inherits sources
+  //    from an absorbed `RawCondition("a || untypedChk") || d || dropLeaf`
+  const aOrChk = a.or(untypedChk);
+  const rawAOrChk = new RawCondition(aOrChk.toExpression(), new Set([sChk]));
+  for (
+    const res of [
+      aOrChk.and(rawAOrChk.or(d).or(dropLeaf)),
+      rawAOrChk.or(d).or(dropLeaf).and(aOrChk),
+    ]
+  ) {
+    assertEquals(res.toExpression(), aOrChk.toExpression());
+    assertEquals(res.sources.has(sChk), true);
+    assertEquals(res.sources.has(sDrop), false);
+  }
+
+  // 3. nested whole-compound match inside a surviving opposite-op child
+  const nestedOr = orConditions([
+    d,
+    x.and(y.or(ab)),
+    d.and(x).and(rawAB).and(dropLeaf),
+  ]);
+  assertEquals(nestedOr.sources.has(sChk), true);
+  assertEquals(nestedOr.sources.has(sDrop), false);
+
+  // 4. inner RawCondition upgrade alongside whole-compound RawCondition donor
+  //    preserves both sources even when upgrading drops outer parentheses
+  const sDep: ExpressionSource = { id: "dep" };
+  const rawNot = expr("steps.dep.outputs.a == '1' && matrix.b == '2'").not();
+  const structNot = new ExpressionValue("steps.dep.outputs.a", sDep)
+    .equals("1")
+    .and(expr("matrix.b").equals("2"))
+    .not();
+  const targetAnd = rawNot.and(untypedChk);
+  const rawTargetAnd = new RawCondition(
+    targetAnd.toExpression(),
+    new Set([sChk]),
+  );
+  const upgradedOr = orConditions([
+    d,
+    targetAnd,
+    d.and(structNot).and(untypedChk).and(dropLeaf),
+    rawTargetAnd.and(x).and(dropLeaf),
+  ]);
+  assertEquals(upgradedOr.sources.has(sChk), true);
+  assertEquals(upgradedOr.sources.has(sDep), true);
+  assertEquals(upgradedOr.sources.has(sDrop), false);
+
+  // symmetric && case with inner RawCondition("!(... && ...)") inside ||
+  const targetOr = rawNot.or(untypedChk);
+  const rawTargetOr = new RawCondition(
+    targetOr.toExpression(),
+    new Set([sChk]),
+  );
+  const upgradedAnd = d
+    .and(targetOr)
+    .and(
+      d.or(structNot).or(untypedChk).or(dropLeaf)
+        .and(rawTargetOr.or(x).or(dropLeaf)),
+    );
+  assertEquals(upgradedAnd.sources.has(sChk), true);
+  assertEquals(upgradedAnd.sources.has(sDep), true);
+  assertEquals(upgradedAnd.sources.has(sDrop), false);
+});
