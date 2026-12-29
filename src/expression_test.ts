@@ -3017,3 +3017,67 @@ Deno.test("mergeMatchingSubtreeSources transfers matching leaf sources without l
   assertEquals(donorSide.sources.has(sChk), true);
   assertEquals(donorSide.sources.has(sDrop), false);
 });
+
+Deno.test("applyDonorSubtrees attaches donor wrapper sources even when child already tracks the same base source", () => {
+  const setup: ExpressionSource = { id: "setup" };
+  const aTyped = new ExpressionValue("needs.setup.outputs.a", setup).equals(
+    "1",
+  );
+  const bUntyped = expr("needs.setup.outputs.b").equals("2");
+  const x = expr("matrix.x").equals("1");
+
+  // 1. NotCondition via deduplicatedLogical: donor RawCondition wrapper source
+  //    must not be masked by child aTyped's source
+  const ab = aTyped.or(bUntyped);
+  const notAB = ab.not();
+  const rawNotAB = new ExpressionValue(ab.toExpression(), setup).not();
+  const combined = notAB.or(notAB.and(x.or(rawNotAB).not()));
+  const afterAbsorbNot = combined.not().and(bUntyped);
+  assertEquals(afterAbsorbNot.sources.has(setup), true);
+
+  // 2. LogicalCondition direct match: donor wrapper source must not be masked
+  //    by child aTyped's source
+  const abUntyped = expr("needs.setup.outputs.a").equals("1").or(bUntyped);
+  const abWithWrapper = abUntyped.not()
+    .and(new ExpressionValue(abUntyped.toExpression(), setup).not())
+    .not();
+  const mergedLogical = mergeMatchingSubtreeSources(ab, abWithWrapper);
+  const afterAbsorbLogical = mergedLogical.and(bUntyped);
+  assertEquals(afterAbsorbLogical.sources.has(setup), true);
+
+  // 3. LogicalCondition post-upgrade re-check: upgrading inner rawNot puts
+  //    sDep on a child, which must not mask the post-upgrade wrapper donor
+  const sDep: ExpressionSource = { id: "dep" };
+  const b = expr("matrix.b").equals("1");
+  const rawNot = expr("steps.dep.outputs.a == '1' && matrix.b == '1'").not();
+  const structNot = new ExpressionValue("steps.dep.outputs.a", sDep)
+    .equals("1")
+    .and(b)
+    .not();
+  const untypedDepOk = expr("steps.dep.outputs.ok").equals("true");
+  const postLogicalTarget = rawNot.or(untypedDepOk);
+  const postLogicalMerged = mergeMatchingSubtreeSources(postLogicalTarget, [
+    structNot,
+    new RawCondition(
+      structNot.or(untypedDepOk).toExpression(),
+      new Set([sDep]),
+    ),
+  ]);
+  assertEquals(postLogicalMerged.and(untypedDepOk).sources.has(sDep), true);
+
+  // 4. NotCondition post-upgrade re-check: upgrading inner rawNot inside
+  //    !(rawNot || untypedDepOk) alters parenthesization and must still attach
+  //    sDep as a wrapper source on the outer NotCondition
+  const postNotTarget = rawNot.or(untypedDepOk).not();
+  const postNotMerged = mergeMatchingSubtreeSources(postNotTarget, [
+    structNot,
+    new RawCondition(
+      structNot.or(untypedDepOk).not().toExpression(),
+      new Set([sDep]),
+    ),
+  ]);
+  assertEquals(
+    postNotMerged.not().and(untypedDepOk).sources.has(sDep),
+    true,
+  );
+});
