@@ -164,7 +164,24 @@ interface GraphEntry {
   propagatedDirect?: DirectContext[];
   /** Phase-1 `dependsOn` contexts carrying live step sources, with exact sender attribution. */
   phase1StepDepContexts?: Phase1StepDepContext[];
+  /**
+   * Maps a Phase-1 aggregate context expression added by composite flattening
+   * to the per-sibling delivered conditions that replace it.
+   */
+  phase1AggregateSplits?: Map<string, Condition[]>;
 }
+
+interface DeferredPhase1Aggregate {
+  owner: StepRef<string>;
+  dep: Step<string>;
+  aggCtx: ConditionLike | undefined;
+  relativeCond: ConditionLike;
+}
+
+type Phase1SubCollector = Map<
+  StepRef<string>,
+  Map<Step<string>, Map<string, Condition[]>>
+>;
 
 interface FlattenedContribution {
   step: Step<string>;
@@ -443,6 +460,82 @@ function recordPhase1StepDepContexts(
         sender,
         senderNeed,
       });
+    }
+  }
+}
+
+function collectPhase1Sub(
+  collector: Phase1SubCollector,
+  owner: StepRef<string>,
+  dep: Step<string>,
+  relativeCond: ConditionLike | undefined,
+  ownerCtx: ConditionLike | undefined,
+): void {
+  if (relativeCond == null) return;
+  const delivered = combineAndConditions(ownerCtx, relativeCond);
+  if (delivered == null || isDeadCondition(delivered)) return;
+  const relExpr = toCondition(relativeCond).toExpression();
+  let byDep = collector.get(owner);
+  if (!byDep) {
+    byDep = new Map();
+    collector.set(owner, byDep);
+  }
+  let byRel = byDep.get(dep);
+  if (!byRel) {
+    byRel = new Map();
+    byDep.set(dep, byRel);
+  }
+  let list = byRel.get(relExpr);
+  if (!list) {
+    list = [];
+    byRel.set(relExpr, list);
+  }
+  list.push(toCondition(delivered));
+}
+
+function recordPhase1AggregateSplit(
+  depEntry: GraphEntry,
+  aggCtx: ConditionLike | undefined,
+  relativeCond: ConditionLike | undefined,
+  subConds: readonly Condition[] | undefined,
+  forcedDropped?: ReadonlySet<Step<string>>,
+): void {
+  if (relativeCond == null || !subConds || subConds.length === 0) return;
+  const aggDelivered = combineAndConditions(aggCtx, relativeCond);
+  if (aggDelivered == null || isDeadCondition(aggDelivered)) return;
+  const liveSubs: Condition[] = [];
+  const subExprs = new Set<string>();
+  for (const sub of subConds) {
+    for (const branch of splitPropagatedOrBranches(sub)) {
+      if (!hasLiveStepSource(branch, forcedDropped)) continue;
+      const expr = branch.toExpression();
+      if (!subExprs.has(expr)) {
+        subExprs.add(expr);
+        liveSubs.push(branch);
+      }
+    }
+  }
+  if (liveSubs.length === 0) return;
+  for (
+    const aggBranch of splitPropagatedOrBranches(toCondition(aggDelivered))
+  ) {
+    if (!hasLiveStepSource(aggBranch, forcedDropped)) continue;
+    const aggExpr = aggBranch.toExpression();
+    if (subExprs.has(aggExpr)) continue;
+    depEntry.phase1AggregateSplits ??= new Map();
+    let list = depEntry.phase1AggregateSplits.get(aggExpr);
+    if (!list) {
+      list = [];
+      depEntry.phase1AggregateSplits.set(aggExpr, list);
+    }
+    for (const sub of liveSubs) {
+      const expr = sub.toExpression();
+      const idx = list.findIndex((c) => c.toExpression() === expr);
+      if (idx !== -1) {
+        list[idx] = mergeDuplicateSources(list[idx], sub);
+      } else {
+        list.push(sub);
+      }
     }
   }
 }
@@ -789,6 +882,7 @@ function flattenStepLike(
   hooks?: FlattenHooks,
   depAncestors?: ReadonlySet<Step<string>>,
   rootSteps?: ReadonlySet<Step<string>>,
+  deferredPhase1Aggs?: DeferredPhase1Aggregate[],
 ): FlattenedContribution[] {
   const item = normalizeStepLike(rawItem);
   if (item instanceof StepRef) {
@@ -820,6 +914,7 @@ function flattenStepLike(
             hooks,
             depAncestors,
             rootSteps,
+            deferredPhase1Aggs,
           ),
         );
       }
@@ -851,10 +946,17 @@ function flattenStepLike(
         }
         // for a top-level composite (`rootSteps == null`), flatten each dep
         // once under `compositeDepsCtx` with an empty root set, then attribute
-        // nested `depEdgeEntries` only to siblings whose own context keeps the
+        // nested `depEdgeEntries`, `initialDepDeliveries`, and
+        // `phase1StepDepContexts` only to siblings whose own context keeps the
         // nested dep live (with a conjunctive fallback if no sibling did)
         const aggregateRoots = rootSteps ?? new Set<Step<string>>();
+        const isAggregateNestedPass = rootSteps != null && rootSteps.size === 0;
         for (const dep of item.dependencies) {
+          const depDeferredAggs = rootSteps == null
+            ? []
+            : isAggregateNestedPass
+            ? deferredPhase1Aggs
+            : undefined;
           const depSteps = flattenStepLike(
             dep,
             graph,
@@ -870,6 +972,7 @@ function flattenStepLike(
             hooks,
             childAncestors,
             aggregateRoots,
+            depDeferredAggs,
           );
           const siblingDeps = contributed.map(
             ({ step: s, relativeCond: sRelCond }) => {
@@ -889,6 +992,17 @@ function flattenStepLike(
           const hasNonContradictorySibling = siblingDeps.some(
             ({ sDepCtx }) => !isContradictoryCondition(sDepCtx),
           );
+          const directSubs: Phase1SubCollector | undefined =
+            rootSteps != null && rootSteps.size > 0 ? new Map() : undefined;
+          const nonContradictoryEdgeFor = (
+            relativeCond: ConditionLike | undefined,
+          ): boolean =>
+            siblingDeps.some(({ sDepCtx }) =>
+              !isContradictoryCondition(sDepCtx) &&
+              !isContradictoryCondition(
+                combineAndConditions(sDepCtx, relativeCond),
+              )
+            );
           for (const { step: s, sDepCtx } of siblingDeps) {
             const entry = graph.get(s)!;
             // skip contradictory siblings when another sibling keeps the
@@ -900,28 +1014,91 @@ function flattenStepLike(
               recordDepEdge(entry, ds, relativeCond);
               if (rootSteps != null) {
                 recordDepEdgeEntry(entry, ds, relativeCond, rootSteps);
-                if (!skipS) {
+                const edgeCtx = combineAndConditions(sDepCtx, relativeCond);
+                const skipEdge = skipS || (
+                  nonContradictoryEdgeFor(relativeCond)
+                    ? isContradictoryCondition(edgeCtx)
+                    : isDeadCondition(edgeCtx)
+                );
+                if (!skipEdge) {
                   recordInitialDepDelivery(
                     entry,
                     ds,
-                    combineAndConditions(sDepCtx, relativeCond),
+                    edgeCtx,
                     rootSteps,
                   );
                 }
-              }
-              if (!skipS && ds !== s) {
-                recordPhase1StepDepContexts(
-                  graph.get(ds)!,
-                  s,
-                  sDepCtx,
-                  relativeCond,
-                  forcedDropped,
-                );
+                if (!skipEdge && ds !== s && !isAggregateNestedPass) {
+                  recordPhase1StepDepContexts(
+                    graph.get(ds)!,
+                    s,
+                    sDepCtx,
+                    relativeCond,
+                    forcedDropped,
+                  );
+                  if (directSubs) {
+                    collectPhase1Sub(
+                      directSubs,
+                      item,
+                      ds,
+                      relativeCond,
+                      sDepCtx,
+                    );
+                  }
+                }
               }
               hooks?.onDepEdge?.(s, ds);
             }
           }
+          if (isAggregateNestedPass && deferredPhase1Aggs) {
+            for (const { step: ds, relativeCond } of depSteps) {
+              if (relativeCond == null) continue;
+              const hasNonContradictoryEdge = nonContradictoryEdgeFor(
+                relativeCond,
+              );
+              const hasLiveSibling = siblingDeps.some(
+                ({ step: s, sDepCtx }) => {
+                  if (ds === s) return false;
+                  const skipS = hasNonContradictorySibling
+                    ? isContradictoryCondition(sDepCtx)
+                    : isDeadCondition(sDepCtx);
+                  if (skipS) return false;
+                  const edgeCtx = combineAndConditions(sDepCtx, relativeCond);
+                  return !(hasNonContradictoryEdge
+                    ? isContradictoryCondition(edgeCtx)
+                    : isDeadCondition(edgeCtx));
+                },
+              );
+              if (hasLiveSibling) {
+                deferredPhase1Aggs.push({
+                  owner: item,
+                  dep: ds,
+                  aggCtx: compositeDepsCtx,
+                  relativeCond,
+                });
+              }
+            }
+          } else if (directSubs) {
+            for (const { step: ds, relativeCond } of depSteps) {
+              if (relativeCond == null) continue;
+              const subs = directSubs
+                .get(item)
+                ?.get(ds)
+                ?.get(toCondition(relativeCond).toExpression());
+              recordPhase1AggregateSplit(
+                graph.get(ds)!,
+                compositeDepsCtx,
+                relativeCond,
+                subs,
+                forcedDropped,
+              );
+            }
+          }
           if (rootSteps == null && contributed.length > 0) {
+            const depSubs: Phase1SubCollector = new Map();
+            const attributedDirect = new Map<Step<string>, Set<string>>();
+            const relKeyOf = (rc: ConditionLike | undefined): string =>
+              rc == null ? "" : toCondition(rc).toExpression();
             const conjunctiveRoots = new Set<Step<string>>();
             for (const { step: s, sDepCtx: childDepCtx } of siblingDeps) {
               conjunctiveRoots.add(s);
@@ -935,11 +1112,19 @@ function flattenStepLike(
                 sRoots,
                 graph,
                 forcedDropped,
+                false,
+                depSubs,
               );
               for (
                 const { step: ds, relativeCond: depRelCond } of childDepContribs
               ) {
                 if (sEntry.deps.has(ds)) {
+                  let keys = attributedDirect.get(ds);
+                  if (!keys) {
+                    keys = new Set();
+                    attributedDirect.set(ds, keys);
+                  }
+                  keys.add(relKeyOf(depRelCond));
                   recordDepEdgeEntry(sEntry, ds, depRelCond, sRoots);
                   recordInitialDepDelivery(
                     sEntry,
@@ -947,6 +1132,22 @@ function flattenStepLike(
                     combineAndConditions(childDepCtx, depRelCond),
                     sRoots,
                   );
+                  if (ds !== s) {
+                    recordPhase1StepDepContexts(
+                      graph.get(ds)!,
+                      s,
+                      childDepCtx,
+                      depRelCond,
+                      forcedDropped,
+                    );
+                    collectPhase1Sub(
+                      depSubs,
+                      item,
+                      ds,
+                      depRelCond,
+                      childDepCtx,
+                    );
+                  }
                 }
               }
             }
@@ -958,6 +1159,7 @@ function flattenStepLike(
               graph,
               forcedDropped,
               true,
+              depSubs,
             );
             for (const { step: s } of contributed) {
               const sEntry = graph.get(s)!;
@@ -972,14 +1174,65 @@ function flattenStepLike(
                     relativeCond,
                     conjunctiveRoots,
                   );
-                  recordInitialDepDelivery(
-                    sEntry,
-                    ds,
-                    combineAndConditions(compositeDepsCtx, relativeCond),
-                    conjunctiveRoots,
-                  );
+                  // only attribute aggregate deliveries when no live sibling
+                  // already attributed this edge, so contradictory siblings do
+                  // not inherit another sibling's live context
+                  if (!attributedDirect.get(ds)?.has(relKeyOf(relativeCond))) {
+                    recordInitialDepDelivery(
+                      sEntry,
+                      ds,
+                      combineAndConditions(compositeDepsCtx, relativeCond),
+                      conjunctiveRoots,
+                    );
+                    if (ds !== s) {
+                      recordPhase1StepDepContexts(
+                        graph.get(ds)!,
+                        s,
+                        compositeDepsCtx,
+                        relativeCond,
+                        forcedDropped,
+                      );
+                      collectPhase1Sub(
+                        depSubs,
+                        item,
+                        ds,
+                        relativeCond,
+                        compositeDepsCtx,
+                      );
+                    }
+                  }
                 }
               }
+            }
+            for (const { step: ds, relativeCond } of depSteps) {
+              if (relativeCond == null) continue;
+              const subs = depSubs
+                .get(item)
+                ?.get(ds)
+                ?.get(toCondition(relativeCond).toExpression());
+              recordPhase1AggregateSplit(
+                graph.get(ds)!,
+                compositeDepsCtx,
+                relativeCond,
+                subs,
+                forcedDropped,
+              );
+            }
+            for (
+              const { owner, dep: target, aggCtx, relativeCond }
+                of depDeferredAggs!
+            ) {
+              const subs = depSubs
+                .get(owner)
+                ?.get(target)
+                ?.get(toCondition(relativeCond).toExpression());
+              recordPhase1AggregateSplit(
+                graph.get(target)!,
+                aggCtx,
+                relativeCond,
+                subs,
+                forcedDropped,
+              );
             }
           }
         }
@@ -1048,6 +1301,8 @@ function flattenStepLike(
           hooks,
           childAncestors,
           leafRoots,
+          item,
+          deferredPhase1Aggs,
         );
       }
     }
@@ -1081,6 +1336,7 @@ function flattenStepLike(
           hooks,
           depAncestors,
           rootSteps,
+          deferredPhase1Aggs,
         ),
       );
     }
@@ -1122,6 +1378,8 @@ function flattenDep(
   hooks?: FlattenHooks,
   depAncestors?: ReadonlySet<Step<string>>,
   rootSteps?: ReadonlySet<Step<string>>,
+  ownerRef?: StepRef<string>,
+  deferredPhase1Aggs?: DeferredPhase1Aggregate[],
 ): void {
   const contributions = flattenStepLike(
     dep,
@@ -1138,6 +1396,7 @@ function flattenDep(
     hooks,
     depAncestors,
     rootSteps,
+    deferredPhase1Aggs,
   );
   for (const { step, relativeCond } of contributions) {
     recordDepEdge(ownerEntry, step, relativeCond);
@@ -1149,13 +1408,24 @@ function flattenDep(
       rootSteps,
     );
     if (step !== ownerStep) {
-      recordPhase1StepDepContexts(
-        graph.get(step)!,
-        ownerStep,
-        contextCondition,
-        relativeCond,
-        forcedDropped,
-      );
+      if (rootSteps != null && rootSteps.size === 0) {
+        if (deferredPhase1Aggs && ownerRef && relativeCond != null) {
+          deferredPhase1Aggs.push({
+            owner: ownerRef,
+            dep: step,
+            aggCtx: contextCondition,
+            relativeCond,
+          });
+        }
+      } else {
+        recordPhase1StepDepContexts(
+          graph.get(step)!,
+          ownerStep,
+          contextCondition,
+          relativeCond,
+          forcedDropped,
+        );
+      }
     }
     hooks?.onDepEdge?.(ownerStep, step);
   }
@@ -1163,9 +1433,10 @@ function flattenDep(
 
 /**
  * Walks a dependency subtree under `ctx` without mutating `contexts` or `deps`,
- * recording `depEdgeEntries` and `initialDepDeliveries` under `roots` for every
- * live nested edge already present in `graph`. When `onlyIfMissing` is true,
- * records only on edges that currently have no `depEdgeEntries`.
+ * recording `depEdgeEntries` and `initialDepDeliveries` (and Phase-1
+ * `phase1StepDepContexts` when `phase1SubCollector` is provided) under `roots`
+ * for every live nested edge already present in `graph`. When `onlyIfMissing`
+ * is true, records only on edges that currently have no `depEdgeEntries`.
  */
 function recordDepTreeRootEntries(
   rawItem: StepLike,
@@ -1175,9 +1446,12 @@ function recordDepTreeRootEntries(
   graph: Map<Step<string>, GraphEntry>,
   forcedDropped?: ReadonlySet<Step<string>>,
   onlyIfMissing = false,
+  phase1SubCollector?: Phase1SubCollector,
 ): FlattenedContribution[] {
   const isSkipped = onlyIfMissing ? isDeadCondition : isContradictoryCondition;
   const recordIfLive = (
+    ownerRef: StepRef<string>,
+    ownerStep: Step<string>,
     ownerEntry: GraphEntry,
     dep: Step<string>,
     relativeCond: ConditionLike | undefined,
@@ -1194,6 +1468,22 @@ function recordDepTreeRootEntries(
         combineAndConditions(ownerCtx, relativeCond),
         roots,
       );
+      if (phase1SubCollector && dep !== ownerStep) {
+        recordPhase1StepDepContexts(
+          graph.get(dep)!,
+          ownerStep,
+          ownerCtx,
+          relativeCond,
+          forcedDropped,
+        );
+        collectPhase1Sub(
+          phase1SubCollector,
+          ownerRef,
+          dep,
+          relativeCond,
+          ownerCtx,
+        );
+      }
     }
   };
   const item = normalizeStepLike(rawItem);
@@ -1212,6 +1502,7 @@ function recordDepTreeRootEntries(
             graph,
             forcedDropped,
             onlyIfMissing,
+            phase1SubCollector,
           ),
         );
       }
@@ -1223,6 +1514,33 @@ function recordDepTreeRootEntries(
           depBaseCtx,
         );
         if (!isSkipped(compCtx)) {
+          const siblingDeps = contributed.map(
+            ({ step: s, relativeCond: sRelCond }) => {
+              const sBaseCtx = combineAndConditions(
+                propagatableCondition(ctx),
+                propagatableCondition(sRelCond),
+              );
+              const sDepCtx = combineAndConditions(
+                sBaseCtx != null
+                  ? deduplicateAndTerms(toCondition(sBaseCtx))
+                  : undefined,
+                propagatableConfigIf(s),
+              );
+              return { step: s, sDepCtx };
+            },
+          );
+          const hasNonContradictorySibling = siblingDeps.some(
+            ({ sDepCtx }) => !isContradictoryCondition(sDepCtx),
+          );
+          const nonContradictoryEdgeFor = (
+            relativeCond: ConditionLike | undefined,
+          ): boolean =>
+            siblingDeps.some(({ sDepCtx }) =>
+              !isContradictoryCondition(sDepCtx) &&
+              !isContradictoryCondition(
+                combineAndConditions(sDepCtx, relativeCond),
+              )
+            );
           for (const dep of item.dependencies) {
             const depContribs = recordDepTreeRootEntries(
               dep,
@@ -1232,12 +1550,51 @@ function recordDepTreeRootEntries(
               graph,
               forcedDropped,
               onlyIfMissing,
+              phase1SubCollector,
             );
-            for (const { step: s } of contributed) {
+            for (const { step: s, sDepCtx } of siblingDeps) {
               const sEntry = graph.get(s);
               if (!sEntry) continue;
+              const skipS = hasNonContradictorySibling
+                ? isContradictoryCondition(sDepCtx)
+                : isDeadCondition(sDepCtx);
               for (const { step: ds, relativeCond } of depContribs) {
-                recordIfLive(sEntry, ds, relativeCond, compCtx);
+                if (
+                  sEntry.deps.has(ds) &&
+                  (!onlyIfMissing || !(sEntry.depEdgeEntries?.get(ds)?.length))
+                ) {
+                  recordDepEdgeEntry(sEntry, ds, relativeCond, roots);
+                  const edgeCtx = combineAndConditions(sDepCtx, relativeCond);
+                  const skipEdge = skipS || (
+                    nonContradictoryEdgeFor(relativeCond)
+                      ? isContradictoryCondition(edgeCtx)
+                      : isDeadCondition(edgeCtx)
+                  );
+                  if (!skipEdge) {
+                    recordInitialDepDelivery(
+                      sEntry,
+                      ds,
+                      edgeCtx,
+                      roots,
+                    );
+                    if (phase1SubCollector && ds !== s) {
+                      recordPhase1StepDepContexts(
+                        graph.get(ds)!,
+                        s,
+                        sDepCtx,
+                        relativeCond,
+                        forcedDropped,
+                      );
+                      collectPhase1Sub(
+                        phase1SubCollector,
+                        item,
+                        ds,
+                        relativeCond,
+                        sDepCtx,
+                      );
+                    }
+                  }
+                }
               }
             }
           }
@@ -1273,9 +1630,17 @@ function recordDepTreeRootEntries(
             graph,
             forcedDropped,
             onlyIfMissing,
+            phase1SubCollector,
           );
           for (const { step: ds, relativeCond } of depContribs) {
-            recordIfLive(targetEntry, ds, relativeCond, depCtx);
+            recordIfLive(
+              item,
+              item.step,
+              targetEntry,
+              ds,
+              relativeCond,
+              depCtx,
+            );
           }
         }
       }
@@ -1294,6 +1659,7 @@ function recordDepTreeRootEntries(
           graph,
           forcedDropped,
           onlyIfMissing,
+          phase1SubCollector,
         ),
       );
     }
@@ -3995,9 +4361,11 @@ function isPreservedEdgeAcyclicallyAbsorbed(
   const isOnlyFromExcludedPhase1Sender = (
     branch: Condition,
     excluded: ReadonlySet<Step<string>>,
+    seenExprs?: ReadonlySet<string>,
   ): boolean => {
     if (!hasLiveToSource(branch)) return false;
     const expr = branch.toExpression();
+    if (seenExprs?.has(expr)) return false;
     const matchedSenders = matchingSendersByExpr.get(expr);
     const p1Deps = graph.get(from)?.phase1StepDepContexts;
     let matchedAny = false;
@@ -4026,6 +4394,20 @@ function isPreservedEdgeAcyclicallyAbsorbed(
           matchedAny = true;
         }
       }
+    }
+    const aggSplits = graph.get(from)?.phase1AggregateSplits?.get(expr);
+    if (aggSplits && aggSplits.length > 0) {
+      const nextSeen = new Set(seenExprs);
+      nextSeen.add(expr);
+      let matchedSplit = false;
+      for (const sub of aggSplits) {
+        if (!hasLiveToSource(sub)) continue;
+        if (!isOnlyFromExcludedPhase1Sender(sub, excluded, nextSeen)) {
+          return false;
+        }
+        matchedSplit = true;
+      }
+      if (matchedSplit) matchedAny = true;
     }
     if (!matchedAny) return false;
     if (matchedSenders) {
@@ -7147,6 +7529,11 @@ function cloneGraph(
         : undefined,
       phase1StepDepContexts: entry.phase1StepDepContexts
         ? entry.phase1StepDepContexts.map((p) => ({ ...p }))
+        : undefined,
+      phase1AggregateSplits: entry.phase1AggregateSplits
+        ? new Map(
+          [...entry.phase1AggregateSplits].map(([k, list]) => [k, [...list]]),
+        )
         : undefined,
     });
   }
