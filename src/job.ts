@@ -141,14 +141,27 @@ interface DirectContext {
 }
 
 /**
- * Relative conditions carried on a `dependsOn` target edge:
+ * Live relative conditions carried on a `dependsOn` target edge:
  * - `null`: at least one unguarded edge exists and no status-check or
  *   wrapper-only-source edge exists.
- * - `(ConditionLike | null)[]`: conditional edge relative conditions, with a
- *   leading `null` when an unguarded edge coexists with status-check or
+ * - `readonly (ConditionLike | null)[]`: conditional edge relative conditions,
+ *   with a leading `null` when an unguarded edge coexists with status-check or
  *   wrapper-only-source edges.
  */
-type DepEdgeConds = (ConditionLike | null)[] | null;
+type DepEdgeCondList = readonly (ConditionLike | null)[] | null;
+
+/**
+ * Immutable relative-condition state for a `dependsOn` target edge.
+ * `shadowed` retains non-surviving edges suppressed by an unguarded edge, keyed
+ * by expression, so a later same-expression surviving twin merges their sources
+ * regardless of arrival order.
+ */
+interface DepEdgeConds {
+  readonly live: DepEdgeCondList;
+  readonly shadowed?: ReadonlyMap<string, Condition>;
+}
+
+const UNGUARDED_DEP_EDGE: DepEdgeConds = { live: null };
 
 interface DepEdgeRootEntry {
   conds: DepEdgeConds;
@@ -307,7 +320,7 @@ function recordDepEdgeEntry(
   const item = list.find((e) => sameStepSet(e.roots, roots));
   if (!item) {
     list.push({
-      conds: relativeCond == null ? null : [relativeCond],
+      conds: mergeDepEdgeConds(undefined, relativeCond).next,
       roots: new Set(roots),
     });
     return;
@@ -321,67 +334,131 @@ function recordDepEdgeEntry(
 /**
  * Merges a `dependsOn` edge condition (`undefined` for unguarded) into an
  * existing `DepEdgeConds` without mutating `existing`, preserving status-check
- * and wrapper-only-source edges alongside unguarded (`null`) edges so they are
- * not dropped during absorption or forwarding.
+ * and wrapper-only-source edges alongside unguarded (`null`) edges and merging
+ * duplicate-expression sources regardless of edge arrival order.
  */
 function mergeDepEdgeConds(
   existing: DepEdgeConds | undefined,
   relativeCond?: ConditionLike,
-): { next: DepEdgeConds; changed: boolean; added: DepEdgeConds | undefined } {
+): {
+  next: DepEdgeConds;
+  changed: boolean;
+  added: DepEdgeCondList | undefined;
+} {
   if (relativeCond == null) {
-    if (existing === null) {
-      return { next: null, changed: false, added: undefined };
-    }
     if (existing === undefined) {
-      return { next: null, changed: true, added: null };
+      return { next: UNGUARDED_DEP_EDGE, changed: true, added: null };
     }
-    if (existing.includes(null)) {
+    if (existing.live === null || existing.live.includes(null)) {
       return { next: existing, changed: false, added: undefined };
     }
-    const keptConds = existing.filter(
-      (c): c is ConditionLike =>
-        c != null && survivesUnguardedDepEdge(toCondition(c)),
-    );
-    return keptConds.length === 0
-      ? { next: null, changed: true, added: null }
-      : { next: [null, ...keptConds], changed: true, added: null };
+    const keptConds: ConditionLike[] = [];
+    let shadowed: Map<string, Condition> | undefined;
+    for (const c of existing.live) {
+      if (c == null) continue;
+      const cond = toCondition(c);
+      if (survivesUnguardedDepEdge(cond)) {
+        keptConds.push(c);
+      } else {
+        shadowed ??= new Map(existing.shadowed);
+        const expr = cond.toExpression();
+        const prev = shadowed.get(expr);
+        shadowed.set(expr, prev ? mergeDuplicateSources(prev, cond) : cond);
+      }
+    }
+    const nextShadowed = shadowed ?? existing.shadowed;
+    const next: DepEdgeConds = keptConds.length === 0
+      ? (nextShadowed
+        ? { live: null, shadowed: nextShadowed }
+        : UNGUARDED_DEP_EDGE)
+      : nextShadowed
+      ? { live: [null, ...keptConds], shadowed: nextShadowed }
+      : { live: [null, ...keptConds] };
+    return { next, changed: true, added: null };
   }
   const cond = toCondition(relativeCond);
   if (existing === undefined) {
-    return { next: [relativeCond], changed: true, added: [relativeCond] };
-  }
-  if (existing === null) {
-    if (!survivesUnguardedDepEdge(cond)) {
-      return { next: null, changed: false, added: undefined };
-    }
     return {
-      next: [null, relativeCond],
+      next: { live: [relativeCond] },
       changed: true,
       added: [relativeCond],
     };
   }
-  if (existing.includes(null) && !survivesUnguardedDepEdge(cond)) {
-    return { next: existing, changed: false, added: undefined };
-  }
   const expr = cond.toExpression();
-  const idx = existing.findIndex(
-    (c) => c != null && toCondition(c).toExpression() === expr,
-  );
-  if (idx !== -1) {
-    const prev = toCondition(existing[idx]!);
-    const merged = mergeDuplicateSources(prev, cond);
-    if (merged === prev) {
+  if (existing.live !== null) {
+    const idx = existing.live.findIndex(
+      (c) => c != null && toCondition(c).toExpression() === expr,
+    );
+    if (idx !== -1) {
+      const prev = toCondition(existing.live[idx]!);
+      const merged = mergeDuplicateSources(prev, cond);
+      if (merged === prev) {
+        return { next: existing, changed: false, added: undefined };
+      }
+      const nextLive = [...existing.live];
+      nextLive[idx] = merged;
+      return {
+        next: existing.shadowed
+          ? { live: nextLive, shadowed: existing.shadowed }
+          : { live: nextLive },
+        changed: true,
+        added: [merged],
+      };
+    }
+  }
+  const hasUnguarded = existing.live === null || existing.live.includes(null);
+  const prevShadow = existing.shadowed?.get(expr);
+  const merged = prevShadow ? mergeDuplicateSources(prevShadow, cond) : cond;
+  if (hasUnguarded && !survivesUnguardedDepEdge(merged)) {
+    if (merged === prevShadow) {
       return { next: existing, changed: false, added: undefined };
     }
-    const next = [...existing];
-    next[idx] = merged;
-    return { next, changed: true, added: [merged] };
+    const nextShadowed = new Map(existing.shadowed);
+    nextShadowed.set(expr, merged);
+    return {
+      next: { live: existing.live, shadowed: nextShadowed },
+      changed: true,
+      added: undefined,
+    };
   }
+  const toAdd: ConditionLike = prevShadow ? merged : relativeCond;
+  let nextShadowed = existing.shadowed;
+  if (prevShadow) {
+    const trimmed = new Map(existing.shadowed);
+    trimmed.delete(expr);
+    nextShadowed = trimmed.size > 0 ? trimmed : undefined;
+  }
+  const nextLive: (ConditionLike | null)[] = existing.live === null
+    ? [null, toAdd]
+    : [...existing.live, toAdd];
   return {
-    next: [...existing, relativeCond],
+    next: nextShadowed
+      ? { live: nextLive, shadowed: nextShadowed }
+      : { live: nextLive },
     changed: true,
-    added: [relativeCond],
+    added: [toAdd],
   };
+}
+
+function mergeDepEdgeCondsPair(
+  existing: DepEdgeConds | undefined,
+  incoming: DepEdgeConds,
+): DepEdgeConds {
+  if (existing === undefined) return incoming;
+  let merged: DepEdgeConds | undefined = existing;
+  if (incoming.live === null) {
+    merged = mergeDepEdgeConds(merged, undefined).next;
+  } else {
+    for (const c of incoming.live) {
+      merged = mergeDepEdgeConds(merged, c ?? undefined).next;
+    }
+  }
+  if (incoming.shadowed) {
+    for (const s of incoming.shadowed.values()) {
+      merged = mergeDepEdgeConds(merged, s).next;
+    }
+  }
+  return merged!;
 }
 
 function survivesUnguardedDepEdge(cond: Condition): boolean {
@@ -2318,21 +2395,33 @@ function runConditionSourceDeps(
   // discovery finds any source that was absorbed during flattening (e.g. dep
   // target `step.if(x || check.ok)(a)` under `x`) but can become live later
   const incomingEdgeSources = new Map<Step<string>, Set<StepSource>>();
+  const collectIncomingEdgeCond = (
+    dep: Step<string>,
+    edgeCond: ConditionLike | null,
+  ) => {
+    if (edgeCond == null) return;
+    const cond = toCondition(edgeCond);
+    if (isAlwaysFalse(cond) || isAlwaysTrue(cond)) return;
+    for (const s of cond.sources) {
+      if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
+      let set = incomingEdgeSources.get(dep);
+      if (!set) {
+        set = new Set<StepSource>();
+        incomingEdgeSources.set(dep, set);
+      }
+      set.add(s);
+    }
+  };
   for (const entry of graph.values()) {
-    for (const [dep, edgeConds] of entry.depEdgeConditions) {
-      if (edgeConds == null) continue;
-      for (const edgeCond of edgeConds) {
-        if (edgeCond == null) continue;
-        const cond = toCondition(edgeCond);
-        if (isAlwaysFalse(cond) || isAlwaysTrue(cond)) continue;
-        for (const s of cond.sources) {
-          if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
-          let set = incomingEdgeSources.get(dep);
-          if (!set) {
-            set = new Set<StepSource>();
-            incomingEdgeSources.set(dep, set);
-          }
-          set.add(s);
+    for (const [dep, depEdge] of entry.depEdgeConditions) {
+      if (depEdge.live != null) {
+        for (const edgeCond of depEdge.live) {
+          collectIncomingEdgeCond(dep, edgeCond);
+        }
+      }
+      if (depEdge.shadowed) {
+        for (const edgeCond of depEdge.shadowed.values()) {
+          collectIncomingEdgeCond(dep, edgeCond);
         }
       }
     }
@@ -3235,7 +3324,7 @@ function runConditionSourceDeps(
               recordResurrected(step, dep);
               continue;
             }
-            const edgeConds = entry.depEdgeConditions.get(dep);
+            const edgeConds = entry.depEdgeConditions.get(dep)?.live;
             if (unguardedLiveSrcSet.has(dep) && edgeConds == null) continue;
             let forwardedAny = false;
             const forwardCtx = (ctx: ConditionLike | undefined) => {
@@ -3348,7 +3437,7 @@ function runConditionSourceDeps(
                 const applyWithConds = (
                   dep: Step<string>,
                   depEntry: GraphEntry,
-                  conds: DepEdgeConds | undefined,
+                  conds: DepEdgeCondList | undefined,
                   roots: ReadonlySet<Step<string>>,
                 ) => {
                   const deliver = (ctx: ConditionLike | undefined) => {
@@ -3392,6 +3481,7 @@ function runConditionSourceDeps(
                   if (!depEntry) continue;
                   const rootEntries = entry.depEdgeEntries?.get(dep);
                   if (rootEntries && rootEntries.length > 0) {
+                    const allowedEntries: DepEdgeRootEntry[] = [];
                     for (const re of rootEntries) {
                       if (unwidenedOnly) {
                         if (re.roots.size === 0) continue;
@@ -3404,9 +3494,62 @@ function runConditionSourceDeps(
                         }
                         if (!allInSrc) continue;
                       }
+                      allowedEntries.push(re);
                       const combinedRoots = new Set<Step<string>>(srcRoots);
                       for (const r of re.roots) combinedRoots.add(r);
-                      applyWithConds(dep, depEntry, re.conds, combinedRoots);
+                      applyWithConds(
+                        dep,
+                        depEntry,
+                        re.conds.live,
+                        combinedRoots,
+                      );
+                    }
+                    if (allowedEntries.length > 1 && baseCtx != null) {
+                      for (let i = 0; i < allowedEntries.length; i++) {
+                        const re = allowedEntries[i];
+                        if (!re.conds.shadowed) continue;
+                        for (const [expr, shadowCond] of re.conds.shadowed) {
+                          for (let j = 0; j < allowedEntries.length; j++) {
+                            if (j === i) continue;
+                            const re2 = allowedEntries[j];
+                            let c2: Condition | undefined;
+                            let fromShadowed = false;
+                            if (re2.conds.live != null) {
+                              const hit = re2.conds.live.find(
+                                (c) =>
+                                  c != null &&
+                                  toCondition(c).toExpression() === expr,
+                              );
+                              if (hit != null) c2 = toCondition(hit);
+                            }
+                            if (c2 == null && j > i) {
+                              c2 = re2.conds.shadowed?.get(expr);
+                              if (c2 != null) fromShadowed = true;
+                            }
+                            if (c2 == null) continue;
+                            const merged = mergeDuplicateSources(
+                              c2,
+                              shadowCond,
+                            );
+                            if (
+                              (fromShadowed || merged !== c2) &&
+                              survivesUnguardedDepEdge(merged)
+                            ) {
+                              const combinedRoots = new Set<Step<string>>(
+                                srcRoots,
+                              );
+                              for (const r of re.roots) combinedRoots.add(r);
+                              for (const r of re2.roots) combinedRoots.add(r);
+                              applyWithConds(
+                                dep,
+                                depEntry,
+                                [merged],
+                                combinedRoots,
+                              );
+                            }
+                          }
+                        }
+                      }
                     }
                   } else if (!unwidenedOnly) {
                     const combinedRoots = new Set<Step<string>>(srcRoots);
@@ -3414,7 +3557,7 @@ function runConditionSourceDeps(
                     applyWithConds(
                       dep,
                       depEntry,
-                      entry.depEdgeConditions.get(dep),
+                      entry.depEdgeConditions.get(dep)?.live,
                       combinedRoots,
                     );
                   }
@@ -4797,10 +4940,17 @@ function simulateSccContexts(
         if (!scc.has(dep) || dep === step) continue;
         const depEntry = entries.get(dep);
         if (!depEntry || depEntry.hasUnconditionalContext) continue;
-        const edgeConds = entry.depEdgeConditions.get(dep);
-        if (!edgeConds) continue;
-        for (const ec of edgeConds) {
-          if (ec != null && hasInSccSource(toCondition(ec))) return true;
+        const depEdge = entry.depEdgeConditions.get(dep);
+        if (!depEdge) continue;
+        if (depEdge.live != null) {
+          for (const ec of depEdge.live) {
+            if (ec != null && hasInSccSource(toCondition(ec))) return true;
+          }
+        }
+        if (depEdge.shadowed) {
+          for (const ec of depEdge.shadowed.values()) {
+            if (hasInSccSource(ec)) return true;
+          }
         }
       }
     }
@@ -7159,7 +7309,7 @@ function causalStopNodes(
   ): {
     forwarded: Condition[];
     predProp?: Condition;
-    edgeConds?: DepEdgeConds;
+    edgeConds?: DepEdgeCondList;
   } => {
     if (!cleanFiredCondEdges.get(pred)?.has(cur)) return { forwarded: [] };
     if (isDeadCondition(pred.config.if)) return { forwarded: [] };
@@ -7229,13 +7379,13 @@ function causalStopNodes(
     return {
       forwarded: out,
       predProp: out.length > 0 ? depCtx : undefined,
-      edgeConds,
+      edgeConds: edgeConds?.live,
     };
   };
 
   const forwardedDownDepEdge = (
     baseProps: readonly Condition[],
-    edgeConds: DepEdgeConds | undefined,
+    edgeConds: DepEdgeCondList | undefined,
   ): Condition[] => {
     if (baseProps.length === 0) return [];
     if (edgeConds == null) return [...baseProps];
@@ -7323,7 +7473,7 @@ function causalStopNodes(
         const predBase = graph.get(pred);
         if (!predBase || !predBase.deps.has(cur)) continue;
         predProps = phase1Propagatable(pred, true);
-        const depEdgeConds = predBase.depEdgeConditions.get(cur);
+        const depEdgeConds = predBase.depEdgeConditions.get(cur)?.live;
         forwardFromPred = (props) => forwardedDownDepEdge(props, depEdgeConds);
         forwarded = forwardFromPred(predProps);
       } else {
@@ -7333,7 +7483,7 @@ function causalStopNodes(
         predProps = predPropagatable(pred);
         const hasDepEdge = predSim.deps.has(cur);
         const depEdgeConds = hasDepEdge
-          ? predSim.depEdgeConditions.get(cur)
+          ? predSim.depEdgeConditions.get(cur)?.live
           : undefined;
         if (hasDepEdge) {
           forwarded.push(...forwardedDownDepEdge(predProps, depEdgeConds));
@@ -10141,7 +10291,7 @@ function canReachInSim(
     owner: Step<string>,
     branch: Condition,
     dep: Step<string>,
-    edgeConds: DepEdgeConds | undefined,
+    edgeConds: DepEdgeCondList | undefined,
   ): boolean => {
     if (isDeadCondition(owner.config.if)) return false;
     const baseCtx = combineAndConditions(
@@ -10187,26 +10337,22 @@ function canReachInSim(
     }
     if (visitNode(dep)) return true;
     const simEntry = sim.simEntries.get(owner);
-    if (simEntry?.deps.has(dep)) {
-      const simConds = simEntry.depEdgeConditions.get(dep);
-      const simCheck = mergeDepEdgeConds(simConds ?? null, relativeCond);
-      if (!simCheck.changed) return false;
-      if (simCheck.added != null && simCheck.added.length === 1) {
-        relativeCond = simCheck.added[0] ?? undefined;
-      }
-    }
-    let byDep = extraDeps.get(owner);
-    if (!byDep) {
-      byDep = new Map();
-      extraDeps.set(owner, byDep);
-    }
-    const prevConds = byDep.get(dep);
+    const prevConds = extraDeps.get(owner)?.get(dep) ??
+      (simEntry?.deps.has(dep)
+        ? (simEntry.depEdgeConditions.get(dep) ?? UNGUARDED_DEP_EDGE)
+        : undefined);
     const { next: nextConds, changed, added: newEdgeConds } = mergeDepEdgeConds(
       prevConds,
       relativeCond,
     );
     if (!changed) return false;
+    let byDep = extraDeps.get(owner);
+    if (!byDep) {
+      byDep = new Map();
+      extraDeps.set(owner, byDep);
+    }
     byDep.set(dep, nextConds);
+    if (newEdgeConds === undefined) return false;
     const ownerProp = sim.propagatedOf(owner);
     const ownerByExpr = seenIncoming.get(owner);
     if (
@@ -10467,19 +10613,22 @@ function canReachInSim(
       const forwardBranches = forwardList.length > 1
         ? deduplicateConditions(forwardList)
         : forwardList;
+      const curExtra = extraDeps.get(step);
       if (simEntry) {
         for (const dep of simEntry.deps) {
-          const edgeConds = simEntry.depEdgeConditions.get(dep);
+          if (curExtra?.has(dep)) continue;
+          const edgeConds = simEntry.depEdgeConditions.get(dep)?.live;
           for (const fwd of forwardBranches) {
             if (forwardBranchDownEdge(step, fwd, dep, edgeConds)) return true;
           }
         }
       }
-      const curExtra = extraDeps.get(step);
       if (curExtra) {
         for (const [dep, edgeConds] of curExtra) {
           for (const fwd of forwardBranches) {
-            if (forwardBranchDownEdge(step, fwd, dep, edgeConds)) return true;
+            if (forwardBranchDownEdge(step, fwd, dep, edgeConds.live)) {
+              return true;
+            }
           }
         }
       }
@@ -10994,13 +11143,7 @@ function createDependsOnSim(
         deps.add(dep);
         let merged: DepEdgeConds | undefined;
         for (const re of kept) {
-          if (re.conds === null) {
-            merged = mergeDepEdgeConds(merged, undefined).next;
-          } else {
-            for (const c of re.conds) {
-              merged = mergeDepEdgeConds(merged, c ?? undefined).next;
-            }
-          }
+          merged = mergeDepEdgeCondsPair(merged, re.conds);
         }
         depEdgeConditions.set(dep, merged!);
         continue;
@@ -11009,7 +11152,7 @@ function createDependsOnSim(
       deps.add(dep);
       const conds = entry.depEdgeConditions.get(dep);
       if (conds !== undefined) {
-        depEdgeConditions.set(dep, conds === null ? null : [...conds]);
+        depEdgeConditions.set(dep, conds);
       }
     }
     return { deps, depEdgeConditions };
@@ -11535,12 +11678,14 @@ function createDependsOnSim(
     if (!entry) return false;
     addPin(activatedRefDeps, { from: owner, to: dep });
     const hadDep = entry.deps.has(dep);
-    const prevConds = entry.depEdgeConditions.get(dep);
-    const { next: nextConds, changed } = mergeDepEdgeConds(
+    const prevConds = hadDep
+      ? (entry.depEdgeConditions.get(dep) ?? UNGUARDED_DEP_EDGE)
+      : undefined;
+    const { next: nextConds, changed, added } = mergeDepEdgeConds(
       prevConds,
       relativeCond,
     );
-    const edgeChanged = !hadDep || changed;
+    const edgeChanged = !hadDep || added !== undefined;
     if (changed) {
       entry.depEdgeConditions.set(dep, nextConds);
     }
@@ -11728,7 +11873,7 @@ function createDependsOnSim(
     if (hadUncond && entry.hasUnconditionalContext) {
       for (const dep of entry.deps) {
         if (!scope.has(dep)) continue;
-        const edgeConds = entry.depEdgeConditions.get(dep);
+        const edgeConds = entry.depEdgeConditions.get(dep)?.live;
         const forwardUncondEdge = () => {
           if (cfgIf == null) {
             if (applyUnconditional(dep, step)) stepChanged = true;
@@ -11773,7 +11918,7 @@ function createDependsOnSim(
     const branches = splitPropagatedOrBranches(mergedExtra);
     for (const dep of entry.deps) {
       if (!scope.has(dep)) continue;
-      const edgeConds = entry.depEdgeConditions.get(dep);
+      const edgeConds = entry.depEdgeConditions.get(dep)?.live;
       for (const branch of branches) {
         const baseCtx = combineAndConditions(
           propagatableCondition(branch),
@@ -11947,11 +12092,7 @@ function createDependsOnSim(
 function cloneDepEdgeConditions(
   source: Map<Step<string>, DepEdgeConds>,
 ): Map<Step<string>, DepEdgeConds> {
-  const copy = new Map<Step<string>, DepEdgeConds>();
-  for (const [dep, conds] of source) {
-    copy.set(dep, conds === null ? null : [...conds]);
-  }
-  return copy;
+  return new Map(source);
 }
 
 function cloneMembership(source: Membership): Membership {
@@ -11986,7 +12127,7 @@ function cloneGraph(
         depEdgeEntries.set(
           dep,
           list.map((re) => ({
-            conds: re.conds === null ? null : [...re.conds],
+            conds: re.conds,
             roots: new Set(re.roots),
           })),
         );
