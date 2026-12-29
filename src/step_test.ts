@@ -24829,3 +24829,422 @@ Deno.test("restrictNeedToForwarded strips status on over-cap unexpanded ORs when
     }
   }
 });
+
+Deno.test("narrowToUncovered strips edge- and config-supplied status checks from status-bearing contributing candidates", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+  let big: Condition = expr("matrix.a0").equals("1").or(
+    expr("matrix.b0").equals("1"),
+  );
+  for (let i = 1; i < 6; i++) {
+    big = big.and(
+      expr(`matrix.a${i}`).equals("1").or(expr(`matrix.b${i}`).equals("1")),
+    );
+  }
+
+  const assertAcyclic = (prefix: string, items: StepLike[]) => {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E1\n`) &&
+          out.indexOf(`- name: ${prefix}_E1\n`) <
+            out.indexOf(`- name: ${prefix}_GP\n`),
+        true,
+      );
+    }
+  };
+
+  // 1. outgoing edge `m1 -> s` or `curCfg` supplies `failure()` while `m1`
+  //    carries over-cap `big && (z || p || (p && cancelled()))`
+  for (const viaCfg of [false, true]) {
+    const prefix = viaCfg ? "ntu_cfg_ok" : "ntu_edge_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: viaCfg
+        ? x.and(failure).and(dRef.outputs.d.equals("1"))
+        : x.and(dRef.outputs.d.equals("1")),
+      run: "s",
+    });
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const a2 = step({ id: `${prefix}_a2`, name: `${prefix}_A2`, run: "a2" });
+    const gpRef = gp.dependsOn(
+      step.if(z.and(big))(m1.dependsOn(viaCfg ? s : step.if(failure)(s))),
+      step.if(p.and(big))(m1),
+      step.if(p.and(cancelled).and(big))(m1),
+      step.if(k.and(big).and(failure))(e1),
+      step.if(y)(e2),
+    );
+    assertAcyclic(prefix, [
+      step.if(x)(gpRef),
+      step.if(z.and(big))(m1),
+      step.if(p.and(big))(m1),
+      step.if(p.and(cancelled).and(big))(m1),
+      step.if(x.and(z.not()).and(big)).dependsOn(
+        m2.dependsOn(viaCfg ? s : step.if(failure)(s)),
+        step.if(failure)(e2),
+      )(a2),
+      step.if(x.and(k.not()).and(big).and(failure))(e2),
+    ]);
+  }
+
+  // 2. explicit raw direct-status match in contributing still strips status
+  //    when `s` also carries a subsuming non-status context `x && big`
+  {
+    const prefix = "ntu_subsumed_direct_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s2 = step({
+      id: `${prefix}_s2`,
+      name: `${prefix}_S2`,
+      if: dRef.outputs.d.equals("1"),
+      run: "s2",
+    });
+    const s = step({ id: `${prefix}_s`, name: `${prefix}_S`, if: x, run: "s" });
+    const sRef = s.dependsOn(s2);
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const a2 = step({ id: `${prefix}_a2`, name: `${prefix}_A2`, run: "a2" });
+    const gpRef = gp.dependsOn(
+      step.if(z.and(big))(m1.dependsOn(step.if(failure)(sRef))),
+      step.if(p.and(big))(m1),
+      step.if(p.and(cancelled).and(big))(m1),
+      step.if(k.and(big).and(failure))(e1),
+      step.if(y)(e2),
+    );
+    assertAcyclic(prefix, [
+      step.if(x)(gpRef),
+      step.if(x.and(big))(s),
+      step.if(z.and(big))(m1),
+      step.if(p.and(big))(m1),
+      step.if(p.and(cancelled).and(big))(m1),
+      step.if(x.and(z.not()).and(big)).dependsOn(
+        m2.dependsOn(step.if(failure)(sRef)),
+        step.if(failure)(e2),
+      )(a2),
+      step.if(x.and(k.not()).and(big).and(failure))(e2),
+    ]);
+  }
+
+  // 3. extracts only genuine non-status disjuncts from `cand` without
+  //    inventing non-status `p` from status-only `p && cancelled()`
+  {
+    const prefix = "ntu_extract_nonstatus_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: x.and(dRef.outputs.d.equals("1")),
+      run: "s",
+    });
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const a2 = step({ id: `${prefix}_a2`, name: `${prefix}_A2`, run: "a2" });
+    const gpRef = gp.dependsOn(
+      step.if(z.and(big))(m1.dependsOn(step.if(failure)(s))),
+      step.if(r.and(big))(m1),
+      step.if(k.and(big).and(failure))(e1),
+      step.if(y)(e2),
+    );
+    assertAcyclic(prefix, [
+      step.if(x)(gpRef),
+      step.if(z.and(big))(m1),
+      step.if(r.and(big))(m1),
+      step.if(p.and(cancelled).and(big))(m1),
+      step.if(x.and(z.not()).and(big)).dependsOn(
+        m2.dependsOn(step.if(failure)(s)),
+        step.if(failure)(e2),
+      )(a2),
+      step.if(x.and(k.not()).and(big).and(failure))(e2),
+    ]);
+  }
+
+  // 4. cyclic probe: unguarded `m1 -> n` must not strip status from `m1` by
+  //    borrowing `hasUnabsorbedStatusCover` from sibling contributor `m2`
+  {
+    const prefix = "ntu_borrow_others_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, if: x, run: "n" });
+    const nRef = n.dependsOn(step.if(x.and(big))(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const items: StepLike[] = [
+      step.dependsOn(
+        step.if(x.and(big).and(z))(m1),
+        step.if(x.and(big).and(p))(m1),
+        step.if(y)(e1),
+      )(gp),
+      step.if(x.and(big).and(cancelled))(e1),
+      step.if(x.and(big).and(z).and(cancelled)).dependsOn(m1.dependsOn(nRef))(
+        p1,
+      ),
+      step.if(x.and(big).and(z.not())).dependsOn(
+        m2.dependsOn(step.if(cancelled)(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 5. cyclic probes: mixed `curCfg` and subsumed complementary status
+  //    branches in `curCfg` alongside `!a && cancelled()` in contributing
+  for (const withSubsumedComp of [false, true]) {
+    const prefix = withSubsumedComp ? "ntu_cfg_comp_cyc" : "ntu_cfg_mix_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const p3 = step({
+      id: `${prefix}_p3`,
+      name: `${prefix}_P3`,
+      run: "p3",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1"))
+        .and(p3.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const w = step({
+      id: `${prefix}_w`,
+      name: `${prefix}_W`,
+      if: bStep.outputs.b.equals("1"),
+      run: "w",
+    });
+    const nCfg = withSubsumedComp
+      ? a.and(k)
+        .or(a.and(k.not()))
+        .or(a.and(failure))
+        .or(a.and(failure.not()))
+        .or(a.not().and(cancelled))
+      : a.or(a.not().and(cancelled));
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: nCfg,
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(big))(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const items: StepLike[] = [
+      step.dependsOn(
+        step.if(x.and(big).and(z).and(a))(m1),
+        step.if(x.and(big).and(b))(m1),
+        step.if(y)(e1),
+      )(gp),
+      step.if(x.and(big).and(cancelled))(e1),
+      step.if(x.and(big).and(cancelled)).dependsOn(c)(w),
+      step.if(x.and(big).and(z).and(a).and(cancelled)).dependsOn(
+        m1.dependsOn(nRef),
+      )(p1),
+      step.if(x.and(big).and(z).and(a.not())).dependsOn(
+        m1.dependsOn(step.if(a.not().and(cancelled))(nRef)),
+      )(p2),
+      step.if(x.and(big).and(z.not())).dependsOn(
+        m2.dependsOn(step.if(cancelled)(nRef)),
+      )(p3),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});
