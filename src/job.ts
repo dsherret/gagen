@@ -133,6 +133,8 @@ interface DirectContext {
   unwidened?: boolean;
   /** True when minimal-subset root enumeration hit its cap, so `roots` may omit an unsafe conjunctive subset. */
   ambiguous?: boolean;
+  /** True for Phase-2 `StepRef.dependencies` deliveries whose context widens `dep`'s Phase-1 `dependsOn` edges. */
+  widensDep?: boolean;
 }
 
 interface DepEdgeRootEntry {
@@ -167,6 +169,8 @@ interface GraphEntry {
   directContexts?: DirectContext[];
   /** Phase-2 contexts forwarded from already-processed upstream steps, with root attribution. */
   propagatedDirect?: DirectContext[];
+  /** Status-check triggers on globally unconditional steps that still replay `widensDep` `initialDepDeliveries`. */
+  uncondTriggerRoots?: DirectContext[];
   /** Phase-1 `dependsOn` contexts carrying live step sources, with exact sender attribution. */
   phase1StepDepContexts?: Phase1StepDepContext[];
   /**
@@ -360,6 +364,7 @@ function pushDirectContext(
   roots: ReadonlySet<Step<string>>,
   unwidened = false,
   ambiguous = false,
+  widensDep = false,
 ): void {
   if (roots.size === 0) return;
   let normalized: Condition | undefined;
@@ -374,6 +379,7 @@ function pushDirectContext(
     if (existing.cond == null && normalized == null) {
       if (!unwidened) existing.unwidened = undefined;
       if (ambiguous) existing.ambiguous = true;
+      if (widensDep) existing.widensDep = true;
       return;
     }
     if (
@@ -387,12 +393,14 @@ function pushDirectContext(
       );
       if (!unwidened) existing.unwidened = undefined;
       if (ambiguous) existing.ambiguous = true;
+      if (widensDep) existing.widensDep = true;
       return;
     }
   }
   const dc: DirectContext = { cond: normalized, roots: new Set(roots) };
   if (unwidened) dc.unwidened = true;
   if (ambiguous) dc.ambiguous = true;
+  if (widensDep) dc.widensDep = true;
   list.push(dc);
 }
 
@@ -448,6 +456,7 @@ function recordInitialDepDelivery(
   context: ConditionLike | undefined,
   roots: ReadonlySet<Step<string>> | undefined,
   ambiguous = false,
+  widensDep = false,
 ): void {
   if (!roots || roots.size === 0) return;
   if (context != null && isAlwaysFalse(toCondition(context))) return;
@@ -457,7 +466,35 @@ function recordInitialDepDelivery(
     list = [];
     ownerEntry.initialDepDeliveries.set(dep, list);
   }
-  pushDirectContext(list, context, roots, false, ambiguous);
+  pushDirectContext(list, context, roots, false, ambiguous, widensDep);
+}
+
+function recordUncondTriggerRoot(
+  targetEntry: GraphEntry,
+  cond: ConditionLike | undefined,
+  roots: ReadonlySet<Step<string>>,
+  ambiguous = false,
+): void {
+  if (
+    !targetEntry.hasUnconditionalContext ||
+    cond == null ||
+    roots.size === 0
+  ) {
+    return;
+  }
+  const c = toCondition(cond);
+  if (isDeadCondition(c)) return;
+  for (const branch of splitPropagatedOrBranches(c)) {
+    if (!containsStatusCheck(branch) || isDeadCondition(branch)) continue;
+    targetEntry.uncondTriggerRoots ??= [];
+    pushDirectContext(
+      targetEntry.uncondTriggerRoots,
+      branch,
+      roots,
+      false,
+      ambiguous,
+    );
+  }
 }
 
 function recordPhase1StepDepContexts(
@@ -886,6 +923,14 @@ function throwInvalidParallelMember(composite: Step<string>): never {
 interface FlattenHooks {
   onLeafContext?: (step: Step<string>, ctx: ConditionLike | undefined) => void;
   onDepEdge?: (owner: Step<string>, dep: Step<string>) => void;
+  onDepDelivery?: (
+    owner: Step<string>,
+    dep: Step<string>,
+    ctx: ConditionLike | undefined,
+    ancestors?: ReadonlySet<Step<string>>,
+  ) => void;
+  rootAmbiguous?: boolean;
+  widensDep?: boolean;
   shouldSkipWiden?: (
     step: Step<string>,
     ancestors?: ReadonlySet<Step<string>>,
@@ -977,7 +1022,7 @@ function flattenStepLike(
         );
       if (item.dependencies.length > 0 && !skipCompositeDeps) {
         let childAncestors: Set<Step<string>> | undefined;
-        if (hooks?.shouldSkipWiden) {
+        if (hooks?.shouldSkipWiden || hooks?.onDepDelivery) {
           childAncestors = new Set(depAncestors);
           for (const { step: s } of contributed) childAncestors.add(s);
         }
@@ -1063,7 +1108,12 @@ function flattenStepLike(
                     ds,
                     edgeCtx,
                     rootSteps,
+                    hooks?.rootAmbiguous,
+                    hooks?.widensDep,
                   );
+                  if (!hooks?.shouldSkipWiden?.(s, depAncestors)) {
+                    hooks?.onDepDelivery?.(s, ds, edgeCtx, depAncestors);
+                  }
                 }
                 if (!skipEdge && ds !== s && !isAggregateNestedPass) {
                   recordPhase1StepDepContexts(
@@ -1320,7 +1370,7 @@ function flattenStepLike(
         propagatableConfigIf(step),
       );
       let childAncestors: Set<Step<string>> | undefined;
-      if (hooks?.shouldSkipWiden) {
+      if (hooks?.shouldSkipWiden || hooks?.onDepDelivery) {
         childAncestors = new Set(depAncestors);
         childAncestors.add(step);
       }
@@ -1438,12 +1488,16 @@ function flattenDep(
   for (const { step, relativeCond } of contributions) {
     recordDepEdge(ownerEntry, step, relativeCond);
     recordDepEdgeEntry(ownerEntry, step, relativeCond, rootSteps);
+    const deliveryCtx = combineAndConditions(contextCondition, relativeCond);
     recordInitialDepDelivery(
       ownerEntry,
       step,
-      combineAndConditions(contextCondition, relativeCond),
+      deliveryCtx,
       rootSteps,
+      hooks?.rootAmbiguous,
+      hooks?.widensDep,
     );
+    hooks?.onDepDelivery?.(ownerStep, step, deliveryCtx, depAncestors);
     if (step !== ownerStep) {
       if (rootSteps != null && rootSteps.size === 0) {
         if (deferredPhase1Aggs && ownerRef && relativeCond != null) {
@@ -1484,6 +1538,16 @@ function recordDepTreeRootEntries(
   forcedDropped?: ReadonlySet<Step<string>>,
   onlyIfMissing = false,
   phase1SubCollector?: Phase1SubCollector,
+  ambiguous = false,
+  onDelivery?: (
+    owner: Step<string>,
+    dep: Step<string>,
+    ctx: ConditionLike | undefined,
+    ancestorsProcessed: boolean,
+  ) => void,
+  ancestorsProcessed = true,
+  isProcessed?: (step: Step<string>) => boolean,
+  widensDep = false,
 ): FlattenedContribution[] {
   const isSkipped = onlyIfMissing ? isDeadCondition : isContradictoryCondition;
   const recordIfLive = (
@@ -1493,18 +1557,23 @@ function recordDepTreeRootEntries(
     dep: Step<string>,
     relativeCond: ConditionLike | undefined,
     ownerCtx: ConditionLike | undefined,
+    ownerAncestorsProcessed: boolean,
   ) => {
     if (
       ownerEntry.deps.has(dep) &&
       (!onlyIfMissing || !(ownerEntry.depEdgeEntries?.get(dep)?.length))
     ) {
       recordDepEdgeEntry(ownerEntry, dep, relativeCond, roots);
+      const deliveryCtx = combineAndConditions(ownerCtx, relativeCond);
       recordInitialDepDelivery(
         ownerEntry,
         dep,
-        combineAndConditions(ownerCtx, relativeCond),
+        deliveryCtx,
         roots,
+        ambiguous,
+        widensDep,
       );
+      onDelivery?.(ownerStep, dep, deliveryCtx, ownerAncestorsProcessed);
       if (phase1SubCollector && dep !== ownerStep) {
         recordPhase1StepDepContexts(
           graph.get(dep)!,
@@ -1540,6 +1609,11 @@ function recordDepTreeRootEntries(
             forcedDropped,
             onlyIfMissing,
             phase1SubCollector,
+            ambiguous,
+            onDelivery,
+            ancestorsProcessed,
+            isProcessed,
+            widensDep,
           ),
         );
       }
@@ -1578,6 +1652,8 @@ function recordDepTreeRootEntries(
                 combineAndConditions(sDepCtx, relativeCond),
               )
             );
+          const allSiblingsProcessed = ancestorsProcessed &&
+            siblingDeps.every(({ step: s }) => isProcessed?.(s) ?? false);
           for (const dep of item.dependencies) {
             const depContribs = recordDepTreeRootEntries(
               dep,
@@ -1588,6 +1664,11 @@ function recordDepTreeRootEntries(
               forcedDropped,
               onlyIfMissing,
               phase1SubCollector,
+              ambiguous,
+              onDelivery,
+              allSiblingsProcessed,
+              isProcessed,
+              widensDep,
             );
             for (const { step: s, sDepCtx } of siblingDeps) {
               const sEntry = graph.get(s);
@@ -1613,7 +1694,10 @@ function recordDepTreeRootEntries(
                       ds,
                       edgeCtx,
                       roots,
+                      ambiguous,
+                      widensDep,
                     );
+                    onDelivery?.(s, ds, edgeCtx, ancestorsProcessed);
                     if (phase1SubCollector && ds !== s) {
                       recordPhase1StepDepContexts(
                         graph.get(ds)!,
@@ -1658,6 +1742,8 @@ function recordDepTreeRootEntries(
         propagatableConfigIf(item.step),
       );
       if (!isSkipped(depCtx)) {
+        const nextAncestorsProcessed = ancestorsProcessed &&
+          (isProcessed?.(item.step) ?? false);
         for (const dep of item.dependencies) {
           const depContribs = recordDepTreeRootEntries(
             dep,
@@ -1668,6 +1754,11 @@ function recordDepTreeRootEntries(
             forcedDropped,
             onlyIfMissing,
             phase1SubCollector,
+            ambiguous,
+            onDelivery,
+            nextAncestorsProcessed,
+            isProcessed,
+            widensDep,
           );
           for (const { step: ds, relativeCond } of depContribs) {
             recordIfLive(
@@ -1677,6 +1768,7 @@ function recordDepTreeRootEntries(
               ds,
               relativeCond,
               depCtx,
+              ancestorsProcessed,
             );
           }
         }
@@ -1697,6 +1789,11 @@ function recordDepTreeRootEntries(
           forcedDropped,
           onlyIfMissing,
           phase1SubCollector,
+          ambiguous,
+          onDelivery,
+          ancestorsProcessed,
+          isProcessed,
+          widensDep,
         ),
       );
     }
@@ -2338,6 +2435,37 @@ function runConditionSourceDeps(
     );
   };
 
+  // propagate direct/propagatedDirect only across a processed -> unprocessed
+  // frontier (where every ancestor on the path is already processed), so
+  // excluding an unprocessed owner in `directSeed` still blocks its
+  // `initialDepDeliveries` subtree
+  const recordFrontierDelivery = (
+    owner: Step<string>,
+    dep: Step<string>,
+    ctx: ConditionLike | undefined,
+    roots: ReadonlySet<Step<string>>,
+    ambiguous: boolean,
+    ancestorsProcessed: boolean,
+  ) => {
+    if (!ancestorsProcessed || !processed.has(owner) || processed.has(dep)) {
+      return;
+    }
+    const depEntry = graph.get(dep);
+    if (!depEntry) return;
+    if (ctx == null) {
+      applyDirectContext(depEntry, undefined, roots, ambiguous);
+      recordPropagatedDirect(dep, undefined, roots, false, ambiguous);
+      return;
+    }
+    const c = toCondition(ctx);
+    if (isDeadCondition(c)) return;
+    recordUncondTriggerRoot(depEntry, c, roots, ambiguous);
+    for (const branch of splitPropagatedOrBranches(c)) {
+      applyDirectContext(depEntry, branch, roots, ambiguous);
+      recordPropagatedDirect(dep, branch, roots, false, ambiguous);
+    }
+  };
+
   const decrementUpstream = (target: Step<string>) => {
     const next = upstreamCount.get(target)! - 1;
     upstreamCount.set(target, next);
@@ -2761,6 +2889,14 @@ function runConditionSourceDeps(
 
               if (source instanceof StepRef) {
                 const srcEntry = graph.get(srcStep)!;
+                if (source.dependencies.length > 0) {
+                  recordUncondTriggerRoot(
+                    srcEntry,
+                    targetCtx,
+                    allRoots,
+                    isAmbiguous,
+                  );
+                }
                 const refDepCtx = combineAndConditions(
                   propagatableCondition(targetCtx),
                   propagatableConfigIf(srcStep),
@@ -2771,27 +2907,33 @@ function runConditionSourceDeps(
                 };
                 const stepFlattenHooks: FlattenHooks = {
                   ...flattenHooks,
+                  rootAmbiguous: isAmbiguous,
+                  widensDep: true,
                   onLeafContext: (leaf, ctx) => {
                     flattenHooks.onLeafContext?.(leaf, ctx);
-                    if (ctx != null) {
-                      for (
-                        const branch of splitPropagatedOrBranches(
-                          toCondition(ctx),
-                        )
-                      ) {
-                        recordPropagatedDirect(
-                          leaf,
-                          branch,
-                          allRoots,
-                          false,
-                          isAmbiguous,
-                        );
-                      }
-                    }
                     if (!processed.has(leaf)) {
                       adj.add(leaf);
                       recordWidened(step, leaf);
                     }
+                  },
+                  onDepDelivery: (owner, dep, ctx, ancestors) => {
+                    let ancestorsProcessed = true;
+                    if (ancestors) {
+                      for (const anc of ancestors) {
+                        if (!processed.has(anc)) {
+                          ancestorsProcessed = false;
+                          break;
+                        }
+                      }
+                    }
+                    recordFrontierDelivery(
+                      owner,
+                      dep,
+                      ctx,
+                      allRoots,
+                      isAmbiguous,
+                      ancestorsProcessed,
+                    );
                   },
                   onDepEdge: (owner, dep) => {
                     recordActivatedRefDep(owner, dep, cause);
@@ -2880,11 +3022,35 @@ function runConditionSourceDeps(
                 if (
                   source instanceof StepRef && source.dependencies.length > 0
                 ) {
+                  recordUncondTriggerRoot(
+                    srcEntry,
+                    subTargetCtx,
+                    sub.roots,
+                    sub.ambiguous,
+                  );
                   const subRefDepCtx = combineAndConditions(
                     propagatableCondition(subTargetCtx),
                     propagatableConfigIf(srcStep),
                   );
                   if (!isContradictoryCondition(subRefDepCtx)) {
+                    const isStepProcessed = (s: Step<string>) =>
+                      processed.has(s);
+                    const onSubDelivery = (
+                      owner: Step<string>,
+                      dep: Step<string>,
+                      ctx: ConditionLike | undefined,
+                      ancestorsProcessed: boolean,
+                    ) => {
+                      recordFrontierDelivery(
+                        owner,
+                        dep,
+                        ctx,
+                        sub.roots,
+                        sub.ambiguous,
+                        ancestorsProcessed,
+                      );
+                    };
+                    const srcProcessed = processed.has(srcStep);
                     for (const dep of source.dependencies) {
                       const depContribs = recordDepTreeRootEntries(
                         dep,
@@ -2893,6 +3059,13 @@ function runConditionSourceDeps(
                         sub.roots,
                         graph,
                         forcedDropped,
+                        false,
+                        undefined,
+                        sub.ambiguous,
+                        onSubDelivery,
+                        srcProcessed,
+                        isStepProcessed,
+                        true,
                       );
                       for (const { step: ds, relativeCond } of depContribs) {
                         if (srcEntry.deps.has(ds)) {
@@ -2902,13 +3075,19 @@ function runConditionSourceDeps(
                             relativeCond,
                             sub.roots,
                           );
+                          const deliveryCtx = combineAndConditions(
+                            subRefDepCtx,
+                            relativeCond,
+                          );
                           recordInitialDepDelivery(
                             srcEntry,
                             ds,
-                            combineAndConditions(subRefDepCtx, relativeCond),
+                            deliveryCtx,
                             sub.roots,
                             sub.ambiguous,
+                            true,
                           );
+                          onSubDelivery(srcStep, ds, deliveryCtx, srcProcessed);
                         }
                       }
                     }
@@ -2985,12 +3164,43 @@ function runConditionSourceDeps(
               const deliveries = entry.initialDepDeliveries.get(dep);
               if (!deliveries) continue;
               for (const dc of deliveries) {
+                const dcAmbiguous = Boolean(dc.ambiguous);
                 applyDirectContext(
                   depEntry,
                   dc.cond,
                   dc.roots,
-                  Boolean(dc.ambiguous),
+                  dcAmbiguous,
                 );
+                if (dc.widensDep) {
+                  recordUncondTriggerRoot(
+                    depEntry,
+                    dc.cond,
+                    dc.roots,
+                    dcAmbiguous,
+                  );
+                  if (dc.cond == null) {
+                    recordPropagatedDirect(
+                      dep,
+                      undefined,
+                      dc.roots,
+                      false,
+                      dcAmbiguous,
+                    );
+                  } else {
+                    const c = toCondition(dc.cond);
+                    if (!isDeadCondition(c)) {
+                      for (const branch of splitPropagatedOrBranches(c)) {
+                        recordPropagatedDirect(
+                          dep,
+                          branch,
+                          dc.roots,
+                          false,
+                          dcAmbiguous,
+                        );
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -5074,10 +5284,16 @@ function isPreservedEdgeAcyclicallyAbsorbed(
   };
 
   const collectRootsOf = (step: Step<string>, out: Set<Step<string>>) => {
-    const dcs = graph.get(step)?.directContexts;
-    if (!dcs) return;
-    for (const dc of dcs) {
-      for (const r of dc.roots) out.add(r);
+    const entry = graph.get(step);
+    if (entry?.directContexts) {
+      for (const dc of entry.directContexts) {
+        for (const r of dc.roots) out.add(r);
+      }
+    }
+    if (entry?.uncondTriggerRoots) {
+      for (const dc of entry.uncondTriggerRoots) {
+        for (const r of dc.roots) out.add(r);
+      }
     }
   };
 
@@ -5575,6 +5791,15 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                 }
                 if (uEntry.propagatedDirect) {
                   for (const dc of uEntry.propagatedDirect) {
+                    addCandidateRoots(
+                      dc.roots,
+                      Boolean(dc.ambiguous),
+                      fromStopNodes,
+                    );
+                  }
+                }
+                if (uEntry.uncondTriggerRoots) {
+                  for (const dc of uEntry.uncondTriggerRoots) {
                     addCandidateRoots(
                       dc.roots,
                       Boolean(dc.ambiguous),
@@ -8962,20 +9187,33 @@ function createDependsOnSim(
     for (const step of scope) {
       if (step === directSeed.keepFrom || excludedSteps?.has(step)) continue;
       const entry = graph.get(step);
-      if (!entry?.directContexts) continue;
-      for (const dc of entry.directContexts) {
-        if (!rootsAllowed(dc.roots, step)) continue;
-        if (directSeed.skipDirectBranch && dc.cond != null) {
-          let seededAny = false;
-          for (
-            const branch of splitPropagatedOrBranches(toCondition(dc.cond))
-          ) {
-            if (directSeed.skipDirectBranch(step, branch)) continue;
-            if (addSeedContext(step, branch)) seededAny = true;
+      if (entry?.directContexts) {
+        for (const dc of entry.directContexts) {
+          if (!rootsAllowed(dc.roots, step)) continue;
+          if (directSeed.skipDirectBranch && dc.cond != null) {
+            let seededAny = false;
+            for (
+              const branch of splitPropagatedOrBranches(toCondition(dc.cond))
+            ) {
+              if (directSeed.skipDirectBranch(step, branch)) continue;
+              if (addSeedContext(step, branch)) seededAny = true;
+            }
+            if (seededAny) enqueueDelivery(step, dc.roots);
+          } else if (addSeedContext(step, dc.cond)) {
+            enqueueDelivery(step, dc.roots);
           }
-          if (seededAny) enqueueDelivery(step, dc.roots);
-        } else if (addSeedContext(step, dc.cond)) {
-          enqueueDelivery(step, dc.roots);
+        }
+      }
+      if (entry?.uncondTriggerRoots) {
+        for (const dc of entry.uncondTriggerRoots) {
+          if (!rootsAllowed(dc.roots, step) || dc.cond == null) continue;
+          const hasLiveTrigger = splitPropagatedOrBranches(toCondition(dc.cond))
+            .some(
+              (b) =>
+                !isDeadCondition(b) &&
+                !(directSeed.skipDirectBranch?.(step, b) ?? false),
+            );
+          if (hasLiveTrigger) enqueueDelivery(step, dc.roots);
         }
       }
     }
@@ -9000,6 +9238,9 @@ function createDependsOnSim(
       for (const [dep, deliveries] of ownerEntry.initialDepDeliveries) {
         if (!scope.has(dep)) continue;
         if (dep !== directSeed.keepFrom && excludedSteps?.has(dep)) continue;
+        const depIsGlobalUncond = Boolean(
+          graph.get(dep)?.hasUnconditionalContext,
+        );
         for (const dc of deliveries) {
           if (!rootsAllowed(dc.roots, dep)) continue;
           if (
@@ -9008,7 +9249,66 @@ function createDependsOnSim(
           ) {
             continue;
           }
-          if (addSeedContext(dep, dc.cond, owner)) {
+          const wasUncond = Boolean(
+            simEntries.get(dep)?.hasUnconditionalContext,
+          );
+          const allowUnwidenedDep = Boolean(
+            onlyRoots ||
+              (directSeed.restrictSteps?.has(dep) &&
+                directSeed.restrictStepsOnlyRoots),
+          );
+          const canWiden = Boolean(
+            dc.widensDep &&
+              dep !== directSeed.keepFrom &&
+              !excludedSteps?.has(dep) &&
+              !wasUncond &&
+              (!depIsGlobalUncond || allowUnwidenedDep),
+          );
+          if (dc.cond == null) {
+            if (addSeedContext(dep, undefined, owner)) {
+              enqueueDelivery(dep, dc.roots);
+              if (canWiden) {
+                allPropagated.delete(dep);
+                unconditionalDirty.add(dep);
+                dirty.add(dep);
+              }
+            }
+            continue;
+          }
+          const c = toCondition(dc.cond);
+          if (isDeadCondition(c)) continue;
+          const rawBranches = splitPropagatedOrBranches(c).filter(
+            (b) =>
+              !isDeadCondition(b) &&
+              !(dep !== directSeed.keepFrom &&
+                (directSeed.skipDirectBranch?.(dep, b) ?? false)),
+          );
+          if (rawBranches.length === 0) continue;
+          let seededAny = false;
+          let hasUncondStatusTrigger = false;
+          let prop = canWiden ? allPropagated.get(dep) : undefined;
+          for (const branch of rawBranches) {
+            if (addSeedContext(dep, branch, owner)) {
+              seededAny = true;
+              if (
+                canWiden && (!depIsGlobalUncond || !containsStatusCheck(branch))
+              ) {
+                if (!prop) {
+                  prop = [];
+                  allPropagated.set(dep, prop);
+                }
+                prop.push(branch);
+                dirty.add(dep);
+              }
+            } else if (
+              dc.widensDep &&
+              depIsGlobalUncond &&
+              containsStatusCheck(branch)
+            ) {
+              hasUncondStatusTrigger = true;
+            }
+          }
+          if (seededAny || hasUncondStatusTrigger) {
             enqueueDelivery(dep, dc.roots);
           }
         }
@@ -9676,6 +9976,7 @@ function cloneGraph(
               roots: new Set(dc.roots),
             };
             if (dc.ambiguous) cloned.ambiguous = true;
+            if (dc.widensDep) cloned.widensDep = true;
             return cloned;
           }),
         );
@@ -9706,6 +10007,16 @@ function cloneGraph(
             roots: new Set(dc.roots),
           };
           if (dc.unwidened) cloned.unwidened = true;
+          if (dc.ambiguous) cloned.ambiguous = true;
+          return cloned;
+        })
+        : undefined,
+      uncondTriggerRoots: entry.uncondTriggerRoots
+        ? entry.uncondTriggerRoots.map((dc) => {
+          const cloned: DirectContext = {
+            cond: dc.cond,
+            roots: new Set(dc.roots),
+          };
           if (dc.ambiguous) cloned.ambiguous = true;
           return cloned;
         })
