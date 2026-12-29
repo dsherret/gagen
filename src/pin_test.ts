@@ -1,6 +1,7 @@
 import process from "node:process";
 import fs from "node:fs";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { parse } from "@std/yaml/parse";
 import { stringify } from "@std/yaml/stringify";
@@ -1007,6 +1008,48 @@ step({ uses: 'owner/repo/packages/@scope/action@v2' });`,
   ]);
 });
 
+Deno.test("pullVersionsInSource leaves explicit commit hashes alone", () => {
+  const yaml = `jobs:
+  build:
+    steps:
+      - uses: actions/checkout@${HASH} # v6
+      - uses: actions/checkout@${OTHER_HASH}
+      - uses: owner/repo/packages/@scope/action@${HASH} # v2
+      - uses: owner/repo/packages/@scope/action@${OTHER_HASH}
+`;
+  const { versions, conflicts } = collectActionVersions([yaml]);
+  assertEquals(conflicts.size, 0);
+  assertEquals(
+    versions,
+    new Map([
+      ["actions/checkout", "v6"],
+      ["owner/repo/packages/@scope/action", "v2"],
+    ]),
+  );
+  const source = `const steps = [
+  step({ uses: "actions/checkout@v5" }),
+  step({ uses: "actions/checkout@${OTHER_HASH}" }),
+  step({ uses: 'actions/checkout@${OTHER_HASH}' }),
+  step({ uses: "owner/repo/packages/@scope/action@v1" }),
+  step({ uses: "owner/repo/packages/@scope/action@${OTHER_HASH}" }),
+];`;
+  const { content, changes } = pullVersionsInSource(source, versions);
+  assertEquals(
+    content,
+    `const steps = [
+  step({ uses: "actions/checkout@v6" }),
+  step({ uses: "actions/checkout@${OTHER_HASH}" }),
+  step({ uses: 'actions/checkout@${OTHER_HASH}' }),
+  step({ uses: "owner/repo/packages/@scope/action@v2" }),
+  step({ uses: "owner/repo/packages/@scope/action@${OTHER_HASH}" }),
+];`,
+  );
+  assertEquals(changes, [
+    { action: "actions/checkout", from: "v5", to: "v6" },
+    { action: "owner/repo/packages/@scope/action", from: "v1", to: "v2" },
+  ]);
+});
+
 Deno.test("pullVersionsInSource leaves module specifiers alone", () => {
   const source = `import { step } from "jsr:@david/gagen@0.1.0";
 const url = "https://github.com/actions/checkout@v6";`;
@@ -1163,20 +1206,73 @@ Deno.test("writeOrLint leaves explicit commit hashes uncommented across runs and
     );
     assertEquals(shaLint.exitCode, undefined);
 
-    // end-to-end `--pull-versions` check in a repo directory
-    const scriptContent =
-      `const s = { uses: "actions/checkout@${HASH}" };\nexport default s;\n`;
+    // end-to-end `--pull-versions` -> `--lint` round-trip in a repo directory
+    // where another workflow pins the same action by tag
+    const explicitScript =
+      `export default { uses: "actions/checkout@${HASH}" };\n`;
+    const releaseScript =
+      `export default { uses: "actions/checkout@${OTHER_HASH}" };\n`;
+    const ciScriptContent =
+      `const s = { uses: "actions/checkout@v5" };\nexport default s;\n`;
     const repoDir = createTempDir({
-      ".github/workflows/ci.yml": rewritten,
-      ".github/workflows/ci.ts": scriptContent,
+      ".github/workflows/ci.ts": ciScriptContent,
+      ".github/workflows/explicit.yml": rewritten,
+      ".github/workflows/explicit.mjs": explicitScript,
+      ".github/workflows/release.mjs": releaseScript,
     });
     try {
+      lockfileWorkflow("actions/checkout@v6").writeOrLint({
+        filePath: pathToFileURL(join(repoDir, ".github/workflows/ci.yml")),
+        pinDeps: { resolve: () => HASH },
+      });
+      const releaseYml = pathToFileURL(
+        join(repoDir, ".github/workflows/release.yml"),
+      );
+      lockfileWorkflow(`actions/checkout@${OTHER_HASH}`).writeOrLint({
+        filePath: releaseYml,
+        pinDeps: { resolve: failingResolver() },
+      });
       const { exitCode } = await runCliIn(repoDir, ["--pull-versions"]);
       assertEquals(exitCode, undefined);
       assertEquals(
         fs.readFileSync(join(repoDir, ".github/workflows/ci.ts"), "utf8"),
-        scriptContent,
+        `const s = { uses: "actions/checkout@v6" };\nexport default s;\n`,
       );
+      assertEquals(
+        fs.readFileSync(
+          join(repoDir, ".github/workflows/explicit.mjs"),
+          "utf8",
+        ),
+        explicitScript,
+      );
+      assertEquals(
+        fs.readFileSync(join(repoDir, ".github/workflows/release.mjs"), "utf8"),
+        releaseScript,
+      );
+      const pulledExplicit = await import(
+        pathToFileURL(join(repoDir, ".github/workflows/explicit.mjs")).href
+      );
+      const explicitLint = await captureRun(
+        ["--lint"],
+        () =>
+          lockfileWorkflow(pulledExplicit.default.uses).writeOrLint({
+            filePath: pathToFileURL(
+              join(repoDir, ".github/workflows/explicit.yml"),
+            ),
+          }),
+      );
+      assertEquals(explicitLint.exitCode, undefined);
+      const pulledRelease = await import(
+        pathToFileURL(join(repoDir, ".github/workflows/release.mjs")).href
+      );
+      const releaseLint = await captureRun(
+        ["--lint"],
+        () =>
+          lockfileWorkflow(pulledRelease.default.uses).writeOrLint({
+            filePath: releaseYml,
+          }),
+      );
+      assertEquals(releaseLint.exitCode, undefined);
     } finally {
       Deno.removeSync(repoDir, { recursive: true });
     }
