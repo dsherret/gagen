@@ -203,10 +203,7 @@ export function pinYamlContent(
   const content = rewriteUsesLines(yamlStr, (usesValue, parsed, rest) => {
     const actionPath = usesValue.substring(0, usesValue.lastIndexOf("@"));
     if (isCommitHash(parsed.ref)) {
-      // already pinned — recover the original ref from an inline comment
-      // or, failing that, from the legacy footer entries in the cache
-      const originalRef = parsePinComment(rest) ??
-        findCachedRef(parsed, cache);
+      const originalRef = parsePinComment(rest);
       if (!originalRef) return undefined;
 
       const original = `${actionPath}@${originalRef}`;
@@ -921,26 +918,6 @@ function parsePinComment(rest: string): string | undefined {
   }
   if (refEnd === refStart) return undefined;
   return rest.substring(refStart, refEnd);
-}
-
-/** Gets the ref a cached pin recorded for an action already pinned to a hash. */
-function findCachedRef(
-  parsed: { owner: string; repo: string; path: string; ref: string },
-  cache: readonly PinEntry[] | undefined,
-): string | undefined {
-  for (const entry of cache ?? []) {
-    const cached = parseActionUses(entry.original);
-    if (
-      cached &&
-      cached.owner === parsed.owner &&
-      cached.repo === parsed.repo &&
-      cached.path === parsed.path &&
-      entry.pinned === parsed.ref
-    ) {
-      return cached.ref;
-    }
-  }
-  return undefined;
 }
 
 type QuoteStyle = "" | "'" | '"';

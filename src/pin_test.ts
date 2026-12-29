@@ -401,10 +401,12 @@ Deno.test("pinYamlContent ignores a stale cache entry for another ref", () => {
 });
 
 Deno.test("pinYamlContent leaves an unresolvable pinned hash untouched", () => {
-  // no inline comment and no cache entry, so the original ref is unknown
+  // no inline comment, so an explicit commit hash stays uncommented even with a
+  // matching cache entry for the same commit
   const original =
     `jobs:\n  build:\n    steps:\n      - uses: actions/checkout@${HASH}\n`;
-  const { content, pins } = pinYamlContent(original, failingResolver());
+  const cache: PinEntry[] = [{ original: "actions/checkout@v6", pinned: HASH }];
+  const { content, pins } = pinYamlContent(original, failingResolver(), cache);
   assertEquals(content, original);
   assertEquals(pins, []);
 });
@@ -1102,6 +1104,82 @@ Deno.test("writeOrLint --lint fails when the generated file is out of date", asy
     );
     assertEquals(exitCode, 1);
     assertStringIncludes(output, "is out of date");
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});
+
+Deno.test("writeOrLint leaves explicit commit hashes uncommented across runs and --pull-versions", async () => {
+  const { dir, filePath } = tempFilePath();
+  try {
+    // 1. idempotent when a tag and an explicit commit hash share a commit
+    const mixed = workflow({
+      name: "ci",
+      on: {},
+      jobs: [{
+        id: "build",
+        runsOn: "ubuntu-latest",
+        steps: [
+          step({ uses: "actions/checkout@v6" }),
+          step({ uses: `actions/checkout@${HASH}` }),
+        ],
+      }],
+    });
+    mixed.writeOrLint({ filePath, pinDeps: { resolve: () => HASH } });
+    const first = fs.readFileSync(filePath, "utf8");
+    mixed.writeOrLint({ filePath, pinDeps: { resolve: failingResolver() } });
+    const second = fs.readFileSync(filePath, "utf8");
+    assertEquals(second, first);
+    assertStringIncludes(
+      second,
+      `      - uses: actions/checkout@${HASH} # v6\n      - uses: actions/checkout@${HASH}\n`,
+    );
+    const mixedLint = await captureRun(
+      ["--lint"],
+      () => mixed.writeOrLint({ filePath }),
+    );
+    assertEquals(mixedLint.exitCode, undefined);
+
+    // 2. switching from `@v6` to explicit `@<HASH>` drops the stale `# v6`
+    //    comment so `--pull-versions` leaves the explicit SHA intact
+    const tagged = lockfileWorkflow("actions/checkout@v6");
+    const explicitSha = lockfileWorkflow(`actions/checkout@${HASH}`);
+    tagged.writeOrLint({ filePath, pinDeps: { resolve: () => HASH } });
+    assertStringIncludes(
+      fs.readFileSync(filePath, "utf8"),
+      `uses: actions/checkout@${HASH} # v6\n`,
+    );
+    explicitSha.writeOrLint({
+      filePath,
+      pinDeps: { resolve: failingResolver() },
+    });
+    const rewritten = fs.readFileSync(filePath, "utf8");
+    assertEquals(rewritten.includes("# v6"), false);
+    assertStringIncludes(rewritten, `uses: actions/checkout@${HASH}\n`);
+    assertEquals(collectActionVersions([rewritten]).versions.size, 0);
+    const shaLint = await captureRun(
+      ["--lint"],
+      () => explicitSha.writeOrLint({ filePath }),
+    );
+    assertEquals(shaLint.exitCode, undefined);
+
+    // end-to-end `--pull-versions` check in a repo directory
+    const scriptContent =
+      `const s = { uses: "actions/checkout@${HASH}" };\nexport default s;\n`;
+    const repoDir = createTempDir({
+      ".github/workflows/ci.yml": rewritten,
+      ".github/workflows/ci.ts": scriptContent,
+    });
+    try {
+      const { exitCode } = await runCliIn(repoDir, ["--pull-versions"]);
+      assertEquals(exitCode, undefined);
+      assertEquals(
+        fs.readFileSync(join(repoDir, ".github/workflows/ci.ts"), "utf8"),
+        scriptContent,
+      );
+    } finally {
+      Deno.removeSync(repoDir, { recursive: true });
+    }
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }
