@@ -13,7 +13,7 @@ import {
   StepRef,
   workflow,
 } from "./mod.ts";
-import { fromJSON } from "./expression.ts";
+import { type Condition, fromJSON } from "./expression.ts";
 import { matrixDefOf } from "./matrix.ts";
 import { crossJobDepsOf, resetStepCounter, toCondition } from "./step.ts";
 
@@ -18193,5 +18193,403 @@ Deno.test("runAbsorptionPass re-runs Phase B OR-cover after Phase B and Phase C 
         true,
       );
     }
+  }
+});
+
+Deno.test("coversCondition preserves wrapper-only sources when checking status-check subsumption", () => {
+  setup();
+  const js = step({
+    id: "cw_js",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const jSrc = job("cw_j_src", {
+    runsOn: "ubuntu-latest",
+    steps: [js],
+    outputs: { ok: js.outputs.ok },
+  });
+  const wrapWithJob = (cond: Condition) => {
+    const rawNot = new ExpressionValue(cond.toExpression(), jSrc).not();
+    return cond.not().and(rawNot).not();
+  };
+
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const cExpr = expr("matrix.c").equals("1");
+  const dExpr = expr("matrix.d").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const failure = conditions.status.failure();
+
+  const buildDiamond = (
+    extraArms: (
+      stepA: Step<string>,
+      stepE: Step<string>,
+    ) => StepLike[],
+    extraMain: (
+      stepA: Step<string>,
+      stepC: Step<string>,
+      stepE: Step<string>,
+    ) => StepLike[] = (stepA, stepC, stepE) => [
+      step.if(a.and(failure)).dependsOn(stepC, stepE)(stepA),
+    ],
+  ) => {
+    const stepA = step({ id: "cw_a", name: "CW_A", run: "a", outputs: ["a"] });
+    const stepB = step({
+      id: "cw_b",
+      name: "CW_B",
+      if: stepA.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const stepD = step({ id: "cw_d", name: "CW_D", run: "d", outputs: ["d"] });
+    const dRef = step.if(stepB.outputs.b.equals("1"))(stepD);
+    const stepC = step({
+      id: "cw_c",
+      name: "CW_C",
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const stepE = step({
+      id: "cw_e",
+      name: "CW_E",
+      if: stepD.outputs.d.equals("1"),
+      run: "e",
+      outputs: ["e"],
+    });
+    const items: StepLike[] = [
+      ...extraMain(stepA, stepC, stepE),
+      ...extraArms(stepA, stepE),
+    ];
+    return workflow({
+      name: "CI",
+      on: ["push"],
+      jobs: [
+        jSrc,
+        job("main", { runsOn: "ubuntu-latest", steps: items }),
+      ],
+    }).toYamlString();
+  };
+
+  // 1. &&-level wrapper on status branch (`(a && failure() && b)[wrapper jSrc]`)
+  {
+    const andWrapper = wrapWithJob(a.and(failure).and(b));
+    const out = buildDiamond((stepA, stepE) => [
+      step.if(a).dependsOn(stepE)(stepA),
+      step.if(andWrapper).dependsOn(stepE)(stepA),
+    ]);
+    assertStringIncludes(out, "needs:\n      - cw_j_src");
+    assertEquals(out.includes("- name: CW_B\n"), false);
+  }
+
+  // 2. nested ||-level wrapper on status branch (`a && failure() && (b || c)[wrapper jSrc]`)
+  {
+    const orWrapper = wrapWithJob(b.or(cExpr));
+    const out = buildDiamond((stepA, stepE) => [
+      step.if(a).dependsOn(stepE)(stepA),
+      step.if(a.and(failure).and(orWrapper)).dependsOn(stepE)(stepA),
+    ]);
+    assertStringIncludes(out, "needs:\n      - cw_j_src");
+    assertEquals(out.includes("- name: CW_B\n"), false);
+  }
+
+  // 3. distributeStatusDisjuncts:
+  //    3a. wrapper-free status disjunct carrying a nested &&-wrapper branch
+  //    3b. ||-wrapped status disjunct
+  {
+    const bdWrap = wrapWithJob(b.and(dExpr));
+    const out1 = buildDiamond((stepA, stepE) => [
+      step.if(a).dependsOn(stepE)(stepA),
+      step.if(a.and(cExpr.and(failure).or(bdWrap))).dependsOn(stepE)(stepA),
+    ]);
+    assertStringIncludes(out1, "needs:\n      - cw_j_src");
+    assertEquals(out1.includes("- name: CW_B\n"), false);
+
+    const statusOrWrapper = wrapWithJob(b.or(cExpr.and(failure)));
+    const out2 = buildDiamond((stepA, stepE) => [
+      step.if(a).dependsOn(stepE)(stepA),
+      step.if(a.and(statusOrWrapper)).dependsOn(stepE)(stepA),
+    ]);
+    assertStringIncludes(out2, "needs:\n      - cw_j_src");
+    assertEquals(out2.includes("- name: CW_B\n"), false);
+  }
+
+  // 4. top-level ||-wrapper containing status branch (`(d || (a && failure() && b))[wrapper jSrc]`)
+  {
+    const topOrWrapper = wrapWithJob(dExpr.or(a.and(failure).and(b)));
+    const out = buildDiamond((stepA, stepE) => [
+      step.if(a).dependsOn(stepE)(stepA),
+      step.if(topOrWrapper).dependsOn(stepE)(stepA),
+    ]);
+    assertStringIncludes(out, "needs:\n      - cw_j_src");
+    assertEquals(out.includes("- name: CW_B\n"), false);
+  }
+
+  // 5. Phase C only runs on pre-distribution / pre-expansion branches:
+  //    5a. `x && (a || b) && failure() && d` survives alongside `x && (a || b || c)[||-w]`
+  //    5b. `x && y && (a || (b && failure()))` survives alongside `x && (a || b || c)[||-w]`
+  //    (extra `z` branch prevents Step 8 factoring / top-level `||`-wrapper hoisting)
+  {
+    const abcWrap = wrapWithJob(a.or(b).or(cExpr));
+    const out5a = buildDiamond(
+      (stepA, stepE) => [
+        step.if(x.and(abcWrap)).dependsOn(stepE)(stepA),
+        step.if(x.and(a.or(b)).and(failure).and(dExpr)).dependsOn(stepE)(stepA),
+        step.if(z).dependsOn(stepE)(stepA),
+      ],
+      (stepA, stepC, stepE) => [
+        step.if(x.and(a).and(failure)).dependsOn(stepC, stepE)(stepA),
+      ],
+    );
+    assertStringIncludes(out5a, "needs:\n      - cw_j_src");
+    assertEquals(out5a.includes("- name: CW_B\n"), false);
+
+    const out5b = buildDiamond(
+      (stepA, stepE) => [
+        step.if(x.and(abcWrap)).dependsOn(stepE)(stepA),
+        step.if(x.and(y).and(a.or(b.and(failure)))).dependsOn(stepE)(stepA),
+        step.if(z).dependsOn(stepE)(stepA),
+      ],
+      (stepA, stepC, stepE) => [
+        step.if(x.and(a).and(failure)).dependsOn(stepC, stepE)(stepA),
+      ],
+    );
+    assertStringIncludes(out5b, "needs:\n      - cw_j_src");
+    assertEquals(out5b.includes("- name: CW_B\n"), false);
+  }
+
+  // 6. multi-contributor collectAbsorptionNonStatus:
+  //    6a. non-status &&-wrappers (`(q && p)[&&-w]`, `(q && !p)[&&-w]`) and
+  //        order-independent duplicate merge (`q && p` before `(q && p)[&&-w]`)
+  //        do not falsely resolve `q` and subsume `q && failure()`
+  //    6b. trySubsumedResolve preserves `||`-wrappers on `conj` (`p` +
+  //        `(q || u)[||-w] && !p` -> `(q || u)[||-w]` does not flatten to `q`
+  //        and subsume `(q || z) && failure()` alongside `z`)
+  //    6c. unwrapped counterparts genuinely resolve and throw Cycle
+  {
+    const q = expr("matrix.q").equals("1");
+    const u = expr("matrix.u").equals("1");
+    const qpWrap = wrapWithJob(q.and(p));
+    const qNotPWrap = wrapWithJob(q.and(p.not()));
+    const orWrap = wrapWithJob(q.or(u));
+    const runCollectCase = (
+      mode:
+        | "wrapped"
+        | "dup"
+        | "unwrapped"
+        | "orwrap"
+        | "or_unwrapped",
+    ) => {
+      const a1 = step({
+        id: "cw_a1",
+        name: "CW_A1",
+        run: "a1",
+        outputs: ["o"],
+      });
+      const m0 = step({
+        id: "cw_m0",
+        name: "CW_M0",
+        run: "m0",
+        outputs: ["o"],
+      });
+      const m1 = step({
+        id: "cw_m1",
+        name: "CW_M1",
+        run: "m1",
+        outputs: ["o"],
+      });
+      const m2 = step({
+        id: "cw_m2",
+        name: "CW_M2",
+        run: "m2",
+        outputs: ["o"],
+      });
+      const m3 = step({ id: "cw_m3", name: "CW_M3", run: "m3" });
+      const m5 = step({
+        id: "cw_m5",
+        name: "CW_M5",
+        run: "m5",
+        outputs: ["o"],
+      });
+      const m6 = step({
+        id: "cw_m6",
+        name: "CW_M6",
+        run: "m6",
+        outputs: ["o"],
+      });
+      const d = step({ id: "cw_d6", name: "CW_D6", run: "d", outputs: ["d"] });
+      const e1 = step({
+        id: "cw_e1",
+        name: "CW_E1",
+        if: d.outputs.d.equals("1"),
+        run: "e1",
+      });
+      const bStep = step({
+        id: "cw_b6",
+        name: "CW_B6",
+        if: a1.outputs.o
+          .equals("1")
+          .and(m0.outputs.o.equals("1"))
+          .and(m1.outputs.o.equals("1"))
+          .and(m2.outputs.o.equals("1"))
+          .and(m5.outputs.o.equals("1"))
+          .and(m6.outputs.o.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(x.and(bStep.outputs.b.equals("1")))(d);
+      const cStep = step({
+        id: "cw_c6",
+        name: "CW_C6",
+        if: dRef.outputs.d.equals("1"),
+        run: "c",
+      });
+      const nStep = step({ id: "cw_n6", name: "CW_N6", run: "n" });
+      const nRef = nStep.dependsOn(step.if(x.and(failure))(cStep));
+      const isOr = mode === "orwrap" || mode === "or_unwrapped";
+      const items: StepLike[] = [
+        step.if(isOr ? q.or(z).and(failure) : q.and(failure)).dependsOn(
+          m3.dependsOn(nRef),
+        )(a1),
+        step.if(y).dependsOn(e1)(a1),
+        step.if(x.and(failure))(e1),
+        ...(mode === "wrapped"
+          ? [
+            step.if(qpWrap).dependsOn(nStep)(m0),
+            step.if(q.not().and(p)).dependsOn(nStep)(m1),
+            step.if(qNotPWrap).dependsOn(nStep)(m2),
+            step.if(z.and(failure)).dependsOn(nRef)(m5),
+            step.if(x).dependsOn(nRef)(m6),
+          ]
+          : mode === "dup"
+          ? [
+            step.if(q.and(p)).dependsOn(nStep)(m0),
+            step.if(q.not().and(p)).dependsOn(nStep)(m1),
+            step.if(qNotPWrap).dependsOn(nStep)(m2),
+            step.if(qpWrap).dependsOn(nStep)(m2),
+            step.if(z.and(failure)).dependsOn(nRef)(m5),
+            step.if(x).dependsOn(nRef)(m6),
+          ]
+          : mode === "unwrapped"
+          ? [
+            step.if(q.and(p)).dependsOn(nStep)(m0),
+            step.if(q.not().and(p)).dependsOn(nStep)(m1),
+            step.if(q.and(p.not())).dependsOn(nStep)(m2),
+            step.if(z.and(failure)).dependsOn(nRef)(m5),
+            step.if(x).dependsOn(nRef)(m6),
+          ]
+          : mode === "orwrap"
+          ? [
+            step.if(p).dependsOn(nStep)(m0),
+            step.if(orWrap.and(p.not())).dependsOn(nStep)(m1),
+            step.if(z).dependsOn(nStep)(m2),
+            step.if(u.and(failure)).dependsOn(nRef)(m5),
+            step.if(x).dependsOn(nRef)(m6),
+          ]
+          : [
+            step.if(p).dependsOn(nStep)(m0),
+            step.if(q.or(u).and(p.not())).dependsOn(nStep)(m1),
+            step.if(z).dependsOn(nStep)(m2),
+            step.if(u.and(failure)).dependsOn(nRef)(m5),
+            step.if(x).dependsOn(nRef)(m6),
+          ]),
+      ];
+      return workflow({
+        name: "CI",
+        on: ["push"],
+        jobs: [jSrc, job("main", { runsOn: "ubuntu-latest", steps: items })],
+      }).toYamlString();
+    };
+
+    for (const mode of ["wrapped", "dup", "orwrap"] as const) {
+      const out = runCollectCase(mode);
+      assertStringIncludes(out, "needs:\n      - cw_j_src");
+      assertEquals(out.includes("- name: CW_B6\n"), false);
+    }
+    for (const mode of ["unwrapped", "or_unwrapped"] as const) {
+      assertThrows(
+        () => runCollectCase(mode),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 7. non-vacuous cyclic probes where `stepM -> stepC -> stepD -> stepB` is a
+  //    real cycle and `stepA` drives predecessors of `stepM` whose forwarded
+  //    conditions do NOT genuinely cover `a && failure()`:
+  //    7a. `(a || !a)[||-w]` + `a && failure() && b` (must not synthesize always())
+  //    7b. `(a || b || c)[||-w]` + `a && failure() && d` (Phase C subsumes status)
+  for (
+    const pair of [
+      [wrapWithJob(a.or(a.not())), a.and(failure).and(b)],
+      [wrapWithJob(a.or(b).or(cExpr)), a.and(failure).and(dExpr)],
+    ] as const
+  ) {
+    assertThrows(
+      () => {
+        const stepA = step({
+          id: "cw_pa",
+          name: "CW_PA",
+          run: "a",
+          outputs: ["a"],
+        });
+        const stepB = step({
+          id: "cw_pb",
+          name: "CW_PB",
+          if: stepA.outputs.a.equals("1"),
+          run: "b",
+          outputs: ["b"],
+        });
+        const stepD = step({
+          id: "cw_pd",
+          name: "CW_PD",
+          run: "d",
+          outputs: ["d"],
+        });
+        const dRef = step.if(stepB.outputs.b.equals("1"))(stepD);
+        const stepC = step({
+          id: "cw_pc",
+          name: "CW_PC",
+          if: dRef.outputs.d.equals("1"),
+          run: "c",
+          outputs: ["c"],
+        });
+        const stepE = step({
+          id: "cw_pe",
+          name: "CW_PE",
+          if: stepD.outputs.d.equals("1"),
+          run: "e",
+          outputs: ["e"],
+        });
+        const stepM = step({ id: "cw_pm", name: "CW_PM", run: "m" });
+        const p1 = step({ id: "cw_p1", name: "CW_P1", run: "p1" });
+        const p2 = step({ id: "cw_p2", name: "CW_P2", run: "p2" });
+        return workflow({
+          name: "CI",
+          on: ["push"],
+          jobs: [
+            jSrc,
+            job("main", {
+              runsOn: "ubuntu-latest",
+              steps: [
+                step.if(a.and(failure)).dependsOn(
+                  step.dependsOn(stepC)(stepM),
+                )(stepB),
+                step.if(pair[0]).dependsOn(p1.dependsOn(stepM))(stepA),
+                step.if(pair[1]).dependsOn(p2.dependsOn(stepM))(stepA),
+                step.if(y).dependsOn(stepE)(stepA),
+                step.if(a.and(failure))(stepE),
+              ],
+            }),
+          ],
+        }).toYamlString();
+      },
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 });
