@@ -27385,3 +27385,629 @@ Deno.test("causalStopNodes contributing groups by raw forwarded structure and gu
     }
   }
 });
+
+Deno.test("dependsOn edges preserve status-check guards alongside unguarded edges", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. same-root `recordDepEdge` / `recordDepEdgeEntry`: unguarded `c` combined
+  //    with `step.if(failure)(c)` in either order must preserve `failure()`
+  for (const order of ["unguarded_first", "status_first"] as const) {
+    const prefix = `de_same_root_${order}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: aStep.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const aDeps: StepLike[] = order === "unguarded_first"
+      ? [c, step.if(failure)(c)]
+      : [step.if(failure)(c), c];
+    const items: StepLike[] = [
+      step.if(x.and(failure)).dependsOn(c)(b),
+      step.if(x).dependsOn(...aDeps)(aStep),
+      step.if(y).dependsOn(e)(aStep),
+      step.if(x.or(x.and(failure)))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_A\n`) &&
+          out.indexOf(`- name: ${prefix}_A\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+
+  // 2. multi-root `filterDepEdges`: one root records unguarded `aStep -> c` and
+  //    another root records `aStep -> step.if(failure)(c)`
+  for (const order of ["unguarded_first", "status_first"] as const) {
+    const prefix = `de_multi_root_${order}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const r1 = step({
+      id: `${prefix}_r1`,
+      name: `${prefix}_R1`,
+      run: "r1",
+      outputs: ["r1"],
+    });
+    const r2 = step({
+      id: `${prefix}_r2`,
+      name: `${prefix}_R2`,
+      run: "r2",
+      outputs: ["r2"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: aStep.outputs.a.equals("1")
+        .and(r1.outputs.r1.equals("1"))
+        .and(r2.outputs.r2.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const r1Item = step.if(x).dependsOn(aStep.dependsOn(c))(r1);
+    const r2Item = step.if(x).dependsOn(
+      aStep.dependsOn(step.if(failure)(c)),
+      step.if(y)(e),
+    )(r2);
+    const pair: StepLike[] = order === "unguarded_first"
+      ? [r1Item, r2Item]
+      : [r2Item, r1Item];
+    const items: StepLike[] = [
+      step.if(x.and(failure)).dependsOn(c)(b),
+      ...pair,
+      step.if(x.or(x.and(failure)))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_R2\n`) &&
+          out.indexOf(`- name: ${prefix}_R2\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+
+  // 3. Phase-2 `addSimEdge`: a StepRef.dependencies edge activated in Phase 2
+  //    adds `step.if(failure)(c)` onto an existing unguarded `aStep -> c` edge
+  //    (and vice versa)
+  for (const order of ["unguarded_phase1", "status_phase1"] as const) {
+    const prefix = `de_phase2_sim_${order}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const m = step({
+      id: `${prefix}_m`,
+      name: `${prefix}_M`,
+      run: "m",
+      outputs: ["m"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: aStep.outputs.a.equals("1").and(m.outputs.m.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const aCondRef = order === "unguarded_phase1"
+      ? aStep.dependsOn(step.if(failure)(c))
+      : aStep.dependsOn(c);
+    const kStep = step({
+      id: `${prefix}_k`,
+      name: `${prefix}_K`,
+      if: aCondRef.outputs.a.equals("1"),
+      run: "k",
+    });
+    const p1Dep: StepLike = order === "unguarded_phase1"
+      ? c
+      : step.if(failure)(c);
+    const items: StepLike[] = [
+      step.if(x.and(failure)).dependsOn(c)(b),
+      step.if(x).dependsOn(p1Dep)(aStep),
+      step.if(x).dependsOn(kStep)(m),
+      step.if(y).dependsOn(e)(aStep),
+      step.if(x.or(x.and(failure)))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_A\n`) &&
+          out.indexOf(`- name: ${prefix}_A\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+
+  // 4. unconditional owner preservation:
+  //    (a) unconditional owner without `config.if` still makes `c` unconditional
+  //        and blocks status-check propagation on `c`
+  //    (b) unconditional owner with `config.if = x` still forwards both `x` and
+  //        `x && failure()` down `dependsOn(c, step.if(failure)(c))`
+  for (const order of ["unguarded_first", "status_first"] as const) {
+    const c1 = step({
+      id: `de_uncond_plain_c_${order}`,
+      name: "C_PLAIN",
+      run: "c",
+    });
+    const o1 = step({
+      id: `de_uncond_plain_o_${order}`,
+      name: "O_PLAIN",
+      run: "o",
+    });
+    const deps1: StepLike[] = order === "unguarded_first"
+      ? [c1, step.if(failure)(c1)]
+      : [step.if(failure)(c1), c1];
+    const outPlain = stepsYaml([
+      o1.dependsOn(...deps1),
+      step.if(z.and(failure))(c1),
+    ]);
+    assertEquals(
+      outPlain.includes(`id: de_uncond_plain_c_${order}\n        run: c`),
+      true,
+    );
+
+    const prefix = `de_uncond_cfg_${order}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      if: x,
+      run: "a",
+      outputs: ["a"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: aStep.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const aDeps: StepLike[] = order === "unguarded_first"
+      ? [c, step.if(failure)(c)]
+      : [step.if(failure)(c), c];
+    const items: StepLike[] = [
+      step.if(x.and(failure)).dependsOn(c)(b),
+      aStep.dependsOn(...aDeps, step.if(y)(e)),
+      step.if(x.or(x.and(failure)))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_A\n`) &&
+          out.indexOf(`- name: ${prefix}_A\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+
+  // 5. `drainReady` Phase-2 widening with non-status upstream `y` across
+  //    `[null, failure()]` (both without and with `unguardedLiveSrcSet`, when
+  //    `aStep.config.if` directly references `c.outputs.c`)
+  for (const withLiveSrc of [false, true]) {
+    for (const order of ["unguarded_first", "status_first"] as const) {
+      const prefix = `de_drain_${withLiveSrc ? "live" : "plain"}_${order}`;
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        run: "c",
+        outputs: ["c"],
+      });
+      const aStep = step({
+        id: `${prefix}_a`,
+        name: `${prefix}_A`,
+        if: withLiveSrc ? c.outputs.c.equals("1") : undefined,
+        run: "a",
+        outputs: ["a"],
+      });
+      const u = step({
+        id: `${prefix}_u`,
+        name: `${prefix}_U`,
+        if: aStep.outputs.a.equals("1"),
+        run: "u",
+      });
+      const aDeps: StepLike[] = order === "unguarded_first"
+        ? [c, step.if(failure)(c)]
+        : [step.if(failure)(c), c];
+      const items: StepLike[] = [
+        step.if(x).dependsOn(...aDeps)(aStep),
+        step.if(y)(u),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertStringIncludes(out, "(matrix.y == '1' && failure())");
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_C\n`) <
+              out.indexOf(`- name: ${prefix}_A\n`) &&
+            out.indexOf(`- name: ${prefix}_A\n`) <
+              out.indexOf(`- name: ${prefix}_U\n`),
+          true,
+        );
+      }
+    }
+  }
+
+  // 6. `forwardProp.applyWithConds`: non-status upstream widening `z` on
+  //    `aOut` (processed before downstream SCC `{b, aIn, c}`) forwards both `z`
+  //    and `z && failure()` across `re.conds = [null, failure()]` into
+  //    `c.directContexts` so `testBoundaryGroup` resolves acyclically
+  for (const order of ["unguarded_first", "status_first"] as const) {
+    const prefix = `de_fprop_${order}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const aIn = step({
+      id: `${prefix}_ain`,
+      name: `${prefix}_AIN`,
+      run: "ain",
+      outputs: ["a"],
+    });
+    const aOut = step({
+      id: `${prefix}_aout`,
+      name: `${prefix}_AOUT`,
+      run: "aout",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: `${prefix}_u`,
+      name: `${prefix}_U`,
+      if: aOut.outputs.a.equals("1"),
+      run: "u",
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: aIn.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const aDeps: StepLike[] = order === "unguarded_first"
+      ? [c, step.if(failure)(c)]
+      : [step.if(failure)(c), c];
+    const items: StepLike[] = [
+      step.if(z)(u),
+      step.if(x).dependsOn(...aDeps)(aOut),
+      step.if(z.and(failure)).dependsOn(c)(b),
+      step.if(w).dependsOn(c)(aIn),
+      step.if(y).dependsOn(e)(aIn),
+      step.if(x.or(x.and(failure)).or(z).or(z.and(failure)).or(w))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_AIN\n`) &&
+          out.indexOf(`- name: ${prefix}_AIN\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_AOUT\n`) &&
+          out.indexOf(`- name: ${prefix}_AOUT\n`) <
+            out.indexOf(`- name: ${prefix}_U\n`),
+        true,
+      );
+    }
+  }
+
+  // 7. `canReachInSim.addExtraDep` gated only on `startFired`:
+  //    (a) `simConds = null` + `failure && sSq.q`
+  //    (b) `simConds = [null, cancelled]` + `failure && sSq.q` (both orders)
+  //    (c) `simConds = [failure]` + unguarded `null` (with acyclic control)
+  for (const mode of ["null", "unguarded_first", "status_first"] as const) {
+    const prefix = `de_addextra_${mode}`;
+    const sSa = step({
+      id: `${prefix}_sa`,
+      name: `${prefix}_SA`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const sSb = step({
+      id: `${prefix}_sb`,
+      name: `${prefix}_SB`,
+      run: "b",
+      outputs: ["b"],
+    });
+    const sSd = step({
+      id: `${prefix}_sd`,
+      name: `${prefix}_SD`,
+      run: "sd",
+      outputs: ["d"],
+    });
+    const sSq = step({
+      id: `${prefix}_sq`,
+      name: `${prefix}_SQ`,
+      run: "sq",
+      outputs: ["q"],
+    });
+    const sD = step({ id: `${prefix}_d`, name: `${prefix}_D`, run: "d" });
+    const sM = step({
+      id: `${prefix}_m`,
+      name: `${prefix}_M`,
+      run: "m",
+      outputs: ["m"],
+    });
+    const sR = step({
+      id: `${prefix}_r`,
+      name: `${prefix}_R`,
+      if: y.and(sM.outputs.m.equals("1")),
+      run: "r",
+      outputs: ["r"],
+    });
+    const sRefM = step.dependsOn(
+      step.if(failure.and(sSq.outputs.q.equals("1")))(sD),
+    )(sM);
+    const sRefSb = step.dependsOn(step.if(x)(sRefM), step.if(w)(sD))(sSb);
+    const mDeps: StepLike[] = mode === "null"
+      ? [sD]
+      : mode === "unguarded_first"
+      ? [sD, step.if(cancelled)(sD)]
+      : [step.if(cancelled)(sD), sD];
+    const items: StepLike[] = [
+      step.if(sRefSb.outputs.b.equals("1"))(sSa),
+      step.if(sSa.outputs.a.equals("1"))(sSq),
+      step.if(sR.outputs.r.equals("1"))(sSd),
+      step.if(z).dependsOn(...mDeps)(sM),
+      step.if(x)(sD),
+      step.if(x.and(failure))(sD),
+      step.if(w.and(failure))(sD),
+      step.if(x.and(failure).and(sSd.outputs.d.equals("1")))(sD),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+  for (const withRef of [true, false]) {
+    const prefix = `de_addextra_rev_${withRef}`;
+    const sSa = step({
+      id: `${prefix}_sa`,
+      name: `${prefix}_SA`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const sSb = step({
+      id: `${prefix}_sb`,
+      name: `${prefix}_SB`,
+      run: "b",
+      outputs: ["b"],
+    });
+    const sSd = step({
+      id: `${prefix}_sd`,
+      name: `${prefix}_SD`,
+      run: "sd",
+      outputs: ["d"],
+    });
+    const sSq = step({
+      id: `${prefix}_sq`,
+      name: `${prefix}_SQ`,
+      run: "sq",
+      outputs: ["q"],
+    });
+    const sD = step({ id: `${prefix}_d`, name: `${prefix}_D`, run: "d" });
+    const sD2 = step({ id: `${prefix}_d2`, name: `${prefix}_D2`, run: "d2" });
+    const sM = step({
+      id: `${prefix}_m`,
+      name: `${prefix}_M`,
+      run: "m",
+      outputs: ["m"],
+    });
+    const sR = step({
+      id: `${prefix}_r`,
+      name: `${prefix}_R`,
+      if: y.and(sM.outputs.m.equals("1")),
+      run: "r",
+      outputs: ["r"],
+    });
+    const sRefM = withRef ? step.dependsOn(sD2)(sM) : sM;
+    const sRefSb = step.dependsOn(step.if(x)(sRefM), step.if(w)(sD))(sSb);
+    const items: StepLike[] = [
+      step.if(sRefSb.outputs.b.equals("1"))(sSa),
+      step.if(sSa.outputs.a.equals("1"))(sSq),
+      step.if(sR.outputs.r.equals("1"))(sSd),
+      step.if(z).dependsOn(sD, step.if(failure)(sD2))(sM),
+      step.if(x)(sD),
+      step.if(w.and(failure))(sD),
+      step.if(x.and(failure).and(sSd.outputs.d.equals("1")))(sD),
+      step.if(x)(sD2),
+      step.if(z)(sD2),
+      step.if(y.and(failure))(sD2),
+      step.if(p)(sD2),
+      step.if(p.and(failure).and(sSq.outputs.q.equals("1")))(sD2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      if (withRef) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      } else {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_SB\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_sd.outputs.d`), false);
+      }
+    }
+  }
+
+  // 8. non-status wrapper-only-source edges survive alongside unguarded `null`
+  //    during Phase-2 widening in either order
+  for (const order of ["unguarded_first", "wrapper_first"] as const) {
+    const prefix = `de_wrap_${order}`;
+    const extra = step({
+      id: `${prefix}_ex`,
+      name: `${prefix}_EX`,
+      run: "ex",
+      outputs: ["ok"],
+    });
+    const wrapped = y.or(z)[internal.withSources](new Set([extra]));
+    const c = step({ id: `${prefix}_c`, name: `${prefix}_C`, run: "c" });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: `${prefix}_u`,
+      name: `${prefix}_U`,
+      if: aStep.outputs.a.equals("1"),
+      run: "u",
+    });
+    const aDeps: StepLike[] = order === "unguarded_first"
+      ? [c, step.if(wrapped)(c)]
+      : [step.if(wrapped)(c), c];
+    const items: StepLike[] = [
+      step.if(x).dependsOn(...aDeps)(aStep),
+      step.if(w)(u),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(
+        out,
+        "(matrix.w == '1' && (matrix.y == '1' || matrix.z == '1'))",
+      );
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_EX\n`) <
+            out.indexOf(`- name: ${prefix}_C\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_A\n`) &&
+          out.indexOf(`- name: ${prefix}_A\n`) <
+            out.indexOf(`- name: ${prefix}_U\n`),
+        true,
+      );
+    }
+  }
+});
