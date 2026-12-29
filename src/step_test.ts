@@ -19869,3 +19869,519 @@ Deno.test("isAbsorbedBySharedRoots accounts for boundary-pruned, split, and narr
     }
   }
 });
+
+Deno.test("StepRef.dependencies does not teleport propagatedDirect past unprocessed blockedTargets", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const failure = conditions.status.failure();
+
+  // 1. unprocessed `b` in `blockedTargets` must not teleport `propagatedDirect`
+  //    into `a -> a2` (bypassing `noBlockedBase` / `causalStopNodes`)
+  {
+    const d = step({ id: "tp1_d", name: "TP1_D", run: "d", outputs: ["d"] });
+    const e = step({
+      id: "tp1_e",
+      name: "TP1_E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const a = step({ id: "tp1_a", name: "TP1_A", run: "a", outputs: ["a"] });
+    const b = step({
+      id: "tp1_b",
+      name: "TP1_B",
+      if: a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: "tp1_c",
+      name: "TP1_C",
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const a2 = step({
+      id: "tp1_a2",
+      name: "TP1_A2",
+      if: c.outputs.c.equals("1"),
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const bRef = step.dependsOn(a.dependsOn(a2))(b);
+    const q = step({
+      id: "tp1_q",
+      name: "TP1_Q",
+      if: x.and(bRef.outputs.b.equals("1")),
+      run: "q",
+    });
+    const bad: StepLike[] = [
+      q,
+      step.if(y).dependsOn(e)(a),
+      step.if(x)(c),
+      step.if(x)(e),
+    ];
+    for (const list of [bad, [...bad].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 2. StepRef counterpart of absorbing arm hidden behind `blockedTargets`
+  //    step `b` (`runOnlyRootsSim` must not seed `e` past excluded `b`):
+  //    directly on unprocessed `b`, via `pDone` processed before the SCC (both
+  //    direct and via Phase-2 `r3Ref`), via composite `StepRef.dependencies`,
+  //    and with `failure()` through an unconditional `mid` under `b`
+  {
+    const d = step({ id: "tp2_d", name: "TP2_D", run: "d", outputs: ["d"] });
+    const a = step({ id: "tp2_a", name: "TP2_A", run: "a", outputs: ["a"] });
+    const a2 = step({
+      id: "tp2_a2",
+      name: "TP2_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const mid = step({
+      id: "tp2_mid",
+      name: "TP2_MID",
+      run: "mid",
+      outputs: ["m"],
+    });
+    const b = step({
+      id: "tp2_b",
+      name: "TP2_B",
+      if: a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const bMid = step({
+      id: "tp2_bm",
+      name: "TP2_BM",
+      if: a.outputs.a.equals("1")
+        .and(a2.outputs.a2.equals("1"))
+        .and(mid.outputs.m.equals("1")),
+      run: "bm",
+      outputs: ["b"],
+    });
+    const e = step({
+      id: "tp2_e",
+      name: "TP2_E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const bRef = step.dependsOn(a.dependsOn(e))(b);
+    const r = step({
+      id: "tp2_r",
+      name: "TP2_R",
+      if: x.and(bRef.outputs.b.equals("1")),
+      run: "r",
+    });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.dependsOn(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)))(r),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+
+    // `pDone` processed after `r2` (before the SCC)
+    const pDone = step({
+      id: "tp2_pd",
+      name: "TP2_PD",
+      run: "pd",
+      outputs: ["p"],
+    });
+    const pDoneRef = step.dependsOn(b.dependsOn(a.dependsOn(e)))(pDone);
+    const r2 = step({
+      id: "tp2_r2",
+      name: "TP2_R2",
+      if: x.and(pDoneRef.outputs.p.equals("1")),
+      run: "r2",
+    });
+    // Phase-2 `r3Ref` delivering `pDoneRef` before `pDone` runs ahead of the
+    // SCC (stopping at unprocessed `b`)
+    const r3 = step({
+      id: "tp2_r3",
+      name: "TP2_R3",
+      run: "r3",
+      outputs: ["r3"],
+    });
+    const r3Ref = step.if(x.and(pDoneRef.outputs.p.equals("1")))(r3);
+    const pre = step({
+      id: "tp2_pre",
+      name: "TP2_PRE",
+      if: r3Ref.outputs.r3.equals("1"),
+      run: "pre",
+    });
+    // composite `StepRef.dependencies` behind `b`
+    const padComp = step({ id: "tp2_pc", name: "TP2_PC", run: "pc" });
+    const bCompRef = step.dependsOn(step.dependsOn(e)(step(a, padComp)))(b);
+    const rComp = step({
+      id: "tp2_rc",
+      name: "TP2_RC",
+      if: x.and(bCompRef.outputs.b.equals("1")),
+      run: "rc",
+    });
+    // `failure()` through blocked `bMid -> unconditional mid -> a -> e`
+    const bMidRef = step.dependsOn(mid.dependsOn(a.dependsOn(e)))(bMid);
+    const rFail = step({
+      id: "tp2_rf",
+      name: "TP2_RF",
+      if: failure.and(bMidRef.outputs.b.equals("1")),
+      run: "rf",
+    });
+    // multi-root `singles`: `rMulti` receives `{p1}` (with `b -> a -> e`) and
+    // `{p2}` (without absorbing arm) so `onSubDelivery` runs on `{p2}`
+    const rMulti = step({ id: "tp2_rm", name: "TP2_RM", run: "rm" });
+    const pMulti1 = step({ id: "tp2_pm1", name: "TP2_PM1", run: "pm1" });
+    const pMulti2 = step({ id: "tp2_pm2", name: "TP2_PM2", run: "pm2" });
+
+    for (
+      const bad of [
+        [
+          step.if(y)(pDone),
+          step.dependsOn(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)))(r2),
+        ],
+        [
+          step.if(y)(pDone),
+          step.dependsOn(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)))(r3),
+          step.if(x)(pre),
+        ],
+        [
+          step.dependsOn(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)))(
+            rComp,
+          ),
+        ],
+        [
+          mid,
+          step.dependsOn(a2.dependsOn(step.if(bMid.outputs.b.equals("1"))(d)))(
+            rFail,
+          ),
+        ],
+        [
+          step.if(x).dependsOn(
+            step.if(bRef.outputs.b.equals("1"))(
+              rMulti.dependsOn(
+                a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+              ),
+            ),
+          )(pMulti1),
+          step.if(y).dependsOn(
+            step.if(bRef.outputs.b.equals("1"))(
+              rMulti.dependsOn(
+                a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+              ),
+            ),
+          )(pMulti2),
+        ],
+      ]
+    ) {
+      for (const list of [bad, [...bad].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+
+  // 3. acyclic counterparts: non-blocked `rIn` (processed before the SCC,
+  //    unprocessed inside the SCC when `b` references `rIn`, via `pDone`
+  //    processed before the SCC directly or through Phase-2 `q3Ref`, and via
+  //    composite deps) still delivers both diamond arms via
+  //    `initialDepDeliveries` and drops `b`
+  {
+    for (const rInInScc of [false, true]) {
+      const tag = rInInScc ? "in" : "pre";
+      const d = step({
+        id: `tp3_${tag}_d`,
+        name: "TP3_D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const a = step({
+        id: `tp3_${tag}_a`,
+        name: "TP3_A",
+        run: "a",
+        outputs: ["a"],
+      });
+      const a2 = step({
+        id: `tp3_${tag}_a2`,
+        name: "TP3_A2",
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const rIn = step({
+        id: `tp3_${tag}_ri`,
+        name: "TP3_RI",
+        run: "ri",
+        outputs: ["o"],
+      });
+      const b = step({
+        id: `tp3_${tag}_b`,
+        name: "TP3_B",
+        if: rInInScc
+          ? a.outputs.a.equals("1")
+            .and(a2.outputs.a2.equals("1"))
+            .and(rIn.outputs.o.equals("1"))
+          : a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const e = step({
+        id: `tp3_${tag}_e`,
+        name: "TP3_E",
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const rInRef = step.dependsOn(
+        a.dependsOn(e),
+        a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+      )(rIn);
+      const q1 = step({
+        id: `tp3_${tag}_q1`,
+        name: "TP3_Q1",
+        if: x.and(rInRef.outputs.o.equals("1")),
+        run: "q1",
+      });
+      const rInCompRef = step.dependsOn(
+        step(
+          a.dependsOn(e),
+          a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+        ),
+      )(rIn);
+      const qComp = step({
+        id: `tp3_${tag}_qc`,
+        name: "TP3_QC",
+        if: x.and(rInCompRef.outputs.o.equals("1")),
+        run: "qc",
+      });
+      const pDone = step({
+        id: `tp3_${tag}_pd`,
+        name: "TP3_PD",
+        run: "pd",
+        outputs: ["p"],
+      });
+      const pDoneRef = step.dependsOn(
+        rIn.dependsOn(
+          a.dependsOn(e),
+          a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+        ),
+      )(pDone);
+      const q2 = step({
+        id: `tp3_${tag}_q2`,
+        name: "TP3_Q2",
+        if: x.and(pDoneRef.outputs.p.equals("1")),
+        run: "q2",
+      });
+      // Phase-2 `q3Ref` delivering `pDoneRef` before `pDone` runs ahead of the
+      // SCC
+      const q3 = step({
+        id: `tp3_${tag}_q3`,
+        name: "TP3_Q3",
+        run: "q3",
+        outputs: ["q3"],
+      });
+      const q3Ref = step.if(x.and(pDoneRef.outputs.p.equals("1")))(q3);
+      const pre3 = step({
+        id: `tp3_${tag}_pre3`,
+        name: "TP3_PRE3",
+        if: q3Ref.outputs.q3.equals("1"),
+        run: "pre3",
+      });
+      for (
+        const items of [
+          [q1],
+          [qComp],
+          [step.if(y)(pDone), q2],
+          [q2, step.if(y)(pDone)],
+          [step.if(y)(pDone), step.if(x)(pre3)],
+          [step.if(x)(pre3), step.if(y)(pDone)],
+        ]
+      ) {
+        const out = stepsYaml(items);
+        assertEquals(out.includes("- name: TP3_B\n"), false);
+        assertEquals(out.includes(`steps.tp3_${tag}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf("- name: TP3_D\n") < out.indexOf("- name: TP3_E\n") &&
+            out.indexOf("- name: TP3_E\n") < out.indexOf("- name: TP3_A\n") &&
+            out.indexOf("- name: TP3_D\n") < out.indexOf("- name: TP3_A2\n") &&
+            out.indexOf("- name: TP3_A\n") < out.indexOf("- name: TP3_RI\n") &&
+            out.indexOf("- name: TP3_A2\n") < out.indexOf("- name: TP3_RI\n"),
+          true,
+        );
+      }
+    }
+  }
+
+  // 4. unconditional `srcStep` / intermediate `mid` in `StepRef.dependencies`:
+  //    - Phase-2 `widensDep` preserves widening of downstream Phase-1 `a -> e`
+  //      both when `pUncond` is processed before the SCC and when inside it
+  //    - `failure()` triggers through unconditional `rIn` or intermediate `mid`
+  //      inside the SCC still replay `initialDepDeliveries` onto both arms
+  {
+    for (const inScc of [false, true]) {
+      const tag = inScc ? "in" : "pre";
+      const d = step({
+        id: `tp4_${tag}_d`,
+        name: "TP4_D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const e2 = step({
+        id: `tp4_${tag}_e2`,
+        name: "TP4_E2",
+        if: d.outputs.d.equals("1"),
+        run: "e2",
+      });
+      const a = step({
+        id: `tp4_${tag}_a`,
+        name: "TP4_A",
+        run: "a",
+        outputs: ["a"],
+      });
+      const a2 = step({
+        id: `tp4_${tag}_a2`,
+        name: "TP4_A2",
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const pUncond = step({
+        id: `tp4_${tag}_p`,
+        name: "TP4_P",
+        run: "p",
+        outputs: ["p"],
+      });
+      const b = step({
+        id: `tp4_${tag}_b`,
+        name: "TP4_B",
+        if: inScc
+          ? a.outputs.a.equals("1")
+            .and(a2.outputs.a2.equals("1"))
+            .and(pUncond.outputs.p.equals("1"))
+          : a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const e = step({ id: `tp4_${tag}_e`, name: "TP4_E", run: "e" });
+      const pUncondRef = step.dependsOn(a, a2.dependsOn(e2))(pUncond);
+      const q = step({
+        id: `tp4_${tag}_q`,
+        name: "TP4_Q",
+        if: x.and(pUncondRef.outputs.p.equals("1")),
+        run: "q",
+      });
+      const items: StepLike[] = [
+        pUncond,
+        q,
+        step.if(y).dependsOn(e.dependsOn(step.if(b.outputs.b.equals("1"))(d)))(
+          a,
+        ),
+        step.if(y)(d),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes("- name: TP4_B\n"), false);
+        assertEquals(out.includes(`steps.tp4_${tag}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf("- name: TP4_D\n") < out.indexOf("- name: TP4_E\n") &&
+            out.indexOf("- name: TP4_E\n") < out.indexOf("- name: TP4_A\n") &&
+            out.indexOf("- name: TP4_D\n") < out.indexOf("- name: TP4_E2\n") &&
+            out.indexOf("- name: TP4_E2\n") < out.indexOf("- name: TP4_A2\n"),
+          true,
+        );
+      }
+    }
+
+    // `failure()` through unconditional `rIn` or conditional `rIn -> uncond mid`
+    for (const viaMid of [false, true]) {
+      const tag = viaMid ? "mid" : "dir";
+      const d = step({
+        id: `tp5_${tag}_d`,
+        name: "TP5_D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `tp5_${tag}_e`,
+        name: "TP5_E",
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const a = step({
+        id: `tp5_${tag}_a`,
+        name: "TP5_A",
+        run: "a",
+        outputs: ["a"],
+      });
+      const a2 = step({
+        id: `tp5_${tag}_a2`,
+        name: "TP5_A2",
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const mid = step({
+        id: `tp5_${tag}_m`,
+        name: "TP5_M",
+        run: "m",
+        outputs: ["m"],
+      });
+      const rIn = step({
+        id: `tp5_${tag}_r`,
+        name: "TP5_R",
+        run: "r",
+        outputs: ["o"],
+      });
+      const b = step({
+        id: `tp5_${tag}_b`,
+        name: "TP5_B",
+        if: viaMid
+          ? a.outputs.a.equals("1")
+            .and(a2.outputs.a2.equals("1"))
+            .and(rIn.outputs.o.equals("1"))
+            .and(mid.outputs.m.equals("1"))
+          : a.outputs.a.equals("1")
+            .and(a2.outputs.a2.equals("1"))
+            .and(rIn.outputs.o.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const rInRef = viaMid
+        ? step.dependsOn(
+          mid.dependsOn(
+            a.dependsOn(e),
+            a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+          ),
+        )(rIn)
+        : step.dependsOn(
+          a.dependsOn(e),
+          a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+        )(rIn);
+      const q = step({
+        id: `tp5_${tag}_q`,
+        name: "TP5_Q",
+        if: failure.and(rInRef.outputs.o.equals("1")),
+        run: "q",
+      });
+      const items: StepLike[] = viaMid ? [mid, q] : [rIn, q];
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes("- name: TP5_B\n"), false);
+        assertEquals(out.includes(`steps.tp5_${tag}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf("- name: TP5_D\n") < out.indexOf("- name: TP5_E\n") &&
+            out.indexOf("- name: TP5_E\n") < out.indexOf("- name: TP5_A\n") &&
+            out.indexOf("- name: TP5_D\n") < out.indexOf("- name: TP5_A2\n") &&
+            out.indexOf("- name: TP5_A\n") < out.indexOf("- name: TP5_R\n") &&
+            out.indexOf("- name: TP5_A2\n") < out.indexOf("- name: TP5_R\n"),
+          true,
+        );
+      }
+    }
+  }
+});
