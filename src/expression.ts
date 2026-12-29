@@ -314,7 +314,7 @@ export class ComparisonCondition extends Condition {
     this.#left = left;
     this.#op = op;
     this.#rawRight = right;
-    this.#right = formatOperand(right);
+    this.#right = formatComparisonOperand(right, op);
   }
 
   override not(): Condition {
@@ -350,11 +350,12 @@ export class ComparisonCondition extends Condition {
   }
 
   toExpression(): string {
-    // comparison binds tighter than && and ||, so a left side built from a
-    // ternary or another logical expression has to be parenthesized
-    const left = containsLogicalOperator(this.#left)
-      ? `(${this.#left})`
-      : this.#left;
+    // all binary operators are left-associative, so the left operand only needs
+    // parentheses when it contains a lower-precedence top-level operator
+    const left =
+      minTopLevelPrecedence(this.#left) < comparisonPrecedence(this.#op)
+        ? `(${this.#left})`
+        : this.#left;
     return `${left} ${this.#op} ${this.#right}`;
   }
 }
@@ -762,9 +763,23 @@ export function formatLiteral(value: string | number | boolean): string {
 }
 
 /**
- * Renders a comparison or function argument: a literal is quoted, while an
- * expression is inserted as-is, parenthesized when it's a ternary or other
- * logical expression since those bind less tightly than a comparison.
+ * Renders a right-hand comparison operand: a literal is quoted, while an
+ * expression is parenthesized when it contains a top-level binary operator of
+ * equal or lower precedence (since GitHub Actions binary operators are
+ * left-associative).
+ */
+function formatComparisonOperand(value: Operand, op: ComparisonOp): string {
+  if (!(value instanceof ExpressionValue)) return formatLiteral(value);
+  const expression = value.expression;
+  return minTopLevelPrecedence(expression) <= comparisonPrecedence(op)
+    ? `(${expression})`
+    : expression;
+}
+
+/**
+ * Renders a function argument: a literal is quoted, while an expression is
+ * inserted as-is, parenthesized when it's a ternary or other logical
+ * expression.
  */
 function formatOperand(value: Operand): string {
   if (!(value instanceof ExpressionValue)) return formatLiteral(value);
@@ -896,6 +911,66 @@ function isQuotedStringLiteral(expression: string): boolean {
 /** checks if a rendered expression contains `&&` or `||` */
 function containsLogicalOperator(expression: string): boolean {
   return expression.includes("&&") || expression.includes("||");
+}
+
+function comparisonPrecedence(op: ComparisonOp): number {
+  return op === "==" || op === "!=" ? 3 : 4;
+}
+
+/**
+ * Returns the lowest precedence among top-level binary operators in a rendered
+ * expression (outside single-quoted string literals, parentheses, and index
+ * brackets): `||` (1), `&&` (2), `==`/`!=` (3), `<`/`<=`/`>`/`>=` (4), or
+ * `Infinity` when none appear at top level.
+ */
+function minTopLevelPrecedence(expression: string): number {
+  let depth = 0;
+  let minPrec = Infinity;
+  for (let i = 0; i < expression.length; i++) {
+    const ch = expression[i];
+    if (ch === "'") {
+      i++;
+      while (i < expression.length) {
+        if (expression[i] === "'") {
+          if (expression[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "(" || ch === "[") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (depth > 0) continue;
+    const next = expression[i + 1];
+    if (ch === "|" && next === "|") {
+      return 1;
+    }
+    if (ch === "&" && next === "&") {
+      if (2 < minPrec) minPrec = 2;
+      i++;
+      continue;
+    }
+    if ((ch === "=" || ch === "!") && next === "=") {
+      if (3 < minPrec) minPrec = 3;
+      i++;
+      continue;
+    }
+    if (ch === "<" || ch === ">") {
+      if (4 < minPrec) minPrec = 4;
+      if (next === "=") i++;
+    }
+  }
+  return minPrec;
 }
 
 /**
