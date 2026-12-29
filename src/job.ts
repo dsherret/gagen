@@ -7313,20 +7313,64 @@ function causalStopNodes(
   return visited;
 }
 
+/**
+ * Strips status-check conjuncts recursively (treating them as unconstrained)
+ * so factored expressions such as `x && (a || (b && failure()))` reduce to
+ * `x && (a || b)` while pure-status or unconstrained disjunctions return
+ * `undefined`.
+ */
 function stripStatusConjuncts(cond: Condition): Condition | undefined {
-  const branches: Condition[] = [];
-  for (const nb of splitPropagatedOrBranches(cond)) {
-    const kept = nb[internal.flattenAnd]().filter(
-      (t) => !containsStatusCheck(t),
-    );
-    if (kept.length === 0) return undefined;
-    let conj = kept[0];
-    for (let i = 1; i < kept.length; i++) {
-      conj = conj.and(kept[i]);
-    }
-    branches.push(conj);
+  if (isAlwaysFalse(cond) || isContradictoryCondition(cond)) {
+    return conditions.isFalse();
   }
-  return simplifyOrConditions(branches);
+  if (!containsStatusCheck(cond)) return cond;
+  if (!hasWrapperOnlySources(cond, "||")) {
+    const orTerms = cond[internal.flattenOr]();
+    if (orTerms.length > 1) {
+      const kept: Condition[] = [];
+      let sawFalse = false;
+      for (const t of orTerms) {
+        const sub = stripStatusConjuncts(t);
+        if (sub == null || isAlwaysTrue(sub)) return undefined;
+        if (isAlwaysFalse(sub) || isContradictoryCondition(sub)) {
+          sawFalse = true;
+          continue;
+        }
+        kept.push(sub);
+      }
+      if (kept.length === 0) {
+        return sawFalse ? conditions.isFalse() : undefined;
+      }
+      const simplified = simplifyOrConditions(kept);
+      if (simplified == null || isAlwaysTrue(simplified)) return undefined;
+      return simplified;
+    }
+  }
+  if (!hasWrapperOnlySources(cond, "&&")) {
+    const andTerms = cond[internal.flattenAnd]();
+    if (andTerms.length > 1) {
+      const kept: Condition[] = [];
+      for (const t of andTerms) {
+        const sub = stripStatusConjuncts(t);
+        if (sub == null || isAlwaysTrue(sub)) continue;
+        if (isAlwaysFalse(sub) || isContradictoryCondition(sub)) {
+          return conditions.isFalse();
+        }
+        kept.push(sub);
+      }
+      if (kept.length === 0) return undefined;
+      let conj = kept[0];
+      for (let i = 1; i < kept.length; i++) {
+        conj = conj.and(kept[i]);
+      }
+      conj = deduplicateAndTerms(conj);
+      if (isAlwaysFalse(conj) || isContradictoryCondition(conj)) {
+        return conditions.isFalse();
+      }
+      return conj;
+    }
+  }
+  return undefined;
 }
 
 function enumerateMinimalCovers(
@@ -7639,30 +7683,66 @@ function restrictNeedToForwarded(
   forwarded: readonly Condition[],
 ): Condition {
   if (coversCondition(forwarded, need)) return need;
+  const forwardedHasStatus = forwarded.some(containsStatusCheck);
+  const sourceBranches: Condition[] = [];
+  if (forwardedHasStatus) {
+    for (const dist of splitDistributedStatusBranches(need)) {
+      if (containsStatusCheck(dist)) {
+        for (const exp of expandOrBranches(dist, 32, true)) {
+          const d = deduplicateAndTerms(exp);
+          if (!isDeadCondition(d)) sourceBranches.push(d);
+        }
+      } else {
+        sourceBranches.push(dist);
+      }
+    }
+  } else {
+    sourceBranches.push(...splitPropagatedOrBranches(need));
+  }
   const branches: Condition[] = [];
-  for (const nb of splitPropagatedOrBranches(need)) {
+  for (const nb of sourceBranches) {
     if (coversCondition(forwarded, nb)) {
       branches.push(nb);
       continue;
     }
-    const nbTerms = nb[internal.flattenAnd]();
-    const nonStatusTerms = nbTerms.filter((t) => !containsStatusCheck(t));
-    if (
-      nonStatusTerms.length > 0 &&
-      nonStatusTerms.length < nbTerms.length
-    ) {
-      let nonStatusConj = nonStatusTerms[0];
-      for (let i = 1; i < nonStatusTerms.length; i++) {
-        nonStatusConj = nonStatusConj.and(nonStatusTerms[i]);
+    if (containsStatusCheck(nb)) {
+      // when `forwarded` carries status checks and a status-bearing branch
+      // still contains an unexpanded OR (cap overflow or wrapper-only `||`),
+      // avoid stripping a status check that `forwarded` may cover on one
+      // disjunct
+      if (forwardedHasStatus && hasUnexpandedOr(nb)) {
+        branches.push(conditions.status.always());
+        continue;
       }
-      if (coversCondition(forwarded, nonStatusConj)) {
-        branches.push(nonStatusConj);
+      const stripped = stripStatusConjuncts(nb);
+      if (
+        stripped != null &&
+        !isDeadCondition(stripped) &&
+        !isContradictoryCondition(stripped) &&
+        coversCondition(forwarded, stripped)
+      ) {
+        branches.push(stripped);
         continue;
       }
     }
+    const nbTerms = hasWrapperOnlySources(nb, "&&")
+      ? [nb]
+      : nb[internal.flattenAnd]();
     const kept: Condition[] = [];
     for (const term of nbTerms) {
-      if (coversCondition(forwarded, term)) kept.push(term);
+      if (coversCondition(forwarded, term)) {
+        kept.push(term);
+      } else if (containsStatusCheck(term)) {
+        const strippedTerm = stripStatusConjuncts(term);
+        if (
+          strippedTerm != null &&
+          !isDeadCondition(strippedTerm) &&
+          !isContradictoryCondition(strippedTerm) &&
+          coversCondition(forwarded, strippedTerm)
+        ) {
+          kept.push(strippedTerm);
+        }
+      }
     }
     if (kept.length === 0) {
       branches.push(conditions.isTrue());
@@ -7671,10 +7751,19 @@ function restrictNeedToForwarded(
       for (let i = 1; i < kept.length; i++) {
         conj = conj.and(kept[i]);
       }
-      branches.push(conj);
+      branches.push(deduplicateAndTerms(conj));
     }
   }
   return simplifyOrConditions(branches) ?? conditions.isTrue();
+}
+
+function hasUnexpandedOr(cond: Condition): boolean {
+  if (cond[internal.flattenOr]().length > 1) return true;
+  const andTerms = cond[internal.flattenAnd]();
+  if (andTerms.length > 1) {
+    return andTerms.some((t) => hasUnexpandedOr(t));
+  }
+  return false;
 }
 
 function resolveBranchSenderNeed(
