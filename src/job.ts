@@ -10534,8 +10534,9 @@ function runAbsorptionPass(
       terms: ReadonlySet<string>;
       donors: readonly Condition[];
     }[],
-  ) => {
-    if (donorGroups.length === 0) return;
+  ): boolean => {
+    if (donorGroups.length === 0) return false;
+    let anyChanged = false;
     let changed = true;
     while (changed) {
       changed = false;
@@ -10562,9 +10563,11 @@ function runAbsorptionPass(
           )
         ) {
           changed = true;
+          anyChanged = true;
         }
       }
     }
+    return anyChanged;
   };
 
   // carry sources of matching AND-children from strict-subset-absorbed branches
@@ -10651,60 +10654,49 @@ function runAbsorptionPass(
     propagateDonorsToFixedPoint(phaseBGroups);
   }
 
-  // disjunctive-child absorption: if every AND-child of a surviving branch `i`
-  // is implied by `j`'s AND-terms (directly or through a disjunctive AND-child
-  // of `i`, e.g. `x && (a || b)` covering `x && a && c`), `j` is redundant
-  for (let i = 0; i < termSets.length; i++) {
-    if (absorbed.has(i)) continue;
-    const iCond = termSets[i].condition;
-    if (
-      !iCond[internal.flattenAnd]().some((c) =>
-        c[internal.flattenOr]().length > 1
-      )
-    ) {
-      continue;
-    }
-    const iHasStatusCheck = containsStatusCheck(iCond);
-    for (let j = 0; j < termSets.length; j++) {
-      if (i === j || absorbed.has(j)) continue;
-      if (
-        preserveStatusChecks &&
-        !iHasStatusCheck &&
-        containsStatusCheck(termSets[j].condition)
-      ) {
-        continue;
-      }
-      if (hasWrapperOnlySources(termSets[j].condition, "&&")) continue;
-      if (
-        disjunctiveImplies(termSets[i].condition, termSets[j].terms, {
-          remaining: MAX_OR_COVER_STEPS,
-        })
-      ) {
-        absorbed.add(j);
-        // merge in-place so transitive absorption chains retain sources even
-        // when a later cover starts from a RawCondition
-        updateTermCondition(
-          i,
-          mergeMatchingDisjunctiveChildSources(
-            termSets[i].condition,
-            termSets[j].condition,
-          ),
-        );
+  // disjunctive-child absorption + post-absorption source propagation to a
+  // fixed point: upgrading a RawCondition inside a surviving branch (via
+  // source propagation) can expose disjunctive or normalized children that
+  // absorb earlier-index or unmatched branches
+  let phaseCChanged = true;
+  while (phaseCChanged) {
+    phaseCChanged = false;
+    for (let i = 0; i < termSets.length; i++) {
+      if (absorbed.has(i)) continue;
+      const iCond = termSets[i].condition;
+      const iHasStatusCheck = containsStatusCheck(iCond);
+      for (let j = 0; j < termSets.length; j++) {
+        if (i === j || absorbed.has(j)) continue;
+        if (
+          preserveStatusChecks &&
+          !iHasStatusCheck &&
+          containsStatusCheck(termSets[j].condition)
+        ) {
+          continue;
+        }
+        if (hasWrapperOnlySources(termSets[j].condition, "&&")) continue;
+        if (
+          disjunctiveImplies(iCond, termSets[j].terms, {
+            remaining: MAX_OR_COVER_STEPS,
+          })
+        ) {
+          absorbed.add(j);
+          phaseCChanged = true;
+        }
       }
     }
-  }
 
-  // propagate sources from all absorbed branches (across Phases A, B, and C)
-  // onto every surviving cover to a fixed point, so RawCondition upgrades
-  // unlocked by later donors also allow earlier donors to transfer sources
-  const allGroups: {
-    terms: ReadonlySet<string>;
-    donors: readonly Condition[];
-  }[] = [...orCoverDonors];
-  for (const j of absorbed) {
-    allGroups.push(...conditionDonorGroups(termSets[j].condition));
+    const allGroups: {
+      terms: ReadonlySet<string>;
+      donors: readonly Condition[];
+    }[] = [...orCoverDonors];
+    for (const j of absorbed) {
+      allGroups.push(...conditionDonorGroups(termSets[j].condition));
+    }
+    if (propagateDonorsToFixedPoint(allGroups)) {
+      phaseCChanged = true;
+    }
   }
-  propagateDonorsToFixedPoint(allGroups);
 
   return termSets
     .filter((_, i) => !absorbed.has(i))

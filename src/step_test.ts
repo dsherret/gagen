@@ -16919,3 +16919,256 @@ Deno.test("runAbsorptionPass transfers sources from Phase A and Phase B donors o
     assertStringIncludes(outB, "- name: AST_Chk10B\n        id: ast_chk10b");
   }
 });
+
+Deno.test("runAbsorptionPass Phase C iterates to a fixed point after RawCondition upgrades", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const d = expr("matrix.d").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const s = expr("matrix.s").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const x = expr("matrix.x").equals("1");
+
+  // 1. RawCondition upgraded in Phase C re-checks earlier indices to absorb
+  //    cyclic branch regardless of step declaration order
+  {
+    const c = step({ id: "pcf_c1", name: "PCF_C1", run: "c", outputs: ["c"] });
+    const b = step({
+      id: "pcf_b1",
+      name: "PCF_B1",
+      if: c.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const group = step.if(a.or(d)).dependsOn(c)(
+      step.if("matrix.k == '1' || matrix.q == '1'").if(r)({ run: "g1" }),
+      step.if(w)({ run: "g2" }),
+    );
+    const items: StepLike[] = [
+      group,
+      step.if(a.and(k).and(r).and(b.outputs.b.equals("1")))(c),
+      step.if(a.or(d).and(k.or(q)).and(r))(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: PCF_B1\n"), false);
+      assertEquals(out.includes("steps.pcf_b1.outputs.b"), false);
+    }
+  }
+
+  // 2. composite RawCondition + typed step source in cyclic branch resolves
+  //    and retains `PCF_Chk2` in both step orders
+  {
+    const chk = step({
+      id: "pcf_chk2",
+      name: "PCF_Chk2",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.pcf_chk2.outputs.ok").equals("true");
+    const rawOrStr = "steps.pcf_chk2.outputs.ok == 'true' || matrix.q == '1'";
+    const t = step({ id: "pcf_t2", name: "PCF_T2", run: "t", outputs: ["t"] });
+    const cyc = step({
+      id: "pcf_cyc2",
+      name: "PCF_Cyc2",
+      if: t.outputs.t.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const comp = step.dependsOn(t)(
+      step.if(a.or(d)).if(rawOrStr).if(r)({ name: "S1", run: "s1" }),
+      step.if(a.or(d)).if(w)({ name: "S2", run: "s2" }),
+    );
+    const items: StepLike[] = [
+      step.if(a.and(untypedChk.or(q)).and(r))(t),
+      step.if(
+        a.and(chk.outputs.ok.equals("true")).and(r).and(
+          cyc.outputs.v.equals("1"),
+        ),
+      )(t),
+      comp,
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: PCF_Cyc2\n"), false);
+      assertEquals(out.includes("steps.pcf_cyc2.outputs.v"), false);
+      assertStringIncludes(out, "- name: PCF_Chk2\n        id: pcf_chk2");
+      assertEquals(
+        out.indexOf("- name: PCF_Chk2\n") < out.indexOf("- name: PCF_T2\n"),
+        true,
+      );
+    }
+  }
+
+  // 3. Phase C batches all donors absorbed by a single cover in each round so
+  //    outer-expression sources attach before inner RawCondition upgrades drop parens
+  {
+    const chk = step({
+      id: "pcf_chk3",
+      name: "PCF_Chk3",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedChk = expr("steps.pcf_chk3.outputs.ok").equals("true");
+    const rawOr = toCondition(untypedChk.or(p).toExpression());
+    const rawOuterWithChk = toCondition(
+      new ExpressionValue(rawOr.or(w).toExpression(), chk),
+    );
+    const t = step({ id: "pcf_t3", name: "PCF_T3", run: "t" });
+    const items: StepLike[] = [
+      step.if(x.and(r.or(rawOr.or(w).and(k))))(t),
+      step.if(x.and(r).and(untypedChk.or(p)).and(s))(t),
+      step.if(x.and(r).and(rawOuterWithChk).and(q))(t),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PCF_Chk3\n        id: pcf_chk3");
+      assertEquals(out.includes("matrix.s"), false);
+      assertEquals(out.includes("matrix.q"), false);
+    }
+  }
+
+  // 4. RawCondition upgraded during post-absorption source propagation unlocks
+  //    a disjunctive cover that absorbs a surviving cyclic branch on Round 2
+  {
+    const u = expr("matrix.u").equals("1");
+    const v = expr("matrix.v").equals("1");
+    const y = expr("matrix.y").equals("1");
+    const c = step({ id: "pcf_c4", name: "PCF_C4", run: "c", outputs: ["c"] });
+    const b = step({
+      id: "pcf_b4",
+      name: "PCF_B4",
+      if: c.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const rawAD = toCondition(a.or(d).toExpression());
+    const rawKW = toCondition(k.or(w).toExpression());
+    const items: StepLike[] = [
+      step.if(r)(c),
+      step.if(r.and(k).and(a.or(d)).and(q))(c),
+      step.if(u)(c),
+      step.if(v)(c),
+      step.if(u.or(v).and(k.or(w)).and(y))(c),
+      step.if(u.or(rawAD).and(rawKW))(c),
+      step.if(a.and(k).and(b.outputs.b.equals("1")))(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: PCF_B4\n"), false);
+      assertEquals(out.includes("steps.pcf_b4.outputs.b"), false);
+    }
+  }
+
+  // 5. deferred Phase C merging preserves outer-expression sources across
+  //    transitive and independent same-round absorptions and avoids mid-sweep
+  //    parenthesization drops causing false cycles
+  {
+    const v = expr("matrix.v").equals("1");
+    const y = expr("matrix.y").equals("1");
+    const z = expr("matrix.z").equals("1");
+
+    // 5a. transitive absorption in same `i` loop
+    const chkA = step({
+      id: "pcf_chk5a",
+      name: "PCF_Chk5A",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedA = expr("steps.pcf_chk5a.outputs.ok").equals("true");
+    const rawOrA = toCondition(untypedA.or(p).toExpression());
+    const rawOuterA = toCondition(
+      new ExpressionValue(rawOrA.or(w).toExpression(), chkA),
+    );
+    const tA = step({ id: "pcf_t5a", name: "PCF_T5A", run: "t" });
+    const itemsA: StepLike[] = [
+      step.if(x.and(r).and(untypedA.or(p)).and(v.or(z)))(tA),
+      step.if(x.and(r).and(untypedA.or(p)).and(v).and(rawOuterA).and(q))(tA),
+      step.if(x.and(r.or(rawOrA.or(w).and(k))))(tA),
+    ];
+    for (const list of [itemsA, [...itemsA].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PCF_Chk5A\n        id: pcf_chk5a");
+    }
+
+    // 5b. independent covers in same `i` loop
+    const chkB = step({
+      id: "pcf_chk5b",
+      name: "PCF_Chk5B",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const untypedB = expr("steps.pcf_chk5b.outputs.ok").equals("true");
+    const rawOrB = toCondition(untypedB.or(p).toExpression());
+    const rawOuterB = toCondition(
+      new ExpressionValue(rawOrB.or(w).toExpression(), chkB),
+    );
+    const tB = step({ id: "pcf_t5b", name: "PCF_T5B", run: "t" });
+    const itemsB: StepLike[] = [
+      step.if(y.and(v.or(z)))(tB),
+      step.if(y.and(v).and(x).and(r).and(rawOuterB).and(q))(tB),
+      step.if(x.and(r.or(rawOrB.or(w).and(k))))(tB),
+      step.if(x.and(r).and(untypedB.or(p)).and(s))(tB),
+    ];
+    for (const list of [itemsB, [...itemsB].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PCF_Chk5B\n        id: pcf_chk5b");
+    }
+
+    // 5c. avoiding mid-sweep paren drop prevents order-dependent cycle
+    const cC = step({
+      id: "pcf_c5c",
+      name: "PCF_C5C",
+      run: "c",
+      outputs: ["c"],
+    });
+    const bC = step({
+      id: "pcf_b5c",
+      name: "PCF_B5C",
+      if: cC.outputs.c.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const rawAP = toCondition(a.or(p).toExpression());
+    const rawOuterAPW = toCondition(rawAP.or(w).toExpression());
+    const itemsC: StepLike[] = [
+      step.if(x.and(rawAP.or(w)).and(bC.outputs.b.equals("1")))(cC),
+      step.if(x.and(w).and(a.or(p)).and(bC.outputs.b.equals("1")).and(s))(cC),
+      step.if(x.and(rawOuterAPW.or(d)))(cC),
+    ];
+    for (const list of [itemsC, [...itemsC].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: PCF_B5C\n"), false);
+      assertEquals(out.includes("steps.pcf_b5c.outputs.b"), false);
+    }
+  }
+
+  // 6. non-disjunctive RawCondition cover absorbs a branch whose normalized
+  //    OR-child loses parens during Phase C Round 1
+  {
+    const c = step({ id: "pcf_c6", name: "PCF_C6", run: "c", outputs: ["c"] });
+    const cyc = step({
+      id: "pcf_cyc6",
+      name: "PCF_Cyc6",
+      if: c.outputs.c.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const rawAD = toCondition(a.or(d).toExpression());
+    const rawADW = toCondition(a.or(d).or(w).toExpression());
+    const items: StepLike[] = [
+      step.if(rawADW)(c),
+      step.if(rawAD.or(w).and(cyc.outputs.v.equals("1")))(c),
+      step.if(w.and(a.or(d)).and(cyc.outputs.v.equals("1")).and(q))(c),
+      step.if(p)(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: PCF_Cyc6\n"), false);
+      assertEquals(out.includes("steps.pcf_cyc6.outputs.v"), false);
+    }
+  }
+});
