@@ -2708,24 +2708,36 @@ function runConditionSourceDeps(
                     // strict subset inside `allowed`
                     for (let pass = 0; pass < allowed.size; pass++) {
                       const subEntry = entryForRoots(candidate);
-                      if (!subEntry) return undefined;
-                      const subEff = effectiveConditionOf(step, subEntry);
+                      if (!subEntry || subEntry.hasUnconditionalContext) {
+                        return undefined;
+                      }
+                      const rawCandidateConds = subEntry.contexts.map(
+                        toCondition,
+                      );
+                      const subBranches = simplifyUnfactoredBranches(
+                        rawCandidateConds,
+                      );
                       if (
-                        subEff == null ||
-                        isAlwaysFalse(subEff) ||
-                        isAlwaysTrue(subEff)
+                        subBranches.length === 0 ||
+                        subBranches.every(isDeadCondition) ||
+                        subBranches.some(isAlwaysTrue)
                       ) {
                         return undefined;
                       }
-                      const statusBranchExprs = new Set<string>();
-                      for (const b of splitPropagatedOrBranches(subEff)) {
+                      const statusBranchKeys = new Set<string>();
+                      for (const b of subBranches) {
                         if (containsStatusCheck(b) && !b.sources.has(source)) {
-                          statusBranchExprs.add(b.toExpression());
+                          statusBranchKeys.add(canonicalAndKey(b));
                         }
                       }
-                      if (statusBranchExprs.size === 0) return undefined;
+                      if (statusBranchKeys.size === 0) return undefined;
+                      const sourceDcs: DirectContext[] = [];
                       const sourceRoots = new Set<Step<string>>();
                       const suppressorRoots = new Set<Step<string>>();
+                      const fallbackStatusDcs: {
+                        roots: ReadonlySet<Step<string>>;
+                        cond: Condition;
+                      }[] = [];
                       for (const dc of dcs) {
                         if (
                           dc.cond == null ||
@@ -2735,22 +2747,79 @@ function runConditionSourceDeps(
                         }
                         const cond = toCondition(dc.cond);
                         if (cond.sources.has(source)) {
+                          sourceDcs.push(dc);
                           for (const r of dc.roots) sourceRoots.add(r);
-                          continue;
                         }
+                        if (!containsStatusCheck(cond)) continue;
+                        const nonSourceStatus = splitDistributedStatusBranches(
+                          cond,
+                        ).filter(
+                          (b) =>
+                            containsStatusCheck(b) && !b.sources.has(source),
+                        );
+                        if (nonSourceStatus.length === 0) continue;
                         if (
-                          splitPropagatedOrBranches(cond).some((b) =>
-                            statusBranchExprs.has(b.toExpression())
+                          nonSourceStatus.some((b) =>
+                            statusBranchKeys.has(canonicalAndKey(b))
                           )
                         ) {
                           for (const r of dc.roots) suppressorRoots.add(r);
+                        } else {
+                          fallbackStatusDcs.push({ roots: dc.roots, cond });
                         }
                       }
-                      let droppedAny = false;
-                      for (const r of suppressorRoots) {
-                        if (!sourceRoots.has(r) && candidate.delete(r)) {
-                          droppedAny = true;
+                      const dropSuppressorRoots = (
+                        rootsToDrop: ReadonlySet<Step<string>>,
+                      ): boolean => {
+                        let dropped = false;
+                        for (const r of rootsToDrop) {
+                          if (!sourceRoots.has(r) && candidate.delete(r)) {
+                            dropped = true;
+                          }
                         }
+                        if (dropped) return true;
+                        for (const r of rootsToDrop) {
+                          if (
+                            candidate.has(r) &&
+                            sourceDcs.some(
+                              (sdc) =>
+                                !sdc.roots.has(r) &&
+                                isStepSetSubset(sdc.roots, candidate),
+                            )
+                          ) {
+                            candidate.delete(r);
+                            dropped = true;
+                          }
+                        }
+                        return dropped;
+                      };
+                      let droppedAny = dropSuppressorRoots(suppressorRoots);
+                      if (!droppedAny && fallbackStatusDcs.length > 0) {
+                        // fallback for merged or over-cap suppressors (e.g.
+                        // `x && z && b && failure()` + `x && z && !b && failure()`
+                        // merging to `x && z && failure()`): drop roots
+                        // contributing a non-source status branch not subsumed
+                        // under Phase A/B/C absorption by `subBranches` and raw
+                        // `candidate` contexts
+                        const extraNonStatus = collectAbsorptionNonStatus([
+                          ...subBranches,
+                          ...rawCandidateConds,
+                        ]);
+                        const fallbackRoots = new Set<Step<string>>();
+                        for (const { roots, cond } of fallbackStatusDcs) {
+                          const condFlat = splitPropagatedOrBranches(cond).map(
+                            deduplicateAndTerms,
+                          );
+                          const { statusKept } = filterUnsubsumedStatusBranches(
+                            condFlat,
+                            condFlat,
+                            extraNonStatus,
+                          );
+                          if (statusKept.some((b) => !b.sources.has(source))) {
+                            for (const r of roots) fallbackRoots.add(r);
+                          }
+                        }
+                        droppedAny = dropSuppressorRoots(fallbackRoots);
                       }
                       if (!droppedAny) return undefined;
                       if (hasLive(candidate)) break;
@@ -3305,7 +3374,7 @@ function runConditionSourceDeps(
                 }
               };
               const mergedPropConds: Condition[] = [];
-              const singleDcBranchExprs = new Set<string>();
+              const singleDcBranchKeys = new Set<string>();
               let hasUncondProp = false;
               for (const dc of group) {
                 if (dc.cond == null) {
@@ -3313,25 +3382,19 @@ function runConditionSourceDeps(
                 } else {
                   const cond = toCondition(dc.cond);
                   mergedPropConds.push(cond);
-                  for (const b of splitPropagatedOrBranches(cond)) {
-                    singleDcBranchExprs.add(b.toExpression());
+                  for (const b of splitDistributedStatusBranches(cond)) {
+                    singleDcBranchKeys.add(canonicalAndKey(b));
                   }
                 }
               }
-              const forwardMergedBranch = (b: Condition, bExpr: string) => {
+              const forwardMergedBranch = (b: Condition, bKey: string) => {
                 const condDcs = group.filter((d) => d.cond != null);
                 const condItems = condDcs.map((d) => toCondition(d.cond!));
                 const hasBranch = (indices: readonly number[]): boolean => {
                   if (indices.length === 0) return false;
-                  const m = simplifyOrConditions(
+                  return simplifyUnfactoredBranches(
                     indices.map((i) => condItems[i]),
-                  );
-                  return Boolean(
-                    m != null &&
-                      splitPropagatedOrBranches(m).some(
-                        (sub) => sub.toExpression() === bExpr,
-                      ),
-                  );
+                  ).some((sub) => canonicalAndKey(sub) === bKey);
                 };
                 const findMinimalIdx = (
                   allowed: readonly number[],
@@ -3341,28 +3404,66 @@ function runConditionSourceDeps(
                     if (!containsStatusCheck(b)) return undefined;
                     for (let pass = 0; pass < allowed.length; pass++) {
                       if (kept.length === 0) return undefined;
-                      const m = simplifyOrConditions(
-                        kept.map((i) => condItems[i]),
-                      );
-                      if (m == null) return undefined;
-                      const statusExprs = new Set<string>();
-                      for (const sub of splitPropagatedOrBranches(m)) {
-                        const subExpr = sub.toExpression();
-                        if (containsStatusCheck(sub) && subExpr !== bExpr) {
-                          statusExprs.add(subExpr);
+                      const keptConds = kept.map((i) => condItems[i]);
+                      const mBranches = simplifyUnfactoredBranches(keptConds);
+                      if (mBranches.length === 0) return undefined;
+                      const statusKeys = new Set<string>();
+                      for (const sub of mBranches) {
+                        const subKey = canonicalAndKey(sub);
+                        if (containsStatusCheck(sub) && subKey !== bKey) {
+                          statusKeys.add(subKey);
                         }
                       }
-                      if (statusExprs.size === 0) return undefined;
+                      if (statusKeys.size === 0) return undefined;
                       let droppedAny = false;
+                      const fallbackIndices: number[] = [];
                       for (let i = kept.length - 1; i >= 0; i--) {
                         const c = condItems[kept[i]];
+                        if (!containsStatusCheck(c)) continue;
+                        const statusSubs = splitDistributedStatusBranches(c)
+                          .filter(
+                            (sub) =>
+                              containsStatusCheck(sub) &&
+                              canonicalAndKey(sub) !== bKey,
+                          );
+                        if (statusSubs.length === 0) continue;
                         if (
-                          splitPropagatedOrBranches(c).some((sub) =>
-                            statusExprs.has(sub.toExpression())
+                          statusSubs.some((sub) =>
+                            statusKeys.has(canonicalAndKey(sub))
                           )
                         ) {
                           kept.splice(i, 1);
                           droppedAny = true;
+                        } else {
+                          fallbackIndices.push(i);
+                        }
+                      }
+                      if (!droppedAny && fallbackIndices.length > 0) {
+                        const extraNonStatus = collectAbsorptionNonStatus([
+                          ...mBranches,
+                          ...keptConds,
+                        ]);
+                        if (extraNonStatus.length > 0) {
+                          for (const i of fallbackIndices) {
+                            const c = condItems[kept[i]];
+                            const condFlat = splitPropagatedOrBranches(c).map(
+                              deduplicateAndTerms,
+                            );
+                            const { statusKept } =
+                              filterUnsubsumedStatusBranches(
+                                condFlat,
+                                condFlat,
+                                extraNonStatus,
+                              );
+                            if (
+                              statusKept.some(
+                                (sub) => canonicalAndKey(sub) !== bKey,
+                              )
+                            ) {
+                              kept.splice(i, 1);
+                              droppedAny = true;
+                            }
+                          }
                         }
                       }
                       if (!droppedAny) return undefined;
@@ -3463,13 +3564,15 @@ function runConditionSourceDeps(
                 }
               };
               if (!hasUncondProp && mergedPropConds.length > 0) {
-                const merged = simplifyOrConditions(mergedPropConds);
-                if (merged != null) {
-                  for (const b of splitPropagatedOrBranches(merged)) {
-                    const bExpr = b.toExpression();
-                    if (!singleDcBranchExprs.has(bExpr)) {
-                      forwardMergedBranch(b, bExpr);
-                    }
+                const seenMergedKeys = new Set<string>();
+                for (const b of simplifyUnfactoredBranches(mergedPropConds)) {
+                  const bKey = canonicalAndKey(b);
+                  if (
+                    !singleDcBranchKeys.has(bKey) &&
+                    !seenMergedKeys.has(bKey)
+                  ) {
+                    seenMergedKeys.add(bKey);
+                    forwardMergedBranch(b, bKey);
                   }
                 }
               }
@@ -4135,6 +4238,53 @@ function splitPropagatedOrBranches(cond: Condition): Condition[] {
     return branches;
   }
   return [cond];
+}
+
+function canonicalAndKey(cond: Condition): string {
+  const terms = [...new Set(cond[internal.getAndTerms]())];
+  terms.sort();
+  return terms.join("\0");
+}
+
+/**
+ * Splits a condition into disjunctive branches while distributing outer
+ * AND-factors across status-bearing disjuncts and keeping wrapper-only sources
+ * and non-status conjunctions intact.
+ */
+function splitDistributedStatusBranches(cond: Condition): Condition[] {
+  const result: Condition[] = [];
+  for (const branch of splitPropagatedOrBranches(cond)) {
+    for (const dist of distributeStatusDisjuncts(branch, 256, true)) {
+      const d = deduplicateAndTerms(dist);
+      if (!isAlwaysFalse(d)) result.push(d);
+    }
+  }
+  return result;
+}
+
+/**
+ * Simplifies disjunctive conditions without wrapping non-reducing common
+ * AND-factors, running `extractCommonFactors` only when factoring reduces the
+ * remainders, and distributing status-bearing disjuncts for per-branch
+ * matching.
+ */
+function simplifyUnfactoredBranches(
+  input: readonly Condition[],
+): Condition[] {
+  const budget = { remaining: 32 };
+  const terms = simplifyOrBranches(input, undefined, budget);
+  if (terms.length === 0) return [];
+  const reduced = terms.length > 1
+    ? extractCommonFactors(terms, budget, true)
+    : undefined;
+  const raw = reduced != null ? [reduced] : terms;
+  const result: Condition[] = [];
+  for (const c of raw) {
+    for (const b of splitDistributedStatusBranches(c)) {
+      result.push(b);
+    }
+  }
+  return result;
 }
 
 function collectReachableUnprocessed(
