@@ -22041,3 +22041,383 @@ Deno.test("unconditional steps preserve non-status slices of factored status-bea
     }
   }
 });
+
+Deno.test("restrictNeedToForwarded and stripStatusConjuncts preserve disjuncts inside factored status needs", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const cCond = expr("matrix.c").equals("1");
+  const fCond = expr("matrix.f").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. `restrictNeedToForwarded`: factored status need `x && (a || (b && failure()))`
+  //    and 2-level nested factored need `x && (a || (b && (c || (f && failure()))))`
+  //    must retain `(a || b)` / `(a || (b && (c || f)))` instead of collapsing
+  //    to `isTrue()` when `predProps` covers the stripped non-status skeleton
+  {
+    const buildRestrictCase = (
+      prefix: string,
+      opts: { nested?: boolean; isCyclic: boolean },
+    ): StepLike[] => {
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e1 = step({
+        id: `${prefix}_e1`,
+        name: `${prefix}_E1`,
+        if: d.outputs.d.equals("1"),
+        run: "e1",
+      });
+      const e2 = step({
+        id: `${prefix}_e2`,
+        name: `${prefix}_E2`,
+        if: d.outputs.d.equals("1"),
+        run: "e2",
+      });
+      const gp = step({
+        id: `${prefix}_gp`,
+        name: `${prefix}_GP`,
+        run: "gp",
+        outputs: ["gp"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: gp.outputs.gp.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const s = step({
+        id: `${prefix}_s`,
+        name: `${prefix}_S`,
+        if: dRef.outputs.d.equals("1"),
+        run: "s",
+      });
+      const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+
+      if (opts.nested) {
+        const comb = a.or(b.and(cCond)).or(b.and(fCond).and(failure));
+        const gpRef = gp.dependsOn(
+          step.if(a)(m.dependsOn(step.if(a)(s))),
+          step.if(b.and(cCond))(m.dependsOn(step.if(b.and(cCond))(s))),
+          step.if(b.and(fCond))(
+            m.dependsOn(step.if(b.and(fCond).and(failure))(s)),
+          ),
+          step.if(opts.isCyclic ? k.and(a.or(b.and(cCond))) : k.and(comb))(e1),
+          step.if(y)(e2),
+        );
+        return [
+          step.if(x)(gpRef),
+          step.if(x.and(k.not()).and(comb))(e2),
+        ];
+      }
+
+      const comb = a.or(b.and(failure));
+      const gpRef = gp.dependsOn(
+        step.if(a)(m.dependsOn(step.if(a)(s))),
+        step.if(b)(m.dependsOn(step.if(b.and(failure))(s))),
+        step.if(opts.isCyclic ? k.and(a) : k.and(comb))(e1),
+        step.if(y)(e2),
+      );
+      return [
+        step.if(x)(gpRef),
+        step.if(x.and(k.not()).and(comb))(e2),
+      ];
+    };
+
+    for (
+      const { prefix, nested } of [
+        { prefix: "rnf_basic", nested: false },
+        { prefix: "rnf_nested", nested: true },
+      ]
+    ) {
+      const okItems = buildRestrictCase(`${prefix}_ok`, {
+        nested,
+        isCyclic: false,
+      });
+      for (const list of [okItems, [...okItems].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_ok_B\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_ok_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_ok_D\n`) <
+              out.indexOf(`- name: ${prefix}_ok_E1\n`) &&
+            out.indexOf(`- name: ${prefix}_ok_E1\n`) <
+              out.indexOf(`- name: ${prefix}_ok_GP\n`),
+          true,
+        );
+      }
+
+      const cycItems = buildRestrictCase(`${prefix}_cyc`, {
+        nested,
+        isCyclic: true,
+      });
+      for (const list of [cycItems, [...cycItems].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+
+  // 2. `narrowToUncovered` + `stripStatusConjuncts`: contributing predecessor
+  //    `m1` widened to `z` by an unrelated listing must narrow against
+  //    `stripStatusConjuncts(x && (a || (b && failure()))) = x && (a || b)`
+  //    so `gp` (`x && z && (a || b)`) is retained as a causal stop node
+  {
+    const buildNarrowStripCase = (
+      prefix: string,
+      isCyclic: boolean,
+    ): StepLike[] => {
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e1 = step({
+        id: `${prefix}_e1`,
+        name: `${prefix}_E1`,
+        if: d.outputs.d.equals("1"),
+        run: "e1",
+      });
+      const e2 = step({
+        id: `${prefix}_e2`,
+        name: `${prefix}_E2`,
+        if: d.outputs.d.equals("1"),
+        run: "e2",
+      });
+      const gp = step({
+        id: `${prefix}_gp`,
+        name: `${prefix}_GP`,
+        run: "gp",
+        outputs: ["gp"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: gp.outputs.gp.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const s = step({
+        id: `${prefix}_s`,
+        name: `${prefix}_S`,
+        if: x.and(dRef.outputs.d.equals("1")),
+        run: "s",
+      });
+      const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+      const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+      const a2 = step({ id: `${prefix}_a2`, name: `${prefix}_A2`, run: "a2" });
+      const comb = a.or(b.and(failure));
+
+      const gpRef = gp.dependsOn(
+        step.if(z.and(a))(m1.dependsOn(step.if(a)(s))),
+        step.if(z.and(b))(m1.dependsOn(step.if(b.and(failure))(s))),
+        step.if(isCyclic ? k.and(a) : k.and(comb))(e1),
+        step.if(y)(e2),
+      );
+      return [
+        step.if(x)(gpRef),
+        step.if(z)(m1),
+        step.if(x.and(z.not())).dependsOn(
+          step.if(a)(m2.dependsOn(step.if(a)(s))),
+          step.if(b)(m2.dependsOn(step.if(b.and(failure))(s))),
+          step.if(comb)(e2),
+        )(a2),
+        step.if(x.and(k.not()).and(comb))(e2),
+      ];
+    };
+
+    const okItems = buildNarrowStripCase("rnf_narrow_ok", false);
+    for (const list of [okItems, [...okItems].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: rnf_narrow_ok_B\n"), false);
+      assertEquals(out.includes("steps.rnf_narrow_ok_b.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: rnf_narrow_ok_D\n") <
+            out.indexOf("- name: rnf_narrow_ok_E1\n") &&
+          out.indexOf("- name: rnf_narrow_ok_E1\n") <
+            out.indexOf("- name: rnf_narrow_ok_GP\n"),
+        true,
+      );
+    }
+
+    const cycItems = buildNarrowStripCase("rnf_narrow_cyc", true);
+    for (const list of [cycItems, [...cycItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. `forwarded.some(containsStatusCheck)` in `restrictNeedToForwarded`:
+  //    (a) acyclic: `m` carries subsumed `x && p && cancelled()` alongside
+  //        `x && p`, `x && a`, `x && b` (`hasUnabsorbedStatusCover = false`),
+  //        so `coversCondition(m.predProps, curNeed)` returns false and
+  //        `restrictNeedToForwarded` must expand and strip `failure()` on `b`
+  //    (b) cyclic: `need = x && cancelled() && (a || b)` where `m` carries
+  //        `x && a && cancelled()` from `p1` (subsumed by `gp`'s `x && a`) and
+  //        `x && b` from `p2`; expanding `(a || b)` preserves `cancelled()` on
+  //        `a` so non-status `gp` stays out of `stopNodes` and `avoidCycle`
+  //        retains `gp -> e1`
+  {
+    const p = expr("matrix.p").equals("1");
+
+    // (a) acyclic mixed-status `forwardedHasStatus` case
+    {
+      const d = step({
+        id: "rnf_mix_ok_d",
+        name: "rnf_mix_ok_D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const e1 = step({
+        id: "rnf_mix_ok_e1",
+        name: "rnf_mix_ok_E1",
+        if: d.outputs.d.equals("1"),
+        run: "e1",
+      });
+      const e2 = step({
+        id: "rnf_mix_ok_e2",
+        name: "rnf_mix_ok_E2",
+        if: d.outputs.d.equals("1"),
+        run: "e2",
+      });
+      const gp = step({
+        id: "rnf_mix_ok_gp",
+        name: "rnf_mix_ok_GP",
+        run: "gp",
+        outputs: ["gp"],
+      });
+      const bStep = step({
+        id: "rnf_mix_ok_b",
+        name: "rnf_mix_ok_B",
+        if: gp.outputs.gp.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const s = step({
+        id: "rnf_mix_ok_s",
+        name: "rnf_mix_ok_S",
+        if: dRef.outputs.d.equals("1"),
+        run: "s",
+      });
+      const m = step({ id: "rnf_mix_ok_m", name: "rnf_mix_ok_M", run: "m" });
+      const comb = a.or(b.and(failure));
+      const gpRef = gp.dependsOn(
+        step.if(p)(m),
+        step.if(p.and(cancelled))(m),
+        step.if(a)(m.dependsOn(step.if(a)(s))),
+        step.if(b)(m.dependsOn(step.if(b.and(failure))(s))),
+        step.if(k.and(comb))(e1),
+        step.if(y)(e2),
+      );
+      const items: StepLike[] = [
+        step.if(x)(gpRef),
+        step.if(x.and(k.not()).and(comb))(e2),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes("- name: rnf_mix_ok_B\n"), false);
+        assertEquals(out.includes("steps.rnf_mix_ok_b.outputs.b"), false);
+        assertEquals(
+          out.indexOf("- name: rnf_mix_ok_D\n") <
+              out.indexOf("- name: rnf_mix_ok_E1\n") &&
+            out.indexOf("- name: rnf_mix_ok_E1\n") <
+              out.indexOf("- name: rnf_mix_ok_GP\n"),
+          true,
+        );
+      }
+    }
+
+    // (b) cyclic probe: common-factored `x && cancelled() && (a || b)` must
+    //     keep `cancelled()` on `a` rather than stripping it to `x && (a || b)`
+    {
+      const d = step({
+        id: "rnf_mix_cyc_d",
+        name: "rnf_mix_cyc_D",
+        run: "d",
+        outputs: ["d"],
+      });
+      const e1 = step({
+        id: "rnf_mix_cyc_e1",
+        name: "rnf_mix_cyc_E1",
+        if: d.outputs.d.equals("1"),
+        run: "e1",
+      });
+      const gp = step({
+        id: "rnf_mix_cyc_gp",
+        name: "rnf_mix_cyc_GP",
+        run: "gp",
+        outputs: ["gp"],
+      });
+      const p1 = step({
+        id: "rnf_mix_cyc_p1",
+        name: "rnf_mix_cyc_P1",
+        run: "p1",
+        outputs: ["o"],
+      });
+      const p2 = step({
+        id: "rnf_mix_cyc_p2",
+        name: "rnf_mix_cyc_P2",
+        run: "p2",
+        outputs: ["o"],
+      });
+      const bStep = step({
+        id: "rnf_mix_cyc_b",
+        name: "rnf_mix_cyc_B",
+        if: gp.outputs.gp.equals("1")
+          .and(p1.outputs.o.equals("1"))
+          .and(p2.outputs.o.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(x.and(a.or(b)).and(bStep.outputs.b.equals("1")))(d);
+      const c = step({
+        id: "rnf_mix_cyc_c",
+        name: "rnf_mix_cyc_C",
+        if: dRef.outputs.d.equals("1"),
+        run: "c",
+      });
+      const n = step({ id: "rnf_mix_cyc_n", name: "rnf_mix_cyc_N", run: "n" });
+      const nRef = n.dependsOn(step.if(x.and(cancelled).and(a.or(b)))(c));
+      const m = step({ id: "rnf_mix_cyc_m", name: "rnf_mix_cyc_M", run: "m" });
+      const items: StepLike[] = [
+        step.dependsOn(
+          step.if(x.and(a))(m),
+          step.if(y)(e1),
+        )(gp),
+        step.if(x.and(cancelled).and(a.or(b)))(e1),
+        step.if(x.and(a).and(cancelled)).dependsOn(
+          m.dependsOn(step.if(a)(nRef)),
+        )(p1),
+        step.if(x.and(b)).dependsOn(
+          m.dependsOn(step.if(b.and(cancelled))(nRef)),
+        )(p2),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+});
