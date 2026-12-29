@@ -7725,6 +7725,152 @@ function causalStopNodes(
       };
     };
 
+    const buildPredStatusInfo = (
+      predProps: readonly Condition[],
+      forwardFromPred: (props: readonly Condition[]) => Condition[],
+    ): {
+      rawDirectStatus: Condition[];
+      unsplitMixedStatus: Condition[];
+    } | undefined => {
+      const predStatusBranches: Condition[] = [];
+      for (const f of predProps) {
+        if (!containsStatusCheck(f)) continue;
+        for (const dist of splitDistributedStatusBranches(f)) {
+          const d = deduplicateAndTerms(dist);
+          if (
+            !isDeadCondition(d) &&
+            !isContradictoryCondition(d) &&
+            containsStatusCheck(d)
+          ) {
+            predStatusBranches.push(d);
+          }
+        }
+      }
+      if (predStatusBranches.length === 0) return undefined;
+      const predFwd = forwardFromPred(predStatusBranches);
+      const predDirect = directStatusFrom(predFwd);
+      const unsplitMixedStatus: Condition[] = [];
+      for (const pf of predFwd) {
+        const comb = curCfg != null ? combineAndConditions(pf, curCfg) : pf;
+        if (comb == null || isDeadCondition(comb)) continue;
+        for (const b of splitDistributedStatusBranches(toCondition(comb))) {
+          const d = deduplicateAndTerms(b);
+          if (
+            !isDeadCondition(d) &&
+            !isContradictoryCondition(d) &&
+            containsStatusCheck(d) &&
+            hasNonStatusDisjunct(d)
+          ) {
+            unsplitMixedStatus.push(d);
+          }
+        }
+      }
+      return {
+        rawDirectStatus: predDirect?.rawDirectStatus ?? [],
+        unsplitMixedStatus,
+      };
+    };
+    const predStatusCoversPairedPost = (
+      info: {
+        rawDirectStatus: Condition[];
+        unsplitMixedStatus: Condition[];
+      } | undefined,
+      pairedPost: readonly Condition[],
+      branch: Condition,
+      restrictToPns = false,
+    ): boolean => {
+      if (!info) return false;
+      const { rawDirectStatus, unsplitMixedStatus } = info;
+      if (rawDirectStatus.length === 0 && unsplitMixedStatus.length === 0) {
+        return false;
+      }
+      // distribute status-bearing ORs in `branch` (ignoring wrappers) so
+      // sibling disjuncts contradicting `pns` or requiring another status
+      // check do not mask a live overlap on `pns`
+      const branchDisjuncts = distributeStatusDisjuncts(branch, 256, false)
+        .map(deduplicateAndTerms)
+        .filter(
+          (bd) =>
+            !isDeadCondition(bd) &&
+            !isContradictoryCondition(bd) &&
+            containsStatusCheck(bd),
+        );
+      if (branchDisjuncts.length === 0) return false;
+      for (const pns of pairedPost) {
+        for (const bd of branchDisjuncts) {
+          const pnsBranch = deduplicateAndTerms(bd.and(pns));
+          if (
+            isDeadCondition(pnsBranch) ||
+            isContradictoryCondition(pnsBranch)
+          ) {
+            continue;
+          }
+          for (const u of unsplitMixedStatus) {
+            const conj = deduplicateAndTerms(u.and(pnsBranch));
+            if (isDeadCondition(conj) || isContradictoryCondition(conj)) {
+              continue;
+            }
+            if (restrictToPns) {
+              const uNonStatus = stripStatusForSlice(u);
+              if (
+                uNonStatus != null &&
+                !isDeadCondition(uNonStatus) &&
+                !isContradictoryCondition(uNonStatus) &&
+                !coversCondition([pns], uNonStatus) &&
+                !coversCondition([u], pnsBranch)
+              ) {
+                continue;
+              }
+            }
+            return true;
+          }
+          if (
+            rawDirectStatus.length > 0 &&
+            coversCondition(rawDirectStatus, pnsBranch)
+          ) {
+            return true;
+          }
+          for (const s of rawDirectStatus) {
+            if (restrictToPns) {
+              const sNonStatus = stripStatusForSlice(s);
+              if (
+                sNonStatus != null &&
+                !isDeadCondition(sNonStatus) &&
+                !isContradictoryCondition(sNonStatus) &&
+                !coversCondition([pns], sNonStatus)
+              ) {
+                continue;
+              }
+            }
+            const conj = deduplicateAndTerms(s.and(pns));
+            if (isDeadCondition(conj) || isContradictoryCondition(conj)) {
+              continue;
+            }
+            const slice = stripStatusForSlice(conj);
+            if (
+              slice != null &&
+              (isDeadCondition(slice) || isContradictoryCondition(slice))
+            ) {
+              continue;
+            }
+            const branchSlice = slice != null
+              ? deduplicateAndTerms(pnsBranch.and(slice))
+              : pnsBranch;
+            if (
+              isDeadCondition(branchSlice) ||
+              isContradictoryCondition(branchSlice)
+            ) {
+              continue;
+            }
+            if (coversCondition(rawDirectStatus, branchSlice)) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
     for (const { pred, forwarded, predProps, forwardFromPred } of candidates) {
       if (
         coversWithConfig(
@@ -7736,131 +7882,15 @@ function causalStopNodes(
         )
       ) {
         let predStatusInfo:
-          | {
-            rawDirectStatus: Condition[];
-            unsplitMixedStatus: Condition[];
-          }
+          | ReturnType<typeof buildPredStatusInfo>
           | undefined;
         let predStatusInfoComputed = false;
         const getPredStatusInfo = () => {
           if (!predStatusInfoComputed) {
             predStatusInfoComputed = true;
-            const predStatusBranches: Condition[] = [];
-            for (const f of predProps) {
-              if (!containsStatusCheck(f)) continue;
-              for (const dist of splitDistributedStatusBranches(f)) {
-                const d = deduplicateAndTerms(dist);
-                if (
-                  !isDeadCondition(d) &&
-                  !isContradictoryCondition(d) &&
-                  containsStatusCheck(d)
-                ) {
-                  predStatusBranches.push(d);
-                }
-              }
-            }
-            if (predStatusBranches.length > 0) {
-              const predFwd = forwardFromPred(predStatusBranches);
-              const predDirect = directStatusFrom(predFwd);
-              const unsplitMixedStatus: Condition[] = [];
-              for (const pf of predFwd) {
-                const comb = curCfg != null
-                  ? combineAndConditions(pf, curCfg)
-                  : pf;
-                if (comb == null || isDeadCondition(comb)) continue;
-                for (
-                  const b of splitDistributedStatusBranches(toCondition(comb))
-                ) {
-                  const d = deduplicateAndTerms(b);
-                  if (
-                    !isDeadCondition(d) &&
-                    !isContradictoryCondition(d) &&
-                    containsStatusCheck(d) &&
-                    hasNonStatusDisjunct(d)
-                  ) {
-                    unsplitMixedStatus.push(d);
-                  }
-                }
-              }
-              predStatusInfo = {
-                rawDirectStatus: predDirect?.rawDirectStatus ?? [],
-                unsplitMixedStatus,
-              };
-            }
+            predStatusInfo = buildPredStatusInfo(predProps, forwardFromPred);
           }
           return predStatusInfo;
-        };
-        const predStatusCoversPostNonStatus = (
-          pairedPost: readonly Condition[],
-          branch: Condition,
-        ): boolean => {
-          const info = getPredStatusInfo();
-          if (!info) return false;
-          const { rawDirectStatus, unsplitMixedStatus } = info;
-          if (rawDirectStatus.length === 0 && unsplitMixedStatus.length === 0) {
-            return false;
-          }
-          // distribute status-bearing ORs in `branch` (ignoring wrappers) so
-          // sibling disjuncts contradicting `pns` or requiring another status
-          // check do not mask a live overlap on `pns`
-          const branchDisjuncts = distributeStatusDisjuncts(branch, 256, false)
-            .map(deduplicateAndTerms)
-            .filter(
-              (bd) =>
-                !isDeadCondition(bd) &&
-                !isContradictoryCondition(bd) &&
-                containsStatusCheck(bd),
-            );
-          if (branchDisjuncts.length === 0) return false;
-          for (const pns of pairedPost) {
-            for (const bd of branchDisjuncts) {
-              const pnsBranch = deduplicateAndTerms(bd.and(pns));
-              if (
-                isDeadCondition(pnsBranch) ||
-                isContradictoryCondition(pnsBranch)
-              ) {
-                continue;
-              }
-              for (const u of unsplitMixedStatus) {
-                const conj = deduplicateAndTerms(u.and(pnsBranch));
-                if (!isDeadCondition(conj) && !isContradictoryCondition(conj)) {
-                  return true;
-                }
-              }
-              if (
-                rawDirectStatus.length > 0 &&
-                coversCondition(rawDirectStatus, pnsBranch)
-              ) {
-                return true;
-              }
-              for (const s of rawDirectStatus) {
-                const conj = deduplicateAndTerms(s.and(pns));
-                if (isDeadCondition(conj) || isContradictoryCondition(conj)) {
-                  continue;
-                }
-                const slice = stripStatusForSlice(conj);
-                if (
-                  slice != null &&
-                  (isDeadCondition(slice) || isContradictoryCondition(slice))
-                ) {
-                  continue;
-                }
-                const branchSlice = slice != null
-                  ? deduplicateAndTerms(pnsBranch.and(slice))
-                  : pnsBranch;
-                if (
-                  isDeadCondition(branchSlice) ||
-                  isContradictoryCondition(branchSlice)
-                ) {
-                  continue;
-                }
-                if (coversCondition(rawDirectStatus, branchSlice)) {
-                  return true;
-                }
-              }
-            }
-          }
-          return false;
         };
         const nextNeed = predProps.length > 0
           ? restrictNeedToForwarded(
@@ -7882,7 +7912,8 @@ function causalStopNodes(
               if (
                 direct.unsubsumedDirect.length > 0 &&
                 direct.pairedPostNonStatus.length > 0 &&
-                !predStatusCoversPostNonStatus(
+                !predStatusCoversPairedPost(
+                  getPredStatusInfo(),
                   direct.pairedPostNonStatus,
                   branch,
                 ) &&
@@ -8187,6 +8218,20 @@ function causalStopNodes(
                     statusPropDirect.unsubsumedDirect.length > 0,
                 );
               };
+              let itemPredStatusInfo:
+                | ReturnType<typeof buildPredStatusInfo>
+                | undefined;
+              let itemPredStatusInfoComputed = false;
+              const getItemPredStatusInfo = () => {
+                if (!itemPredStatusInfoComputed) {
+                  itemPredStatusInfoComputed = true;
+                  itemPredStatusInfo = buildPredStatusInfo(
+                    item.predProps,
+                    item.forwardFromPred,
+                  );
+                }
+                return itemPredStatusInfo;
+              };
               const propsCoversWithDirectStatus = (
                 props: readonly Condition[],
               ): boolean => {
@@ -8227,6 +8272,44 @@ function causalStopNodes(
                   if (
                     combined.unsubsumed.length > 0 &&
                     coversCondition(combined.unsubsumed, ub, postAbsorption)
+                  ) {
+                    continue;
+                  }
+                  // filter paired mixed-status non-status slices per element so
+                  // unrelated sibling branches cannot contaminate `pns` or
+                  // break monotonicity; allow safe paired slices alongside
+                  // `combined.unsubsumed` or explicit `combined.raw`
+                  const safePairedPost = combined.unsubsumed.length > 0 &&
+                      itemDirect.pairedPostNonStatus.length > 0
+                    ? itemDirect.pairedPostNonStatus.filter((pns) =>
+                      !predStatusCoversPairedPost(
+                        getItemPredStatusInfo(),
+                        [pns],
+                        ub,
+                        true,
+                      )
+                    )
+                    : [];
+                  if (
+                    safePairedPost.length > 0 &&
+                    (coversCondition(
+                      [...combined.unsubsumed, ...safePairedPost],
+                      ub,
+                      postAbsorption,
+                    ) ||
+                      coversCondition(
+                        [
+                          ...combined.raw,
+                          ...safePairedPost.map((d) =>
+                            deduplicateAndTerms(
+                              d.and(conditions.status.always()),
+                            )
+                          ),
+                        ],
+                        ub,
+                        postAbsorption,
+                        [],
+                      ))
                   ) {
                     continue;
                   }
@@ -8278,20 +8361,16 @@ function causalStopNodes(
                   ? predBranches
                   : item.predProps;
               }
-              // when `branchPool` only covers part of `status` via direct
-              // status (and borrows `others`'s unsubsumed status on a sibling
-              // non-status slice), track the directly covered slices so subsets
-              // cannot drop `item`'s own direct status on those slices
+              // track directly covered status slices of `branchPool` so subsets
+              // cannot drop `item`'s own direct status on those slices (used by
+              // `candidateCovers` when `!requireDirectStatus` and by Pareto
+              // dominance whenever multiple minimal covers compete)
               const relevantDirectSlices: {
                 needSlice: Condition;
                 needSliceNonStatus: Condition | undefined;
               }[] = [];
               let predDirectHasUnsubsumed = false;
-              if (
-                !requireDirectStatus &&
-                itemPredHasStatus &&
-                branchPool.length > 0
-              ) {
+              if (itemPredHasStatus && branchPool.length > 0) {
                 const { status } = getSplitUncovered();
                 if (status.length > 0) {
                   const predDirect = directStatusFrom(
@@ -8843,7 +8922,6 @@ function causalStopNodes(
                 // slice when another minimal cover strictly dominates them
                 // (violates a strict subset of partially overlapping slices)
                 if (
-                  !requireDirectStatus &&
                   relevantDirectSlices.length > 0 &&
                   minBranchCovers.length > 1
                 ) {
