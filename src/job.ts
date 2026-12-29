@@ -7568,20 +7568,9 @@ function causalStopNodes(
       unsubsumedDirect: Condition[];
       rawDirectStatus: Condition[];
       postNonStatus: Condition[];
+      pairedPostNonStatus: Condition[];
     } | undefined => {
       if (fwd.length === 0) return undefined;
-      const preStatus: Condition[] = [];
-      const preNonStatus: Condition[] = [];
-      for (const f of fwd) {
-        for (const b of splitDistributedStatusBranches(f)) {
-          const d = deduplicateAndTerms(b);
-          if (isDeadCondition(d) || isContradictoryCondition(d)) {
-            continue;
-          }
-          if (!hasNonStatusDisjunct(d)) preStatus.push(d);
-          else preNonStatus.push(d);
-        }
-      }
       if (!cfgStatusBranchesComputed) {
         cfgStatusBranchesComputed = true;
         cfgStatusBranches = curCfg != null && containsStatusCheck(curCfg)
@@ -7595,18 +7584,93 @@ function causalStopNodes(
             )
           : undefined;
       }
+      const preStatus: Condition[] = [];
+      const preNonStatus: Condition[] = [];
       const postNonStatus: Condition[] = [];
-      for (const d of preNonStatus) {
-        const combined = curCfg != null ? combineAndConditions(d, curCfg) : d;
-        if (combined == null || isDeadCondition(combined)) continue;
-        for (const b of splitDistributedStatusBranches(toCondition(combined))) {
-          const dedup = deduplicateAndTerms(b);
-          if (
-            !isDeadCondition(dedup) &&
-            !isContradictoryCondition(dedup) &&
-            hasNonStatusDisjunct(dedup)
+      const pairedPostNonStatus: Condition[] = [];
+      for (const f of fwd) {
+        const fPreStatus: Condition[] = [];
+        const fPreNonStatus: Condition[] = [];
+        for (const b of splitDistributedStatusBranches(f)) {
+          const d = deduplicateAndTerms(b);
+          if (isDeadCondition(d) || isContradictoryCondition(d)) {
+            continue;
+          }
+          if (!hasNonStatusDisjunct(d)) {
+            preStatus.push(d);
+            fPreStatus.push(d);
+          } else {
+            preNonStatus.push(d);
+            fPreNonStatus.push(d);
+          }
+        }
+        const fPostNonStatus: Condition[] = [];
+        for (const d of fPreNonStatus) {
+          const combined = curCfg != null ? combineAndConditions(d, curCfg) : d;
+          if (combined == null || isDeadCondition(combined)) continue;
+          const dPostNonStatus: Condition[] = [];
+          for (
+            const b of splitDistributedStatusBranches(toCondition(combined))
           ) {
-            postNonStatus.push(dedup);
+            const dedup = deduplicateAndTerms(b);
+            if (
+              !isDeadCondition(dedup) &&
+              !isContradictoryCondition(dedup) &&
+              hasNonStatusDisjunct(dedup)
+            ) {
+              postNonStatus.push(dedup);
+              fPostNonStatus.push(dedup);
+              dPostNonStatus.push(dedup);
+            }
+          }
+          if (
+            dPostNonStatus.length > 0 &&
+            cfgStatusBranches &&
+            cfgStatusBranches.length > 0
+          ) {
+            const dCfgStatus: Condition[] = [];
+            for (const cs of cfgStatusBranches) {
+              pushSplitDirect(dCfgStatus, combineAndConditions(d, cs));
+            }
+            if (dCfgStatus.length > 0) {
+              const abs = postAbsorption && postAbsorption.length > 0
+                ? [...postAbsorption, ...dPostNonStatus]
+                : dPostNonStatus;
+              if (
+                filterUnsubsumedStatusBranches(dCfgStatus, dCfgStatus, abs)
+                  .statusKept.length > 0
+              ) {
+                pairedPostNonStatus.push(...dPostNonStatus);
+              }
+            }
+          }
+        }
+        if (fPostNonStatus.length > 0 && fPreStatus.length > 0) {
+          const fLivePre = extraAbsorptionNonStatus &&
+              extraAbsorptionNonStatus.length > 0
+            ? filterUnsubsumedStatusBranches(
+              fPreStatus,
+              fPreStatus,
+              extraAbsorptionNonStatus,
+            ).statusKept
+            : fPreStatus;
+          const fPostStatus: Condition[] = [];
+          for (const d of fLivePre) {
+            pushSplitDirect(
+              fPostStatus,
+              curCfg != null ? combineAndConditions(d, curCfg) : d,
+            );
+          }
+          if (fPostStatus.length > 0) {
+            const abs = postAbsorption && postAbsorption.length > 0
+              ? [...postAbsorption, ...fPostNonStatus]
+              : fPostNonStatus;
+            if (
+              filterUnsubsumedStatusBranches(fPostStatus, fPostStatus, abs)
+                .statusKept.length > 0
+            ) {
+              pairedPostNonStatus.push(...fPostNonStatus);
+            }
           }
         }
       }
@@ -7652,7 +7716,13 @@ function causalStopNodes(
         ).statusKept
         : postCandidates;
       const rawDirectStatus = buildDirectFrom(preStatus);
-      return { fwd, unsubsumedDirect, rawDirectStatus, postNonStatus };
+      return {
+        fwd,
+        unsubsumedDirect,
+        rawDirectStatus,
+        postNonStatus,
+        pairedPostNonStatus,
+      };
     };
 
     for (const { pred, forwarded, predProps, forwardFromPred } of candidates) {
@@ -7665,16 +7735,162 @@ function causalStopNodes(
           cfgAbsorption,
         )
       ) {
+        let predStatusInfo:
+          | {
+            rawDirectStatus: Condition[];
+            unsplitMixedStatus: Condition[];
+          }
+          | undefined;
+        let predStatusInfoComputed = false;
+        const getPredStatusInfo = () => {
+          if (!predStatusInfoComputed) {
+            predStatusInfoComputed = true;
+            const predStatusBranches: Condition[] = [];
+            for (const f of predProps) {
+              if (!containsStatusCheck(f)) continue;
+              for (const dist of splitDistributedStatusBranches(f)) {
+                const d = deduplicateAndTerms(dist);
+                if (
+                  !isDeadCondition(d) &&
+                  !isContradictoryCondition(d) &&
+                  containsStatusCheck(d)
+                ) {
+                  predStatusBranches.push(d);
+                }
+              }
+            }
+            if (predStatusBranches.length > 0) {
+              const predFwd = forwardFromPred(predStatusBranches);
+              const predDirect = directStatusFrom(predFwd);
+              const unsplitMixedStatus: Condition[] = [];
+              for (const pf of predFwd) {
+                const comb = curCfg != null
+                  ? combineAndConditions(pf, curCfg)
+                  : pf;
+                if (comb == null || isDeadCondition(comb)) continue;
+                for (
+                  const b of splitDistributedStatusBranches(toCondition(comb))
+                ) {
+                  const d = deduplicateAndTerms(b);
+                  if (
+                    !isDeadCondition(d) &&
+                    !isContradictoryCondition(d) &&
+                    containsStatusCheck(d) &&
+                    hasNonStatusDisjunct(d)
+                  ) {
+                    unsplitMixedStatus.push(d);
+                  }
+                }
+              }
+              predStatusInfo = {
+                rawDirectStatus: predDirect?.rawDirectStatus ?? [],
+                unsplitMixedStatus,
+              };
+            }
+          }
+          return predStatusInfo;
+        };
+        const predStatusCoversPostNonStatus = (
+          pairedPost: readonly Condition[],
+          branch: Condition,
+        ): boolean => {
+          const info = getPredStatusInfo();
+          if (!info) return false;
+          const { rawDirectStatus, unsplitMixedStatus } = info;
+          if (rawDirectStatus.length === 0 && unsplitMixedStatus.length === 0) {
+            return false;
+          }
+          // distribute status-bearing ORs in `branch` (ignoring wrappers) so
+          // sibling disjuncts contradicting `pns` or requiring another status
+          // check do not mask a live overlap on `pns`
+          const branchDisjuncts = distributeStatusDisjuncts(branch, 256, false)
+            .map(deduplicateAndTerms)
+            .filter(
+              (bd) =>
+                !isDeadCondition(bd) &&
+                !isContradictoryCondition(bd) &&
+                containsStatusCheck(bd),
+            );
+          if (branchDisjuncts.length === 0) return false;
+          for (const pns of pairedPost) {
+            for (const bd of branchDisjuncts) {
+              const pnsBranch = deduplicateAndTerms(bd.and(pns));
+              if (
+                isDeadCondition(pnsBranch) ||
+                isContradictoryCondition(pnsBranch)
+              ) {
+                continue;
+              }
+              for (const u of unsplitMixedStatus) {
+                const conj = deduplicateAndTerms(u.and(pnsBranch));
+                if (!isDeadCondition(conj) && !isContradictoryCondition(conj)) {
+                  return true;
+                }
+              }
+              if (
+                rawDirectStatus.length > 0 &&
+                coversCondition(rawDirectStatus, pnsBranch)
+              ) {
+                return true;
+              }
+              for (const s of rawDirectStatus) {
+                const conj = deduplicateAndTerms(s.and(pns));
+                if (isDeadCondition(conj) || isContradictoryCondition(conj)) {
+                  continue;
+                }
+                const slice = stripStatusForSlice(conj);
+                if (
+                  slice != null &&
+                  (isDeadCondition(slice) || isContradictoryCondition(slice))
+                ) {
+                  continue;
+                }
+                const branchSlice = slice != null
+                  ? deduplicateAndTerms(pnsBranch.and(slice))
+                  : pnsBranch;
+                if (
+                  isDeadCondition(branchSlice) ||
+                  isContradictoryCondition(branchSlice)
+                ) {
+                  continue;
+                }
+                if (coversCondition(rawDirectStatus, branchSlice)) {
+                  return true;
+                }
+              }
+            }
+          }
+          return false;
+        };
         const nextNeed = predProps.length > 0
           ? restrictNeedToForwarded(
             curNeed,
             predProps,
-            (stripped, branch) => {
-              const direct = directStatusFrom(forwardFromPred([stripped]));
+            (props, branch) => {
+              const direct = directStatusFrom(forwardFromPred(props));
               if (!direct) return false;
               if (
                 direct.unsubsumedDirect.length > 0 &&
                 coversCondition(direct.unsubsumedDirect, branch, postAbsorption)
+              ) {
+                return true;
+              }
+              // allow a single forwarded/config mixed-status split to cover
+              // `branch` via its own paired non-status + unsubsumed status
+              // slices only when `pred`'s status branches do not supply status
+              // on those non-status slices
+              if (
+                direct.unsubsumedDirect.length > 0 &&
+                direct.pairedPostNonStatus.length > 0 &&
+                !predStatusCoversPostNonStatus(
+                  direct.pairedPostNonStatus,
+                  branch,
+                ) &&
+                coversCondition(
+                  [...direct.unsubsumedDirect, ...direct.pairedPostNonStatus],
+                  branch,
+                  postAbsorption,
+                )
               ) {
                 return true;
               }
@@ -8962,21 +9178,38 @@ function coversWithConfig(
 function restrictNeedToForwarded(
   need: Condition,
   forwarded: readonly Condition[],
-  canStripStatus?: (stripped: Condition, branch: Condition) => boolean,
+  canStripStatus?: (
+    props: readonly Condition[],
+    branch: Condition,
+  ) => boolean,
 ): Condition {
   if (coversCondition(forwarded, need)) return need;
   const forwardedHasStatus = forwarded.some(containsStatusCheck);
   const sourceBranches: Condition[] = [];
   if (forwardedHasStatus) {
+    const statusBranches: Condition[] = [];
     for (const dist of splitDistributedStatusBranches(need)) {
       if (containsStatusCheck(dist)) {
         for (const exp of expandOrBranches(dist, 32, true)) {
           const d = deduplicateAndTerms(exp);
-          if (!isDeadCondition(d)) sourceBranches.push(d);
+          if (!isDeadCondition(d)) statusBranches.push(d);
         }
       } else {
         sourceBranches.push(dist);
       }
+    }
+    if (statusBranches.length > 1) {
+      const simplifiedStatus = simplifyOrBranches(statusBranches);
+      if (
+        simplifiedStatus.length > 0 &&
+        simplifiedStatus.length < statusBranches.length
+      ) {
+        sourceBranches.push(...simplifiedStatus);
+      } else {
+        sourceBranches.push(...statusBranches);
+      }
+    } else {
+      sourceBranches.push(...statusBranches);
     }
   } else {
     sourceBranches.push(...splitPropagatedOrBranches(need));
@@ -8988,6 +9221,40 @@ function restrictNeedToForwarded(
     }
     return splitLiterals;
   };
+  let statusBranchLiteralGroups: Condition[][] | undefined;
+  const getStatusBranchLiteralGroups =
+    (): readonly (readonly Condition[])[] => {
+      if (!statusBranchLiteralGroups) {
+        const entries: { key: string; lits: Condition[] }[] = [];
+        const seenGroup = new Set<string>();
+        for (const f of forwarded) {
+          if (!containsStatusCheck(f)) continue;
+          for (const dist of splitDistributedStatusBranches(f)) {
+            if (!containsStatusCheck(dist)) continue;
+            for (const exp of expandOrBranches(dist, 32, true)) {
+              if (!containsStatusCheck(exp)) continue;
+              const lits = collectStatusBranchLiterals([exp]);
+              if (lits.length === 0) continue;
+              lits.sort((a, b) => {
+                const ea = a.toExpression();
+                const eb = b.toExpression();
+                return ea < eb ? -1 : ea > eb ? 1 : 0;
+              });
+              const key = lits.map((l) => l.toExpression()).join("\0");
+              if (seenGroup.has(key)) continue;
+              seenGroup.add(key);
+              entries.push({ key, lits });
+            }
+          }
+        }
+        entries.sort((a, b) =>
+          a.lits.length - b.lits.length ||
+          (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+        );
+        statusBranchLiteralGroups = entries.map((e) => e.lits);
+      }
+      return statusBranchLiteralGroups;
+    };
   const tryDirectOrStripStatus = (sub: Condition): Condition | undefined => {
     if (coversCondition(forwarded, sub)) return sub;
     const subStripped = stripStatusConjuncts(sub);
@@ -8996,9 +9263,173 @@ function restrictNeedToForwarded(
       !isDeadCondition(subStripTarget) &&
       !isContradictoryCondition(subStripTarget) &&
       coversCondition(forwarded, subStripTarget) &&
-      canStripStatus?.(subStripTarget, sub) === true
+      canStripStatus?.([subStripTarget], sub) === true
     ) {
       return subStripTarget;
+    }
+    return undefined;
+  };
+  const applySplitLiteral = (
+    sub: Condition,
+    lit: Condition,
+  ): Condition | undefined => {
+    const litExpr = lit.toExpression();
+    const terms = hasWrapperOnlySources(sub, "&&")
+      ? [sub]
+      : sub[internal.flattenAnd]();
+    const andExprs = new Set(terms.map((t) => t.toExpression()));
+    andExprs.add(litExpr);
+    const out: Condition[] = [];
+    for (const term of terms) {
+      const ds = !hasAnyWrapperOnlySources(term)
+        ? term[internal.flattenOr]()
+        : [term];
+      if (ds.length > 1) {
+        if (
+          (!ds.some(containsStatusCheck) || containsStatusCheck(lit)) &&
+          ds.some((d) =>
+            d.toExpression() === litExpr ||
+            (!hasAnyWrapperOnlySources(d) &&
+              d[internal.flattenAnd]().every((dt) =>
+                andExprs.has(dt.toExpression())
+              ))
+          )
+        ) {
+          continue;
+        }
+        const kept = ds.filter((d) => {
+          const conj = deduplicateAndTerms(d.and(lit));
+          return !isDeadCondition(conj) && !isContradictoryCondition(conj);
+        });
+        if (kept.length === 0) return undefined;
+        if (kept.length === ds.length) {
+          out.push(term);
+        } else {
+          let orTerm = kept[0];
+          for (let i = 1; i < kept.length; i++) orTerm = orTerm.or(kept[i]);
+          out.push(orTerm);
+        }
+      } else {
+        out.push(term);
+      }
+    }
+    out.push(lit);
+    let conj = out[0];
+    for (let i = 1; i < out.length; i++) conj = conj.and(out[i]);
+    const res = deduplicateAndTerms(conj);
+    return isDeadCondition(res) || isContradictoryCondition(res)
+      ? undefined
+      : res;
+  };
+  // partition `sub` around a status branch's literals (`curAll` plus its O(k)
+  // De Morgan negated remainders) so multi-literal split-status diamonds
+  // resolve in linear size without exponential literal search
+  const resolveByStatusBranch = (
+    sub: Condition,
+    branchDepth: number,
+    budget: { remaining: number },
+    skipDirect = false,
+  ): Condition[] | undefined => {
+    if (!skipDirect) {
+      const direct = tryDirectOrStripStatus(sub);
+      if (direct != null) return [direct];
+    }
+    if (branchDepth <= 0 || budget.remaining <= 0) return undefined;
+    const subTerms = new Set(
+      sub[internal.flattenAnd]().map((t) => t.toExpression()),
+    );
+    for (const group of getStatusBranchLiteralGroups()) {
+      if (budget.remaining <= 0) break;
+      const extraLits: Condition[] = [];
+      let incompatible = false;
+      for (const lit of group) {
+        if (subTerms.has(lit.toExpression())) continue;
+        if (subTerms.has(lit.not().toExpression())) {
+          incompatible = true;
+          break;
+        }
+        extraLits.push(lit);
+      }
+      if (incompatible || extraLits.length === 0 || extraLits.length > 16) {
+        continue;
+      }
+      let curAll: Condition | undefined = sub;
+      for (const lit of extraLits) {
+        curAll = applySplitLiteral(curAll, lit);
+        if (!curAll) break;
+      }
+      if (!curAll) continue;
+      if (budget.remaining <= 0) break;
+      budget.remaining--;
+      const targetRes = tryDirectOrStripStatus(curAll);
+      if (!targetRes) continue;
+      let cur: Condition = sub;
+      const resolvedPieces: Condition[] = [];
+      const remaining = [...extraLits];
+      let failed = false;
+      while (remaining.length > 0 && !failed) {
+        let pickedIdx = -1;
+        let pickedPos: Condition | undefined;
+        let pickedNegRes: Condition | undefined;
+        for (let i = 0; i < remaining.length; i++) {
+          const lit = remaining[i];
+          const pos = applySplitLiteral(cur, lit);
+          const neg = applySplitLiteral(cur, lit.not());
+          if (!pos || !neg) {
+            continue;
+          }
+          if (budget.remaining <= 0) {
+            failed = true;
+            break;
+          }
+          budget.remaining--;
+          const negRes = tryDirectOrStripStatus(neg);
+          if (negRes != null) {
+            pickedIdx = i;
+            pickedPos = pos;
+            pickedNegRes = negRes;
+            break;
+          }
+        }
+        if (failed) break;
+        if (pickedIdx !== -1) {
+          if (pickedNegRes != null) resolvedPieces.push(pickedNegRes);
+          cur = pickedPos!;
+          remaining.splice(pickedIdx, 1);
+          continue;
+        }
+        if (branchDepth <= 1) {
+          failed = true;
+          break;
+        }
+        const lit = remaining.shift()!;
+        const pos = applySplitLiteral(cur, lit);
+        const neg = applySplitLiteral(cur, lit.not());
+        if (!pos || !neg) {
+          failed = true;
+          break;
+        }
+        const negSubRes = resolveByStatusBranch(
+          neg,
+          branchDepth - 1,
+          budget,
+        );
+        if (!negSubRes) {
+          failed = true;
+          break;
+        }
+        resolvedPieces.push(...negSubRes);
+        cur = pos;
+      }
+      if (!failed) {
+        const finalRes = cur.toExpression() === curAll.toExpression()
+          ? targetRes
+          : tryDirectOrStripStatus(cur);
+        if (finalRes != null) {
+          resolvedPieces.push(finalRes);
+          return resolvedPieces;
+        }
+      }
     }
     return undefined;
   };
@@ -9022,14 +9453,9 @@ function restrictNeedToForwarded(
       const negLit = lit.not();
       const negExpr = negLit.toExpression();
       if (subTerms.has(litExpr) || subTerms.has(negExpr)) continue;
-      const posSub = deduplicateAndTerms(sub.and(lit));
-      const negSub = deduplicateAndTerms(sub.and(negLit));
-      if (
-        isDeadCondition(posSub) ||
-        isContradictoryCondition(posSub) ||
-        isDeadCondition(negSub) ||
-        isContradictoryCondition(negSub)
-      ) {
+      const posSub = applySplitLiteral(sub, lit);
+      const negSub = applySplitLiteral(sub, negLit);
+      if (!posSub || !negSub) {
         continue;
       }
       budget.remaining--;
@@ -9059,16 +9485,31 @@ function restrictNeedToForwarded(
         !isDeadCondition(stripTarget) &&
         !isContradictoryCondition(stripTarget) &&
         coversCondition(forwarded, stripTarget) &&
-        (!forwardedHasStatus || canStripStatus?.(stripTarget, nb) === true)
+        (!forwardedHasStatus || canStripStatus?.([stripTarget], nb) === true)
       ) {
         branches.push(stripTarget);
         continue;
       }
       if (forwardedHasStatus) {
         let resolved: Condition[] | undefined;
-        if (getSplitLiterals().length > 0) {
+        if (getStatusBranchLiteralGroups().length > 0) {
+          const branchBudget = { remaining: 128 };
+          for (
+            let branchDepth = 1;
+            branchDepth <= 2 && !resolved;
+            branchDepth++
+          ) {
+            resolved = resolveByStatusBranch(
+              nb,
+              branchDepth,
+              branchBudget,
+              true,
+            );
+          }
+        }
+        if (!resolved && getSplitLiterals().length > 0) {
           const budget = { remaining: 64 };
-          for (let maxDepth = 1; maxDepth <= 2 && !resolved; maxDepth++) {
+          for (let maxDepth = 1; maxDepth <= 3 && !resolved; maxDepth++) {
             resolved = resolveSplitStatus(nb, maxDepth, budget, true);
           }
         }
@@ -9110,6 +9551,56 @@ function restrictNeedToForwarded(
     }
   }
   return simplifyOrConditions(branches) ?? conditions.isTrue();
+}
+
+function stripStatusForSlice(cond: Condition): Condition | undefined {
+  if (isAlwaysFalse(cond) || isContradictoryCondition(cond)) {
+    return conditions.isFalse();
+  }
+  if (!containsStatusCheck(cond)) return cond;
+  const orTerms = cond[internal.flattenOr]();
+  if (orTerms.length > 1) {
+    const kept: Condition[] = [];
+    let sawFalse = false;
+    for (const t of orTerms) {
+      const sub = stripStatusForSlice(t);
+      if (sub == null || isAlwaysTrue(sub)) return undefined;
+      if (isAlwaysFalse(sub) || isContradictoryCondition(sub)) {
+        sawFalse = true;
+        continue;
+      }
+      kept.push(sub);
+    }
+    if (kept.length === 0) {
+      return sawFalse ? conditions.isFalse() : undefined;
+    }
+    const simplified = simplifyOrConditions(kept);
+    return simplified == null || isAlwaysTrue(simplified)
+      ? undefined
+      : simplified;
+  }
+  const andTerms = cond[internal.flattenAnd]();
+  if (andTerms.length > 1) {
+    const kept: Condition[] = [];
+    for (const t of andTerms) {
+      const sub = stripStatusForSlice(t);
+      if (sub == null || isAlwaysTrue(sub)) continue;
+      if (isAlwaysFalse(sub) || isContradictoryCondition(sub)) {
+        return conditions.isFalse();
+      }
+      kept.push(sub);
+    }
+    if (kept.length === 0) return undefined;
+    let conj = kept[0];
+    for (let i = 1; i < kept.length; i++) {
+      conj = conj.and(kept[i]);
+    }
+    conj = deduplicateAndTerms(conj);
+    return isAlwaysFalse(conj) || isContradictoryCondition(conj)
+      ? conditions.isFalse()
+      : conj;
+  }
+  return undefined;
 }
 
 function collectStatusBranchLiterals(conds: readonly Condition[]): Condition[] {

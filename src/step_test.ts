@@ -28414,3 +28414,947 @@ Deno.test("mergeDepEdgeConds merges duplicate-expression sources regardless of u
     }
   }
 });
+
+Deno.test("restrictNeedToForwarded resolves depth-3+ split-status diamonds and paired mixed-status slices without bare always()", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const cVar = expr("matrix.c").equals("1");
+  const fVar = expr("matrix.f").equals("1");
+  const gVar = expr("matrix.g").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+  let big: Condition = expr("matrix.a0").equals("1").or(
+    expr("matrix.b0").equals("1"),
+  );
+  for (let i = 1; i < 6; i++) {
+    big = big.and(
+      expr(`matrix.a${i}`).equals("1").or(expr(`matrix.b${i}`).equals("1")),
+    );
+  }
+
+  // 1. depth-3 acyclic split-status diamond (`resolveByStatusBranch`)
+  {
+    const prefix = "rnf_fb_d3_ok";
+    const abc = a.and(b).and(cVar);
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: dRef.outputs.d.equals("1"),
+      run: "s",
+    });
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const gpRef = gp.dependsOn(
+      m.dependsOn(
+        step.if(a.not().and(cancelled))(s),
+        step.if(a.and(b.not()).and(cancelled))(s),
+        step.if(a.and(b).and(cVar.not()).and(cancelled))(s),
+      ),
+      step.if(abc.and(cancelled))(m.dependsOn(step.if(abc)(s))),
+      step.if(k.and(cancelled))(e1),
+      step.if(y)(e2),
+    );
+    const items: StepLike[] = [
+      step.if(x)(gpRef),
+      step.if(x.and(k.not()).and(cancelled))(e2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_S\n`) &&
+          out.indexOf(`- name: ${prefix}_S\n`) <
+            out.indexOf(`- name: ${prefix}_M\n`) &&
+          out.indexOf(`- name: ${prefix}_M\n`) <
+            out.indexOf(`- name: ${prefix}_GP\n`),
+        true,
+      );
+    }
+  }
+
+  // 2. depth-5 acyclic split-status diamonds (both flat `m.predProps` and
+  //    factored `m.predProps` sharing `x` with an unrelated root carrying
+  //    subsumed `failure()`): `resolveByStatusBranch` partitions `nb` around
+  //    `abcfg && cancelled()` in linear size and ignores the unrelated branch
+  for (const factored of [false, true]) {
+    const prefix = factored ? "rnf_fb_d5_fac_ok" : "rnf_fb_d5_ok";
+    const abcfg = a.and(b).and(cVar).and(fVar).and(gVar);
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: dRef.outputs.d.equals("1"),
+      run: "s",
+    });
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const other = step({ id: `${prefix}_o`, name: `${prefix}_O`, run: "o" });
+    const gpRef = gp.dependsOn(
+      m.dependsOn(
+        step.if(a.not().and(cancelled))(s),
+        step.if(a.and(b.not()).and(cancelled))(s),
+        step.if(a.and(b).and(cVar.not()).and(cancelled))(s),
+        step.if(a.and(b).and(cVar).and(fVar.not()).and(cancelled))(s),
+        step.if(a.and(b).and(cVar).and(fVar).and(gVar.not()).and(cancelled))(s),
+      ),
+      step.if(abcfg.and(cancelled))(m.dependsOn(step.if(abcfg)(s))),
+      step.if(k.and(cancelled))(e1),
+      step.if(y)(e2),
+    );
+    const gpGuard = factored ? x.and(p) : x;
+    const otherGuard = factored ? x.and(w) : w;
+    const items: StepLike[] = [
+      step.if(gpGuard)(gpRef),
+      step.if(otherGuard).dependsOn(m, step.if(failure)(m))(other),
+      step.if(gpGuard.and(k.not()).and(cancelled))(e2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_S\n`) &&
+          out.indexOf(`- name: ${prefix}_S\n`) <
+            out.indexOf(`- name: ${prefix}_M\n`) &&
+          out.indexOf(`- name: ${prefix}_M\n`) <
+            out.indexOf(`- name: ${prefix}_GP\n`),
+        true,
+      );
+    }
+  }
+
+  // 3. depth-1 mixed-status acyclic diamonds with an irrelevant subsumed
+  //    status branch on `m`: `n.config.if` with `s.config.if`, `n.config.if`
+  //    with `n -> step.if(failure)(s)`, and a single mixed `m -> n` edge
+  for (
+    const variant of [
+      "s_cfg_failure",
+      "n_edge_failure",
+      "m_edge_mixed",
+    ] as const
+  ) {
+    const prefix = `rnf_fb_mixcfg_${variant}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const mixedCond = a.and(failure).or(a.not());
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      ...(variant === "m_edge_mixed" ? {} : { if: mixedCond }),
+      run: "n",
+    });
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: variant === "n_edge_failure"
+        ? dRef.outputs.d.equals("1")
+        : failure.and(dRef.outputs.d.equals("1")),
+      run: "s",
+    });
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const nRef = variant === "n_edge_failure"
+      ? n.dependsOn(step.if(failure)(s))
+      : n.dependsOn(s);
+    const mDep = variant === "m_edge_mixed"
+      ? m.dependsOn(step.if(mixedCond)(nRef))
+      : m.dependsOn(nRef);
+    const gpRef = gp.dependsOn(
+      step.if(p)(m),
+      step.if(p.and(cancelled))(m),
+      mDep,
+      step.if(k.and(failure))(e1),
+      step.if(y)(e2),
+    );
+    const items: StepLike[] = [
+      step.if(x)(gpRef),
+      step.if(x.and(k.not()).and(failure))(e2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_S\n`) &&
+          out.indexOf(`- name: ${prefix}_S\n`) <
+            out.indexOf(`- name: ${prefix}_N\n`) &&
+          out.indexOf(`- name: ${prefix}_N\n`) <
+            out.indexOf(`- name: ${prefix}_M\n`) &&
+          out.indexOf(`- name: ${prefix}_M\n`) <
+            out.indexOf(`- name: ${prefix}_GP\n`),
+        true,
+      );
+    }
+  }
+
+  // 4. depth-3 and depth-5 cyclic mixed-`curCfg` probes (including collapsed
+  //    `m.predProps = [x || (x && abcfg && cancelled())]`) preserve `p1`'s
+  //    status requirement so cycle-member spoiler `gp` cannot enter `stopNodes`
+  for (const depth of [3, 5] as const) {
+    const prefix = `rnf_fb_d${depth}_cyc`;
+    const prod = depth === 3
+      ? a.and(b).and(cVar)
+      : a.and(b).and(cVar).and(fVar).and(gVar);
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const wStep = step({
+      id: `${prefix}_w`,
+      name: `${prefix}_W`,
+      if: bStep.outputs.b.equals("1"),
+      run: "w",
+    });
+    const negDisjuncts = depth === 3
+      ? [
+        a.not(),
+        a.and(b.not()),
+        a.and(b).and(cVar.not()),
+      ]
+      : [
+        a.not(),
+        a.and(b.not()),
+        a.and(b).and(cVar.not()),
+        a.and(b).and(cVar).and(fVar.not()),
+        a.and(b).and(cVar).and(fVar).and(gVar.not()),
+      ];
+    let nCfg: Condition = prod;
+    for (const nd of negDisjuncts) nCfg = nCfg.or(nd.and(cancelled));
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: nCfg,
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    let p2Guard = negDisjuncts[0];
+    for (let i = 1; i < negDisjuncts.length; i++) {
+      p2Guard = p2Guard.or(negDisjuncts[i]);
+    }
+    const items: StepLike[] = depth === 3
+      ? [
+        step.dependsOn(step.if(x.and(prod))(m), step.if(y)(e1))(gp),
+        step.if(x.and(cancelled))(e1),
+        step.if(x.and(cancelled)).dependsOn(c)(wStep),
+        step.if(x.and(prod).and(cancelled)).dependsOn(m.dependsOn(nRef))(p1),
+        step.if(x.and(p2Guard)).dependsOn(
+          m.dependsOn(
+            ...negDisjuncts.map((nd) => step.if(nd.and(cancelled))(nRef)),
+          ),
+        )(p2),
+      ]
+      : [
+        step.dependsOn(
+          step.if(x.and(prod))(m),
+          step.if(x.and(k).and(cancelled))(e1),
+          step.if(y)(e2),
+        )(gp),
+        step.if(x.and(k.not()).and(cancelled))(e2),
+        step.if(x.and(cancelled)).dependsOn(c)(wStep),
+        step.if(x.and(prod).and(cancelled)).dependsOn(m.dependsOn(nRef))(p1),
+        step.if(x.and(p2Guard)).dependsOn(
+          m.dependsOn(
+            ...negDisjuncts.map((nd) => step.if(nd.and(cancelled))(nRef)),
+          ),
+        )(p2),
+      ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 5. cyclic soundness probes for paired-postNonStatus guarding and linear
+  //    branch splitting: depth-4 over-cap split edges, unrelated-literal budget
+  //    pressure, wrapper-only status source, non-over-cap sibling edges, and
+  //    `rnf_cap_pre_synth_cyc` with an unrelated unsubsumed `curCfg` branch
+  {
+    // 5a. depth-4 over-cap split edges (`acfg` non-status vs `b && cancelled()`)
+    const prefix = "rnf_fb_cap_d4_cyc";
+    const acfg = a.and(cVar).and(fVar).and(gVar);
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(
+      x.and(big).and(acfg.or(b)).and(bStep.outputs.b.equals("1")),
+    )(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, run: "n" });
+    const nRef = n.dependsOn(
+      step.if(x.and(big).and(cancelled).and(acfg.or(b)))(c),
+    );
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(big).and(acfg))(m), step.if(y)(e1))(gp),
+      step.if(x.and(big).and(cancelled).and(acfg.or(b)))(e1),
+      step.if(x.and(big).and(acfg).and(cancelled)).dependsOn(
+        m.dependsOn(step.if(acfg)(nRef)),
+      )(p1),
+      step.if(x.and(big).and(b)).dependsOn(
+        m.dependsOn(step.if(b.and(cancelled))(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  {
+    // 5b. depth-2 mixed-`curCfg` cyclic probe with 8 unrelated literals on `m`
+    const prefix = "rnf_fb_budget_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const other = step({ id: `${prefix}_o`, name: `${prefix}_O`, run: "o" });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const wStep = step({
+      id: `${prefix}_w`,
+      name: `${prefix}_W`,
+      if: bStep.outputs.b.equals("1"),
+      run: "w",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.and(b)
+        .or(a.not().and(cancelled))
+        .or(a.and(b.not()).and(cancelled)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    let noise: Condition = w;
+    for (let i = 0; i < 8; i++) {
+      noise = noise.and(expr(`matrix.u${i}`).equals("1"));
+    }
+    const items: StepLike[] = [
+      step.if(w).dependsOn(m, step.if(noise.and(failure))(m))(other),
+      step.dependsOn(step.if(x.and(a).and(b))(m), step.if(y)(e1))(gp),
+      step.if(x.and(cancelled))(e1),
+      step.if(x.and(cancelled)).dependsOn(c)(wStep),
+      step.if(x.and(a).and(b).and(cancelled)).dependsOn(m.dependsOn(nRef))(p1),
+      step.if(x.and(a.not().or(b.not()))).dependsOn(
+        m.dependsOn(
+          step.if(a.not().and(cancelled))(nRef),
+          step.if(a.and(b.not()).and(cancelled))(nRef),
+        ),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  {
+    // 5c. depth-1 wrapper-only source on `p1`'s `a && cancelled()`
+    const prefix = "rnf_fb_wrap_cyc";
+    const aux = step({
+      id: `${prefix}_aux`,
+      name: `${prefix}_AUX`,
+      run: "aux",
+      outputs: ["v"],
+    });
+    const innerAC = a.and(cancelled);
+    const rawNegAC = new ExpressionValue(innerAC.toExpression(), aux).not();
+    const wrappedAC = innerAC.not().and(rawNegAC).not();
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const wStep = step({
+      id: `${prefix}_w`,
+      name: `${prefix}_W`,
+      if: bStep.outputs.b.equals("1"),
+      run: "w",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.or(a.not().and(cancelled)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(a))(m), step.if(y)(e1))(gp),
+      step.if(x.and(cancelled))(e1),
+      step.if(x.and(cancelled)).dependsOn(c)(wStep),
+      step.if(x.and(wrappedAC)).dependsOn(m.dependsOn(nRef))(p1),
+      step.if(x.and(a.not())).dependsOn(
+        m.dependsOn(step.if(a.not().and(cancelled))(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  {
+    // 5d. non-over-cap multi-branch sibling edges (`a` vs `b && cancelled()`)
+    const prefix = "rnf_fb_multi_edge_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(x.and(a.or(b)).and(bStep.outputs.b.equals("1")))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, run: "n" });
+    const nRef = n.dependsOn(step.if(x.and(cancelled).and(a.or(b)))(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(a))(m), step.if(y)(e1))(gp),
+      step.if(x.and(cancelled).and(a.or(b)))(e1),
+      step.if(x.and(a).and(k).and(cancelled)).dependsOn(
+        m.dependsOn(step.if(a)(nRef)),
+      )(p1),
+      step.if(x.and(b)).dependsOn(
+        m.dependsOn(step.if(b.and(cancelled))(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  {
+    // 5e. `rnf_cap_pre_synth_cyc` with an unrelated unsubsumed `z && cancelled()`
+    //     branch on `n.config.if`
+    const prefix = "rnf_fb_presynth_unsub_cyc";
+    const buildJob = job(`${prefix}_build`, {
+      runsOn: "ubuntu-latest",
+      steps: [
+        step({
+          id: "out",
+          run: "echo ok=1 >> $GITHUB_OUTPUT",
+          outputs: ["ok"],
+        }),
+      ],
+      outputs: { ok: expr("steps.out.outputs.ok") },
+    });
+    const inner = k.and(failure).or(k.and(cancelled));
+    const rawNeg = new ExpressionValue(inner.toExpression(), buildJob).not();
+    const wrapperJobOr = inner.not().and(rawNeg).not();
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const wStep = step({
+      id: `${prefix}_w`,
+      name: `${prefix}_W`,
+      if: bStep.outputs.b.equals("1"),
+      run: "w",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: k.or(z.and(cancelled)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(big).and(k))(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(big))(m), step.if(y)(e1))(gp),
+      step.if(x.and(big).and(k))(n),
+      step.if(x.and(big).and(wrapperJobOr))(e1),
+      step.if(x.and(big).and(wrapperJobOr)).dependsOn(c)(wStep),
+      step.if(x.and(big).and(cancelled)).dependsOn(
+        m.dependsOn(step.if(failure)(nRef), step.if(failure.not())(nRef)),
+      )(p1),
+      step.if(x.and(big).and(failure)).dependsOn(nRef)(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () =>
+          workflow({
+            name: "test",
+            on: {},
+            jobs: [
+              buildJob,
+              { id: "j", runsOn: "ubuntu-latest", steps: list },
+            ],
+          }).toYamlString(),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  {
+    // 5f. depth-1 over-cap wrapped status disjunction `(a && cancelled()) ||
+    //     (!a && failure())` under `curCfg = a || (!a && failure())`
+    const prefix = "rnf_fb_wrapor_cfg_cyc";
+    const buildJob = job(`${prefix}_build`, {
+      runsOn: "ubuntu-latest",
+      steps: [
+        step({
+          id: "out",
+          run: "echo ok=1 >> $GITHUB_OUTPUT",
+          outputs: ["ok"],
+        }),
+      ],
+      outputs: { ok: expr("steps.out.outputs.ok") },
+    });
+    const inner = a.and(cancelled).or(a.not().and(failure));
+    const rawNeg = new ExpressionValue(inner.toExpression(), buildJob).not();
+    const wrappedOr = inner.not().and(rawNeg).not();
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const wStep = step({
+      id: `${prefix}_w`,
+      name: `${prefix}_W`,
+      if: bStep.outputs.b.equals("1"),
+      run: "w",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.or(a.not().and(failure)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(big))(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(big).and(a))(m), step.if(y)(e1))(gp),
+      step.if(x.and(big).and(wrappedOr))(e1),
+      step.if(x.and(big).and(wrappedOr)).dependsOn(c)(wStep),
+      step.if(x.and(big).and(a).and(cancelled)).dependsOn(m.dependsOn(nRef))(
+        p1,
+      ),
+      step.if(x.and(big).and(a.not())).dependsOn(
+        m.dependsOn(step.if(a.not().and(failure))(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () =>
+          workflow({
+            name: "test",
+            on: {},
+            jobs: [
+              buildJob,
+              { id: "j", runsOn: "ubuntu-latest", steps: list },
+            ],
+          }).toYamlString(),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});
