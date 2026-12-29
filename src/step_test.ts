@@ -22699,3 +22699,281 @@ Deno.test("hasLiveStatusBranch detects cross-conjunct contradictions after skipp
     );
   }
 });
+
+Deno.test("coversCondition preserves hasDirectStatus for explicit always() and tautology-status conjuncts", () => {
+  setup();
+  const w = expr("matrix.w").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const always = conditions.status.always();
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  const stepBlock = (yaml: string, name: string): string => {
+    const marker = `- name: ${name}\n`;
+    const start = yaml.indexOf(marker);
+    assertEquals(start >= 0, true);
+    const next = yaml.indexOf("\n      - name: ", start + marker.length);
+    return next >= 0 ? yaml.slice(start, next) : yaml.slice(start);
+  };
+
+  // 1. direct explicit `x && always()` alongside subsuming non-status `x`
+  //    (with and without `curCfg`, plus tautology-OR `x && (z || always())`)
+  for (
+    const [
+      prefix,
+      cIf,
+      aNonStatusCond,
+      aAlwaysCond,
+      eAlwaysCond,
+      expectDContains,
+    ] of [
+      [
+        "cads_direct",
+        undefined,
+        x,
+        x.and(always),
+        x.and(always),
+        "matrix.x == '1' && always()",
+      ],
+      [
+        "cads_cfg",
+        p,
+        x,
+        x.and(always),
+        x.and(p).and(always),
+        "matrix.x == '1' && matrix.p == '1' && always()",
+      ],
+      [
+        "cads_taut_or",
+        undefined,
+        x,
+        x.and(z.or(always)),
+        x.and(always),
+        "always()",
+      ],
+    ] as const
+  ) {
+    const a = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: a.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: cIf
+        ? cIf.and(dRef.outputs.d.equals("1"))
+        : dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const items: StepLike[] = [
+      step.if(eAlwaysCond)(b),
+      step.if(aNonStatusCond).dependsOn(c)(a),
+      step.if(aAlwaysCond).dependsOn(c)(a),
+      step.if(y).dependsOn(e)(a),
+      step.if(cIf ? x.and(cIf) : x)(e),
+      step.if(eAlwaysCond)(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertStringIncludes(stepBlock(out, `${prefix}_D`), expectDContains);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_A\n`) &&
+          out.indexOf(`- name: ${prefix}_A\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+
+  // 2. raw distribution and expansion of factored explicit `always()` branches
+  //    through an intermediate `m` (`curCfg = undefined`):
+  //    (a) `cads_expand`: `(x || z) && always()` subsumed by `x || z` requires
+  //        raw `expandOrBranches` to expose `x && always()` with `hasDirectStatus`
+  //    (b) `cads_dist`: over-cap `big` (64 > 32 branches) with `big && (w ||
+  //        (z && always()))` subsumed by `big && z` requires raw
+  //        `distributeStatusDisjuncts` to expose `big && z && always()`
+  {
+    let big: Condition = expr("matrix.a0").equals("1").or(
+      expr("matrix.b0").equals("1"),
+    );
+    for (let i = 1; i < 6; i++) {
+      big = big.and(
+        expr(`matrix.a${i}`).equals("1").or(expr(`matrix.b${i}`).equals("1")),
+      );
+    }
+    for (
+      const [prefix, aNonStatus, aStatus, needCond] of [
+        ["cads_expand", x.or(z), x.or(z).and(always), x.and(always)],
+        [
+          "cads_dist",
+          big.and(z),
+          big.and(w.or(z.and(always))),
+          big.and(z).and(always),
+        ],
+      ] as const
+    ) {
+      const a = step({
+        id: `${prefix}_a`,
+        name: `${prefix}_A`,
+        run: "a",
+        outputs: ["a"],
+      });
+      const b = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: a.outputs.a.equals("1"),
+        run: "b",
+        outputs: ["b"],
+      });
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+        run: "c",
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const pCov = step({
+        id: `${prefix}_pc`,
+        name: `${prefix}_PC`,
+        run: "pc",
+      });
+      const m = step.dependsOn(step.if(needCond)(c))(
+        step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" }),
+      );
+      const items: StepLike[] = [
+        step.if(needCond)(b),
+        step.if(aNonStatus).dependsOn(m)(pCov),
+        step.if(aStatus).dependsOn(m)(a),
+        step.if(y).dependsOn(e)(a),
+        step.if(needCond)(e),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertStringIncludes(stepBlock(out, `${prefix}_D`), "always()");
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_A\n`) &&
+            out.indexOf(`- name: ${prefix}_A\n`) <
+              out.indexOf(`- name: ${prefix}_B\n`),
+          true,
+        );
+      }
+    }
+  }
+
+  // 3. cyclic probe: `coversWithConfig` must still reject `always()` synthesized
+  //    from subsumed complementary status branches (`x && failure()` +
+  //    `x && !failure()`) combined with `curCfg = p`
+  {
+    const a1 = step({
+      id: "cads_comp_cfg_a1",
+      name: "cads_comp_cfg_A1",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const a2 = step({
+      id: "cads_comp_cfg_a2",
+      name: "cads_comp_cfg_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const pCov = step({
+      id: "cads_comp_cfg_pc",
+      name: "cads_comp_cfg_PC",
+      run: "pc",
+      outputs: ["p"],
+    });
+    const b = step({
+      id: "cads_comp_cfg_b",
+      name: "cads_comp_cfg_B",
+      if: a1.outputs.a1.equals("1")
+        .and(a2.outputs.a2.equals("1"))
+        .and(pCov.outputs.p.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({
+      id: "cads_comp_cfg_d",
+      name: "cads_comp_cfg_D",
+      run: "d",
+      outputs: ["d"],
+    });
+    const c = step({
+      id: "cads_comp_cfg_c",
+      name: "cads_comp_cfg_C",
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: "cads_comp_cfg_e",
+      name: "cads_comp_cfg_E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const needCond = q.and(x).and(p).and(cancelled);
+    const m = step.dependsOn(step.if(needCond)(c))(
+      step({
+        id: "cads_comp_cfg_m",
+        name: "cads_comp_cfg_M",
+        if: p,
+        run: "m",
+      }),
+    );
+    const items: StepLike[] = [
+      step.if(needCond).dependsOn(m)(b),
+      step.if(x.or(needCond)).dependsOn(m)(pCov),
+      step.if(x.and(failure)).dependsOn(m)(a1),
+      step.if(x.and(failure.not())).dependsOn(m)(a2),
+      step.if(k).dependsOn(e)(a1),
+      step.if(needCond)(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});

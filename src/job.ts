@@ -7756,19 +7756,37 @@ function coversWithConfig(
 
   // retain individual `forwarded` branches and status-only merges alongside
   // `merged` so pre-`curCfg` absorption against an unrelated non-status branch
-  // does not erase a direct split-diamond status cover (e.g. `{m1, m2}`)
+  // does not erase a direct split-diamond status cover (e.g. `{m1, m2}`); track
+  // branches originating only from `simplifyOrConditions` merges so synthesized
+  // `always()` cannot masquerade as an explicit raw `always()`
   const directCombined: Condition[] = [];
   const seenDirect = new Set<string>();
-  const addDirect = (cond: ConditionLike | undefined) => {
+  const rawDirectExprs = new Set<string>();
+  const synthesizedDirectExprs = new Set<string>();
+  const addDirect = (cond: ConditionLike | undefined, isRaw: boolean) => {
     if (cond == null || isDeadCondition(cond)) return;
     const c = toCondition(cond);
+    const flats = hasWrapperOnlySources(c, "||")
+      ? [c]
+      : c[internal.flattenOr]();
+    for (const flat of flats) {
+      const flatExpr = deduplicateAndTerms(flat).toExpression();
+      if (isRaw) {
+        rawDirectExprs.add(flatExpr);
+      } else if (!rawDirectExprs.has(flatExpr)) {
+        synthesizedDirectExprs.add(flatExpr);
+      }
+    }
     const expr = c.toExpression();
     if (!seenDirect.has(expr)) {
       seenDirect.add(expr);
       directCombined.push(c);
     }
   };
-  addDirect(combineAndConditions(merged, curCfg));
+  for (const f of forwarded) {
+    addDirect(combineAndConditions(f, curCfg), true);
+  }
+  addDirect(combineAndConditions(merged, curCfg), false);
   const needHasStatus = containsStatusCheck(need);
   if (needHasStatus) {
     const flatForwarded = forwarded.flatMap((c) =>
@@ -7780,11 +7798,9 @@ function coversWithConfig(
     ) {
       addDirect(
         combineAndConditions(simplifyOrConditions(statusBranches), curCfg),
+        false,
       );
     }
-  }
-  for (const f of forwarded) {
-    addDirect(combineAndConditions(f, curCfg));
   }
   if (directCombined.length === 0) return false;
 
@@ -7834,6 +7850,7 @@ function coversWithConfig(
     need,
     cfgAbsorption ?? extraAbsorptionNonStatus,
     statusSource,
+    synthesizedDirectExprs.size > 0 ? synthesizedDirectExprs : undefined,
   );
 }
 
@@ -7957,6 +7974,7 @@ function coversCondition(
   need: Condition,
   extraAbsorptionNonStatus?: readonly Condition[],
   statusSource?: readonly Condition[],
+  synthesizedDirectExprs?: ReadonlySet<string>,
 ): boolean {
   if (forwarded.length === 0) return false;
   const hasWrappers = forwarded.some(hasAnyWrapperOnlySources);
@@ -8011,7 +8029,7 @@ function coversCondition(
   const coverEntries: { terms: Set<string>; hasDirectStatus: boolean }[] = [];
   const seenCoverExprs = new Set<string>();
   const coverTermConds = new Map<string, Condition>();
-  const addCover = (cond: Condition) => {
+  const addCover = (cond: Condition, allowTautologyStatus: boolean) => {
     if (isAlwaysFalse(cond)) return;
     const expr = cond.toExpression();
     if (seenCoverExprs.has(expr)) return;
@@ -8019,13 +8037,17 @@ function coversCondition(
     const terms = new Set<string>();
     let hasDirectStatus = false;
     for (const child of cond[internal.flattenAnd]()) {
-      if (!isTautologyConjunct(child)) {
-        const termExpr = child.toExpression();
-        terms.add(termExpr);
-        if (containsStatusCheck(child)) hasDirectStatus = true;
-        if (!coverTermConds.has(termExpr)) {
-          coverTermConds.set(termExpr, child);
+      if (isTautologyConjunct(child)) {
+        if (allowTautologyStatus && containsStatusCheck(child)) {
+          hasDirectStatus = true;
         }
+        continue;
+      }
+      const termExpr = child.toExpression();
+      terms.add(termExpr);
+      if (containsStatusCheck(child)) hasDirectStatus = true;
+      if (!coverTermConds.has(termExpr)) {
+        coverTermConds.set(termExpr, child);
       }
     }
     coverEntries.push({
@@ -8033,12 +8055,27 @@ function coversCondition(
       hasDirectStatus,
     });
   };
-  for (const c of rawInput) addCover(c);
-  for (const c of simplifiedInput) addCover(c);
-  for (const c of unexpandedInput) addCover(c);
-  for (const c of rawBranches) addCover(c);
-  for (const c of expandedInput) addCover(c);
-  for (const c of mergedBranches) addCover(c);
+  for (const c of rawInput) {
+    const allowTautologyStatus = !synthesizedDirectExprs?.has(c.toExpression());
+    addCover(c, allowTautologyStatus);
+    if (allowTautologyStatus && containsStatusCheck(c)) {
+      // distribute and expand raw explicit status branches before
+      // `simplifyOrBranches` so explicit `always()` on factored branches
+      // preserves `hasDirectStatus` without admitting `complementEliminate`-
+      // synthesized `always()`
+      for (const dist of distributeStatusDisjuncts(c, 256, false)) {
+        addCover(deduplicateAndTerms(dist), true);
+        for (const exp of expandOrBranches(dist, 32, false)) {
+          addCover(deduplicateAndTerms(exp), true);
+        }
+      }
+    }
+  }
+  for (const c of simplifiedInput) addCover(c, false);
+  for (const c of unexpandedInput) addCover(c, false);
+  for (const c of rawBranches) addCover(c, false);
+  for (const c of expandedInput) addCover(c, false);
+  for (const c of mergedBranches) addCover(c, false);
   if (
     needHasStatus &&
     extraAbsorptionNonStatus &&
@@ -8046,7 +8083,7 @@ function coversCondition(
   ) {
     const rawStatusOnly = rawInput.filter(containsStatusCheck);
     if (rawStatusOnly.length > 0 && rawStatusOnly.length < rawInput.length) {
-      for (const c of simplifyOrBranches(rawStatusOnly)) addCover(c);
+      for (const c of simplifyOrBranches(rawStatusOnly)) addCover(c, false);
     }
   }
   if (hasWrappers) {
@@ -8056,7 +8093,7 @@ function coversCondition(
     for (const c of mergedBranches) {
       for (const dist of distributeStatusDisjuncts(c, 256, false)) {
         for (const exp of expandOrBranches(dist, 32, false)) {
-          addCover(deduplicateAndTerms(exp));
+          addCover(deduplicateAndTerms(exp), false);
         }
       }
     }
@@ -8093,7 +8130,7 @@ function coversCondition(
     coverEntries.some(
       (cover) =>
         cover.terms.size === 0 &&
-        (!needHasStatus || hasUnabsorbedStatusCover),
+        (!needHasStatus || hasUnabsorbedStatusCover || cover.hasDirectStatus),
     )
   ) {
     return true;
