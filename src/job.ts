@@ -8908,15 +8908,14 @@ function runAbsorptionPass(
     const cover = findOrCover(j, termSets, absorbed, preserveStatusChecks);
     if (!cover) continue;
     absorbed.add(j);
-    for (const { branch, coverIndices } of cover) {
+    for (const { donors, coverIndices } of cover) {
       for (const i of coverIndices) {
-        termSets[i].condition = mergeMatchingAndChildSources(
-          mergeMatchingAndChildSources(
+        for (const donor of donors) {
+          termSets[i].condition = mergeMatchingAndChildSources(
             termSets[i].condition,
-            termSets[j].condition,
-          ),
-          branch,
-        );
+            donor,
+          );
+        }
       }
     }
   }
@@ -8926,62 +8925,142 @@ function runAbsorptionPass(
     .map(({ condition }) => condition);
 }
 
+const MAX_OR_COVER_STEPS = 64;
+
+function dedupAndChildren(children: readonly Condition[]): Condition[] {
+  const byExpr = new Map<string, Condition>();
+  for (const child of children) {
+    const expr = child.toExpression();
+    const prev = byExpr.get(expr);
+    byExpr.set(expr, prev ? mergeDuplicateSources(prev, child) : child);
+  }
+  return [...byExpr.values()];
+}
+
 function findOrCover(
   j: number,
   termSets: readonly { condition: Condition; terms: Set<string> }[],
   absorbed: ReadonlySet<number>,
   preserveStatusChecks: boolean,
-): { branch: Condition; coverIndices: number[] }[] | undefined {
+): { donors: Condition[]; coverIndices: number[] }[] | undefined {
   const jCond = termSets[j].condition;
-  const jChildren = jCond[internal.flattenAnd]();
+  const rootChildren = dedupAndChildren(jCond[internal.flattenAnd]());
   if (hasWrapperOnlySources(jCond, "&&")) return undefined;
   const requireStatusCheckCover = preserveStatusChecks &&
     containsStatusCheck(jCond);
 
-  for (const disjunct of jChildren) {
-    const disjunctBranches = disjunct[internal.flattenOr]();
-    if (disjunctBranches.length <= 1) continue;
-    if (hasWrapperOnlySources(disjunct, "||")) continue;
-    if (disjunctBranches.some((o) => hasWrapperOnlySources(o, "&&"))) {
-      continue;
-    }
+  const budget = { remaining: MAX_OR_COVER_STEPS };
 
-    const disjunctExpr = disjunct.toExpression();
-    const cover: { branch: Condition; coverIndices: number[] }[] = [];
-    let allCovered = true;
-    let anyStatusCheckCover = false;
-    for (const branch of disjunctBranches) {
-      const expanded = new Set<string>();
-      for (const t of termSets[j].terms) {
-        if (t !== disjunctExpr) expanded.add(t);
-      }
-      for (const t of branch[internal.getAndTerms]()) {
-        expanded.add(t);
-      }
-      const coverIndices: number[] = [];
-      for (let i = 0; i < termSets.length; i++) {
-        if (i === j || absorbed.has(i)) continue;
-        if (isSubsetOf(termSets[i].terms, expanded)) {
-          coverIndices.push(i);
-          if (containsStatusCheck(termSets[i].condition)) {
-            anyStatusCheckCover = true;
-          }
+  const directCoverOf = (
+    terms: ReadonlySet<string>,
+  ): { coverIndices: number[]; hasStatusCheck: boolean } => {
+    const coverIndices: number[] = [];
+    let hasStatusCheck = false;
+    for (let i = 0; i < termSets.length; i++) {
+      if (i === j || absorbed.has(i)) continue;
+      if (isSubsetOf(termSets[i].terms, terms)) {
+        coverIndices.push(i);
+        if (containsStatusCheck(termSets[i].condition)) {
+          hasStatusCheck = true;
         }
       }
-      if (coverIndices.length === 0) {
-        allCovered = false;
-        break;
-      }
-      cover.push({ branch, coverIndices });
     }
-    if (allCovered && (!requireStatusCheckCover || anyStatusCheckCover)) {
-      return cover;
+    return { coverIndices, hasStatusCheck };
+  };
+
+  const coverConjunction = (
+    children: readonly Condition[],
+    mustIncludeStatusCheck: boolean,
+  ): {
+    cover: { donors: Condition[]; coverIndices: number[] }[];
+    hasStatusCheck: boolean;
+  } | undefined => {
+    let fallback:
+      | {
+        cover: { donors: Condition[]; coverIndices: number[] }[];
+        hasStatusCheck: boolean;
+      }
+      | undefined;
+
+    for (let idx = 0; idx < children.length; idx++) {
+      const disjunct = children[idx];
+      const disjunctBranches = disjunct[internal.flattenOr]();
+      if (disjunctBranches.length <= 1) continue;
+      if (hasWrapperOnlySources(disjunct, "||")) continue;
+      if (disjunctBranches.some((o) => hasWrapperOnlySources(o, "&&"))) {
+        continue;
+      }
+      if (budget.remaining <= 0) break;
+      budget.remaining--;
+
+      const restChildren = children.filter((_, k) => k !== idx);
+      const cover: { donors: Condition[]; coverIndices: number[] }[] = [];
+      let allCovered = true;
+      let anyStatusCheckCover = false;
+
+      for (const branch of disjunctBranches) {
+        const nextChildren = dedupAndChildren([
+          ...restChildren,
+          ...branch[internal.flattenAnd](),
+        ]);
+        const nextTerms = new Set(nextChildren.map((c) => c.toExpression()));
+        const direct = directCoverOf(nextTerms);
+        if (direct.coverIndices.length > 0) {
+          cover.push({
+            donors: nextChildren,
+            coverIndices: direct.coverIndices,
+          });
+          if (direct.hasStatusCheck) {
+            anyStatusCheckCover = true;
+          } else if (requireStatusCheckCover && !anyStatusCheckCover) {
+            const statusSub = coverConjunction(nextChildren, true);
+            if (statusSub) {
+              cover.push(...statusSub.cover);
+              anyStatusCheckCover = true;
+            }
+          }
+          continue;
+        }
+        const sub = coverConjunction(nextChildren, false);
+        if (!sub) {
+          allCovered = false;
+          break;
+        }
+        cover.push(...sub.cover);
+        if (sub.hasStatusCheck) anyStatusCheckCover = true;
+      }
+
+      if (allCovered) {
+        if (anyStatusCheckCover || !requireStatusCheckCover) {
+          return { cover, hasStatusCheck: anyStatusCheckCover };
+        }
+        fallback ??= { cover, hasStatusCheck: false };
+      }
+    }
+
+    return mustIncludeStatusCheck ? undefined : fallback;
+  };
+
+  const result = coverConjunction(rootChildren, requireStatusCheckCover);
+  if (!result) return undefined;
+  if (requireStatusCheckCover) {
+    // carry sources onto any non-status strict-subset covers skipped by the
+    // strict-subset pass while preserveStatusChecks is active
+    const rootDirect = directCoverOf(termSets[j].terms);
+    if (rootDirect.coverIndices.length > 0) {
+      result.cover.push({
+        donors: rootChildren,
+        coverIndices: rootDirect.coverIndices,
+      });
     }
   }
-  return undefined;
+  return result.cover;
 }
 
-function isSubsetOf(a: Set<string>, b: Set<string>): boolean {
+function isSubsetOf(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): boolean {
   for (const term of a) {
     if (!b.has(term)) return false;
   }
