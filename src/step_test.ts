@@ -13193,31 +13193,261 @@ Deno.test("coversCondition handles expression-wide status checks and compound al
     );
   }
 
-  // over-cap OR-covered absorbed status check: 32 plain branches plus an
-  // unexpanded `(z0 || z1) && failure()` must set hasUnabsorbedStatusCover =
-  // false (matching applyAbsorption) so `a` does not cover `a && failure()`
+  // over-cap OR-covered absorbed status checks: each status branch exceeds
+  // expandOrBranches's 32-branch cap on its own so it reaches
+  // `isSubsumedByNonStatus` unexpanded (depth-1 `bigAnd && (z0 || z1) && failure()`,
+  // depth-2 `bigAnd && (z0 || ((z1 || z2) && k)) && failure()`, multi-disjunct
+  // `bigAnd && (d0 || d1) && (b || c) && failure()`, strict-subset
+  // `bigAnd6 && failure()` under `bigAnd6`, and complement-merged common-factor
+  // status branches) and must set hasUnabsorbedStatusCover = false so `a` does
+  // not cover `a && failure()`
   const z0 = expr("matrix.z0").equals("1");
   const z1 = expr("matrix.z1").equals("1");
+  const z2 = expr("matrix.z2").equals("1");
+  const d0 = expr("matrix.d0").equals("1");
+  const d1 = expr("matrix.d1").equals("1");
+  const k = expr("matrix.k").equals("1");
   const extraBranches = [
     step.if(z0)(stepA),
     step.if(z1)(stepA),
+    step.if(z2)(stepA),
   ];
-  for (let i = 2; i < 32; i++) {
+  for (let i = 3; i < 32; i++) {
     extraBranches.push(step.if(expr(`matrix.z${i}`).equals("1"))(stepA));
   }
-  assertThrows(
-    () =>
-      stepsYaml([
+  const commonX = expr("matrix.cx").equals("1");
+  const commonFactorBranches = [
+    step.if(commonX.and(k).and(z0))(stepA),
+    step.if(commonX.and(k.not()).and(z0))(stepA),
+  ];
+  for (let i = 1; i < 32; i++) {
+    commonFactorBranches.push(
+      step.if(commonX.and(expr(`matrix.z${i}`).equals("1")))(stepA),
+    );
+  }
+  const bigAnd6 = bigAnd.and(
+    expr("matrix.p5").equals("1").or(expr("matrix.q5").equals("1")),
+  );
+  for (
+    const absorbedStatusList of [
+      [
         step.if(a.and(failure)).dependsOn(step.dependsOn(stepC)(stepM))(stepB),
         step.if(a).dependsOn(stepM)(stepA),
         ...extraBranches,
-        step.if(z0.or(z1).and(failure))(stepA),
+        step.if(bigAnd.and(z0.or(z1)).and(failure))(stepA),
         step.if(y).dependsOn(stepE)(stepA),
         step.if(a.and(failure))(stepE),
-      ]),
-    Error,
-    "Cycle detected in step ordering",
-  );
+      ],
+      [
+        step.if(a.and(failure)).dependsOn(step.dependsOn(stepC)(stepM))(stepB),
+        step.if(a).dependsOn(stepM)(stepA),
+        ...extraBranches,
+        step.if(bigAnd.and(z0.or(z1.or(z2).and(k))).and(failure))(stepA),
+        step.if(y).dependsOn(stepE)(stepA),
+        step.if(a.and(failure))(stepE),
+      ],
+      [
+        step.if(a.and(failure)).dependsOn(step.dependsOn(stepC)(stepM))(stepB),
+        step.if(a).dependsOn(stepM)(stepA),
+        ...extraBranches,
+        step.if(d0.and(b))(stepA),
+        step.if(d0.and(c))(stepA),
+        step.if(d1)(stepA),
+        step.if(bigAnd.and(d0.or(d1)).and(b.or(c)).and(failure))(stepA),
+        step.if(y).dependsOn(stepE)(stepA),
+        step.if(a.and(failure))(stepE),
+      ],
+      [
+        step.if(a.and(failure)).dependsOn(step.dependsOn(stepC)(stepM))(stepB),
+        step.if(bigAnd6)(stepA),
+        step.if(a).dependsOn(stepM)(stepA),
+        step.if(bigAnd6.and(failure))(stepA),
+        step.if(y).dependsOn(stepE)(stepA),
+        step.if(a.and(failure))(stepE),
+      ],
+      [
+        step.if(commonX.and(z1).and(failure)).dependsOn(
+          step.dependsOn(stepC)(stepM),
+        )(stepB),
+        step.if(commonX.and(z1)).dependsOn(stepM)(stepA),
+        ...commonFactorBranches,
+        step.if(commonX.and(z0).and(failure))(stepA),
+        step.if(commonX.and(y)).dependsOn(stepE)(stepA),
+        step.if(commonX.and(z1).and(failure))(stepE),
+      ],
+      [
+        step.if(bigAnd6.and(z1).and(failure)).dependsOn(
+          step.dependsOn(stepC)(stepM),
+        )(stepB),
+        step.if(bigAnd6.and(z1)).dependsOn(stepM)(stepA),
+        step.if(bigAnd6.and(k).and(z0))(stepA),
+        step.if(bigAnd6.and(k.not()).and(z0))(stepA),
+        step.if(bigAnd6.and(z0).and(failure))(stepA),
+        step.if(bigAnd6.and(y)).dependsOn(stepE)(stepA),
+        step.if(bigAnd6.and(z1).and(failure))(stepE),
+      ],
+    ]
+  ) {
+    assertThrows(
+      () => stepsYaml(absorbedStatusList),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // unrelated partial-match branches (`p0 && u`..`p5 && u`) do not cause
+  // `orderedDisjunctIndices` to exhaust the budget expanding `bigAnd6` ahead
+  // of `z0 || z1` (where every branch matches a known term)
+  {
+    const u = expr("matrix.u").equals("1");
+    const partialListings = [];
+    for (let i = 0; i < 6; i++) {
+      partialListings.push(
+        step.if(expr(`matrix.p${i}`).equals("1").and(u))(stepA),
+      );
+    }
+    const out = stepsYaml([
+      step.if(bigAnd6.and(z0.or(z1))).dependsOn(step.dependsOn(stepC)(stepM))(
+        stepB,
+      ),
+      step.if(k).dependsOn(stepM)(stepA),
+      step.if(z0.and(k.not()))(stepA),
+      step.if(z1)(stepA),
+      ...partialListings,
+      step.if(y).dependsOn(stepE)(stepA),
+      step.if(z0)(stepE),
+      step.if(z1)(stepE),
+    ]);
+    assertEquals(out.includes("steps.csa_b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: CSA_D\n") < out.indexOf("- name: CSA_E\n") &&
+        out.indexOf("- name: CSA_E\n") < out.indexOf("- name: CSA_A\n") &&
+        out.indexOf("- name: CSA_A\n") < out.indexOf("- name: CSA_B\n"),
+      true,
+    );
+  }
+
+  // over-cap nested disjunction in `need` (`isBranchCovered` recursive fallback,
+  // regardless of conjunct ordering with `bigAnd`) resolves acyclically
+  const m = expr("matrix.m").equals("1");
+  for (
+    const overCapNeed of [
+      z0.or(z1.or(z2).and(m)).and(bigAnd),
+      bigAnd.and(z0.or(z1.or(z2).and(m))),
+    ]
+  ) {
+    const out = stepsYaml([
+      step.if(overCapNeed).dependsOn(step.dependsOn(stepC)(stepM))(stepB),
+      step.if(k).dependsOn(stepM)(stepA),
+      step.if(z0.and(k.not()))(stepA),
+      step.if(z1)(stepA),
+      step.if(z2)(stepA),
+      step.if(y).dependsOn(stepE)(stepA),
+      step.if(z0)(stepE),
+      step.if(z1)(stepE),
+      step.if(z2)(stepE),
+    ]);
+    assertEquals(out.includes("steps.csa_b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: CSA_D\n") < out.indexOf("- name: CSA_E\n") &&
+        out.indexOf("- name: CSA_E\n") < out.indexOf("- name: CSA_A\n") &&
+        out.indexOf("- name: CSA_A\n") < out.indexOf("- name: CSA_B\n"),
+      true,
+    );
+  }
+
+  // over-cap multi-ancestor nested disjunction (`bigAnd && z0/z1/z2` covering
+  // `(z2 || ((z0 || z1) && k)) && bigAnd` in both conjunct orders)
+  {
+    const w = expr("matrix.w").equals("1");
+    let bigAnd4 = expr("matrix.p0").equals("1").or(
+      expr("matrix.q0").equals("1"),
+    );
+    for (let i = 1; i < 4; i++) {
+      bigAnd4 = bigAnd4.and(
+        expr(`matrix.p${i}`).equals("1").or(expr(`matrix.q${i}`).equals("1")),
+      );
+    }
+    const a1 = step({
+      id: "csa_a1",
+      name: "CSA_A1",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const a2 = step({
+      id: "csa_a2",
+      name: "CSA_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const a3 = step({
+      id: "csa_a3",
+      name: "CSA_A3",
+      run: "a3",
+      outputs: ["a3"],
+    });
+    const b3 = step({
+      id: "csa_b3",
+      name: "CSA_B3",
+      if: a1.outputs.a1.equals("1")
+        .and(a2.outputs.a2.equals("1"))
+        .and(a3.outputs.a3.equals("1")),
+      run: "b3",
+      outputs: ["b"],
+    });
+    const d3 = step({
+      id: "csa_d3",
+      name: "CSA_D3",
+      run: "d3",
+      outputs: ["d"],
+    });
+    const d3Ref = step.if(b3.outputs.b.equals("1"))(d3);
+    const c3 = step({
+      id: "csa_c3",
+      name: "CSA_C3",
+      if: d3Ref.outputs.d.equals("1"),
+      run: "c3",
+    });
+    const e1 = step({
+      id: "csa_e1",
+      name: "CSA_E1",
+      if: d3.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: "csa_e2",
+      name: "CSA_E2",
+      if: d3.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const e3 = step({
+      id: "csa_e3",
+      name: "CSA_E3",
+      if: d3.outputs.d.equals("1"),
+      run: "e3",
+    });
+    const m3 = step({ id: "csa_m3", name: "CSA_M3", run: "m3" });
+    for (
+      const bigCond of [
+        z2.or(z0.or(z1).and(k)).and(bigAnd4),
+        bigAnd4.and(z2.or(z0.or(z1).and(k))),
+      ]
+    ) {
+      const out = stepsYaml([
+        step.if(bigCond).dependsOn(m3.dependsOn(c3))(b3),
+        step.if(bigAnd4.and(z0)).dependsOn(m3, e1)(a1),
+        step.if(bigAnd4.and(z1)).dependsOn(m3, e2)(a2),
+        step.if(bigAnd4.and(z2)).dependsOn(m3, e3)(a3),
+        step.if(w)(m3),
+      ]);
+      assertEquals(out.includes("steps.csa_b3.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CSA_D3\n") < out.indexOf("- name: CSA_M3\n") &&
+          out.indexOf("- name: CSA_M3\n") < out.indexOf("- name: CSA_B3\n"),
+        true,
+      );
+    }
+  }
 });
 
 Deno.test("causalStopNodes restricts contributing predecessor needs to essential branches", () => {
@@ -14183,6 +14413,32 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
     ]);
     assertEquals(fallbackStatus.includes("- name: FOC_B3\n"), false);
     assertEquals(fallbackStatus.includes("failure()"), true);
+
+    // deferred statusSub in pass2: matching non-status `bigAnd4 && p` first
+    // does not burn budget expanding `bigAnd4` before `(q || r) && k` supplies
+    // the status-check cover `bigAnd4 && r && failure()`
+    const r = expr("matrix.r").equals("1");
+    let bigAnd4 = expr("matrix.p0").equals("1").or(
+      expr("matrix.q0").equals("1"),
+    );
+    for (let i = 1; i < 4; i++) {
+      bigAnd4 = bigAnd4.and(
+        expr(`matrix.p${i}`).equals("1").or(expr(`matrix.q${i}`).equals("1")),
+      );
+    }
+    const deferredStatus = stepsYaml([
+      step.if(bigAnd4.and(p))(d),
+      step.if(bigAnd4.and(q))(d),
+      step.if(bigAnd4.and(r))(d),
+      step.if(bigAnd4.and(r).and(failure))(d),
+      step.if(
+        bigAnd4.and(p.or(q.or(r).and(k))).and(failure).and(
+          b.outputs.b.equals("1"),
+        ),
+      )(d),
+    ]);
+    assertEquals(deferredStatus.includes("- name: FOC_B3\n"), false);
+    assertEquals(deferredStatus.includes("failure()"), true);
 
     // direct covers skipped during deeper statusSub expansion (depth 1) and
     // non-status strict-subset covers at root (depth 0) still inherit sources
