@@ -8230,6 +8230,91 @@ function restrictNeedToForwarded(
   } else {
     sourceBranches.push(...splitPropagatedOrBranches(need));
   }
+  let splitLiterals: Condition[] | undefined;
+  const getSplitLiterals = (): readonly Condition[] => {
+    if (splitLiterals) return splitLiterals;
+    splitLiterals = [];
+    const seen = new Set<string>();
+    for (const f of forwarded) {
+      if (!containsStatusCheck(f)) continue;
+      for (const dist of splitDistributedStatusBranches(f)) {
+        if (!containsStatusCheck(dist)) continue;
+        for (const exp of expandOrBranches(dist, 32, true)) {
+          if (!containsStatusCheck(exp)) continue;
+          for (const term of exp[internal.flattenAnd]()) {
+            if (
+              containsStatusCheck(term) ||
+              isAlwaysTrue(term) ||
+              isAlwaysFalse(term) ||
+              hasAnyWrapperOnlySources(term) ||
+              term[internal.flattenOr]().length > 1
+            ) {
+              continue;
+            }
+            const expr = term.toExpression();
+            const negExpr = term.not().toExpression();
+            if (seen.has(expr) || seen.has(negExpr)) continue;
+            seen.add(expr);
+            splitLiterals.push(term);
+          }
+        }
+      }
+    }
+    return splitLiterals;
+  };
+  const tryDirectOrStripStatus = (sub: Condition): Condition | undefined => {
+    if (coversCondition(forwarded, sub)) return sub;
+    const subStripped = stripStatusConjuncts(sub);
+    const subStripTarget = subStripped ?? conditions.isTrue();
+    if (
+      !isDeadCondition(subStripTarget) &&
+      !isContradictoryCondition(subStripTarget) &&
+      coversCondition(forwarded, subStripTarget) &&
+      canStripStatus?.(subStripTarget, sub) === true
+    ) {
+      return subStripTarget;
+    }
+    return undefined;
+  };
+  const resolveSplitStatus = (
+    sub: Condition,
+    depth: number,
+    budget: { remaining: number },
+    skipDirect = false,
+  ): Condition[] | undefined => {
+    if (!skipDirect) {
+      const direct = tryDirectOrStripStatus(sub);
+      if (direct != null) return [direct];
+    }
+    if (depth <= 0 || budget.remaining <= 0) return undefined;
+    const subTerms = new Set(
+      sub[internal.flattenAnd]().map((t) => t.toExpression()),
+    );
+    for (const lit of getSplitLiterals()) {
+      if (budget.remaining <= 0) break;
+      const litExpr = lit.toExpression();
+      const negLit = lit.not();
+      const negExpr = negLit.toExpression();
+      if (subTerms.has(litExpr) || subTerms.has(negExpr)) continue;
+      const posSub = deduplicateAndTerms(sub.and(lit));
+      const negSub = deduplicateAndTerms(sub.and(negLit));
+      if (
+        isDeadCondition(posSub) ||
+        isContradictoryCondition(posSub) ||
+        isDeadCondition(negSub) ||
+        isContradictoryCondition(negSub)
+      ) {
+        continue;
+      }
+      budget.remaining--;
+      const posRes = resolveSplitStatus(posSub, depth - 1, budget);
+      if (!posRes) continue;
+      const negRes = resolveSplitStatus(negSub, depth - 1, budget);
+      if (!negRes) continue;
+      return [...posRes, ...negRes];
+    }
+    return undefined;
+  };
   const branches: Condition[] = [];
   for (const nb of sourceBranches) {
     if (coversCondition(forwarded, nb)) {
@@ -8238,24 +8323,34 @@ function restrictNeedToForwarded(
     }
     if (containsStatusCheck(nb)) {
       const stripped = stripStatusConjuncts(nb);
-      // when `forwarded` carries status checks and a status-bearing branch
-      // still contains an unexpanded OR (cap overflow or wrapper-only `||`),
-      // only strip status if the outgoing edge/config supplies status on
-      // every disjunct of `nb` without borrowing status from `forwarded`
+      const stripTarget = stripped ?? conditions.isTrue();
+      // when `forwarded` carries status checks, only strip status if the
+      // outgoing edge/config supplies status on every disjunct of `nb` without
+      // borrowing status from `forwarded`, or split across literals of
+      // `forwarded`'s status branches when status is split between `forwarded`
+      // and the outgoing edge/config
       if (
-        stripped != null &&
-        !isDeadCondition(stripped) &&
-        !isContradictoryCondition(stripped) &&
-        coversCondition(forwarded, stripped) &&
-        (!forwardedHasStatus ||
-          !hasUnexpandedOr(nb) ||
-          canStripStatus?.(stripped, nb) === true)
+        !isDeadCondition(stripTarget) &&
+        !isContradictoryCondition(stripTarget) &&
+        coversCondition(forwarded, stripTarget) &&
+        (!forwardedHasStatus || canStripStatus?.(stripTarget, nb) === true)
       ) {
-        branches.push(stripped);
+        branches.push(stripTarget);
         continue;
       }
-      if (forwardedHasStatus && hasUnexpandedOr(nb)) {
-        branches.push(conditions.status.always());
+      if (forwardedHasStatus) {
+        let resolved: Condition[] | undefined;
+        if (getSplitLiterals().length > 0) {
+          const budget = { remaining: 64 };
+          for (let maxDepth = 1; maxDepth <= 2 && !resolved; maxDepth++) {
+            resolved = resolveSplitStatus(nb, maxDepth, budget, true);
+          }
+        }
+        if (resolved && resolved.length > 0) {
+          branches.push(...resolved);
+        } else {
+          branches.push(conditions.status.always());
+        }
         continue;
       }
     }
@@ -8289,15 +8384,6 @@ function restrictNeedToForwarded(
     }
   }
   return simplifyOrConditions(branches) ?? conditions.isTrue();
-}
-
-function hasUnexpandedOr(cond: Condition): boolean {
-  if (cond[internal.flattenOr]().length > 1) return true;
-  const andTerms = cond[internal.flattenAnd]();
-  if (andTerms.length > 1) {
-    return andTerms.some((t) => hasUnexpandedOr(t));
-  }
-  return false;
 }
 
 function hasNonStatusDisjunct(cond: Condition): boolean {
