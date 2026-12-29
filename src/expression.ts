@@ -1,7 +1,12 @@
 import * as internal from "./internal.ts";
 
 /** Something an expression can depend on, such as a step or a job. */
-export type ExpressionSource = { readonly id: string };
+export type ExpressionSource = {
+  readonly id: string;
+  readonly [internal.baseSource]?: ExpressionSource;
+};
+
+const withoutSources = Symbol("withoutSources");
 
 const EMPTY_SOURCES: ReadonlySet<ExpressionSource> = new Set();
 
@@ -266,6 +271,8 @@ export abstract class Condition {
     sources: ReadonlySet<ExpressionSource>,
   ): Condition;
 
+  abstract [withoutSources](): Condition;
+
   /** render without `${{ }}` wrapping */
   abstract toExpression(): string;
 
@@ -332,6 +339,16 @@ export class ComparisonCondition extends Condition {
     );
   }
 
+  override [withoutSources](): ComparisonCondition {
+    if (this.sources.size === 0) return this;
+    return new ComparisonCondition(
+      this.#left,
+      this.#op,
+      this.#rawRight,
+      EMPTY_SOURCES,
+    );
+  }
+
   toExpression(): string {
     // comparison binds tighter than && and ||, so a left side built from a
     // ternary or another logical expression has to be parenthesized
@@ -363,6 +380,11 @@ export class FunctionCallCondition extends Condition {
     const merged = mergeSources(this.sources, sources);
     if (merged === this.sources) return this;
     return new FunctionCallCondition(this.#fn, this.#args, merged);
+  }
+
+  override [withoutSources](): FunctionCallCondition {
+    if (this.sources.size === 0) return this;
+    return new FunctionCallCondition(this.#fn, this.#args, EMPTY_SOURCES);
   }
 
   toExpression(): string {
@@ -441,6 +463,16 @@ class LogicalCondition extends Condition {
     );
   }
 
+  override [withoutSources](): LogicalCondition {
+    if (this.sources.size === 0) return this;
+    return new LogicalCondition(
+      this.op,
+      this.left[withoutSources](),
+      this.right[withoutSources](),
+      EMPTY_SOURCES,
+    );
+  }
+
   toExpression(): string {
     // parenthesize children that use a different operator to avoid ambiguity
     const left = this.#needsParens(this.left)
@@ -498,6 +530,11 @@ class NotCondition extends Condition {
     return new NotCondition(this.inner, merged, mergedWrapper);
   }
 
+  override [withoutSources](): NotCondition {
+    if (this.sources.size === 0) return this;
+    return new NotCondition(this.inner[withoutSources](), EMPTY_SOURCES);
+  }
+
   toExpression(): string {
     const inner = this.inner.toExpression();
     // parenthesize compound inner expressions (comparisons need parens
@@ -542,6 +579,11 @@ export class RawCondition extends Condition {
     const merged = mergeSources(this.sources, sources);
     if (merged === this.sources) return this;
     return new RawCondition(this.#expression, merged);
+  }
+
+  override [withoutSources](): RawCondition {
+    if (this.sources.size === 0) return this;
+    return new RawCondition(this.#expression, EMPTY_SOURCES);
   }
 
   toExpression(): string {
@@ -1091,6 +1133,18 @@ function deduplicatedLogical(
         allTerms[coverIdx] = updated;
       }
     }
+
+    const absorbedTerms = allTerms.filter((_, i) => !kept[i]);
+    const subtreeDonors = collectDonorSubtrees(absorbedTerms);
+    if (subtreeDonors.size > 0) {
+      for (let coverIdx = 0; coverIdx < allTerms.length; coverIdx++) {
+        if (!kept[coverIdx]) continue;
+        allTerms[coverIdx] = applyDonorSubtrees(
+          allTerms[coverIdx],
+          subtreeDonors,
+        );
+      }
+    }
   }
   const terms = hasAnyKept ? allTerms.filter((_, i) => kept[i]) : allTerms;
   const absorbedAny = terms.length < allTerms.length;
@@ -1267,6 +1321,189 @@ export function mergeMatchingDisjunctiveChildSources(
     return updated;
   };
   return mergeNode(target);
+}
+
+/**
+ * Merges sources from any sub-condition in `donor` onto matching nodes in
+ * `target` (by `.toExpression()`), descending through logical and negated
+ * subtrees so surviving untyped expressions inherit typed sources from
+ * dropped or cancelled branches without copying sources of unrelated terms.
+ */
+export function mergeMatchingSubtreeSources(
+  target: Condition,
+  donor: Condition | readonly Condition[],
+): Condition {
+  const donorList = donor instanceof Condition ? [donor] : donor;
+  const donorByExpr = collectDonorSubtrees(donorList);
+  if (donorByExpr.size === 0) return target;
+  return applyDonorSubtrees(target, donorByExpr);
+}
+
+function collectDonorSubtrees(
+  donors: readonly Condition[],
+): Map<string, Condition> {
+  const donorByExpr = new Map<string, Condition>();
+  if (donors.every((d) => d.sources.size === 0)) return donorByExpr;
+  const indexNode = (node: Condition) => {
+    if (
+      node.sources.size > 0 ||
+      node instanceof LogicalCondition ||
+      node instanceof NotCondition
+    ) {
+      const expr = node.toExpression();
+      const prev = donorByExpr.get(expr);
+      donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, node) : node);
+    }
+    if (node instanceof LogicalCondition) {
+      indexNode(node.left);
+      indexNode(node.right);
+    } else if (node instanceof NotCondition) {
+      indexNode(node.inner);
+    }
+  };
+  for (const donor of donors) indexNode(donor);
+  return donorByExpr;
+}
+
+function applyDonorSubtrees(
+  target: Condition,
+  donorByExpr: ReadonlyMap<string, Condition>,
+): Condition {
+  const logicalOwnSources = (
+    node: LogicalCondition,
+    exact: Condition | undefined,
+  ): ReadonlySet<ExpressionSource> =>
+    exact instanceof LogicalCondition && exact.op === node.op
+      ? wrapperSourcesOf(exact, exact.op)
+      : exact instanceof RawCondition
+      ? exact.sources
+      : EMPTY_SOURCES;
+
+  const notOwnSources = (
+    exact: Condition | undefined,
+  ): ReadonlySet<ExpressionSource> =>
+    exact instanceof NotCondition
+      ? exact.wrapperSources
+      : exact instanceof RawCondition
+      ? exact.sources
+      : EMPTY_SOURCES;
+
+  const mergeNode = (node: Condition): Condition => {
+    const exact = donorByExpr.get(node.toExpression());
+    if (node instanceof RawCondition) {
+      if (exact && !(exact instanceof RawCondition)) {
+        // upgrade an opaque RawCondition to its structured twin only when
+        // descending into it transfers at least one missing base source
+        const skeleton = exact[withoutSources]();
+        const seeded = node.sources.size > 0
+          ? skeleton[internal.withSources](node.sources)
+          : skeleton;
+        const candidate = mergeNode(seeded);
+        return missingBaseSources(node.sources, candidate.sources).size > 0
+          ? candidate
+          : node;
+      }
+      if (!exact) return node;
+      const missing = missingBaseSources(node.sources, exact.sources);
+      return missing.size > 0 ? node[internal.withSources](missing) : node;
+    }
+    if (node instanceof LogicalCondition) {
+      const missing = missingBaseSources(
+        node.sources,
+        logicalOwnSources(node, exact),
+      );
+      const updated: LogicalCondition = missing.size > 0
+        ? node[internal.withSources](missing)
+        : node;
+      const nextLeft = mergeNode(updated.left);
+      const nextRight = mergeNode(updated.right);
+      if (nextLeft !== updated.left || nextRight !== updated.right) {
+        const rebuilt = new LogicalCondition(
+          updated.op,
+          nextLeft,
+          nextRight,
+          mergeSources(
+            sourcesFrom(nextLeft, nextRight),
+            updated.wrapperSources,
+          ),
+          updated.wrapperSources,
+        );
+        // re-check donorByExpr if an inner upgrade altered outer parenthesization
+        const postExpr = rebuilt.toExpression();
+        if (postExpr !== updated.toExpression()) {
+          const postMissing = missingBaseSources(
+            rebuilt.sources,
+            logicalOwnSources(rebuilt, donorByExpr.get(postExpr)),
+          );
+          if (postMissing.size > 0) {
+            return rebuilt[internal.withSources](postMissing);
+          }
+        }
+        return rebuilt;
+      }
+      return updated;
+    }
+    if (node instanceof NotCondition) {
+      const missing = missingBaseSources(node.sources, notOwnSources(exact));
+      const updated: NotCondition = missing.size > 0
+        ? node[internal.withSources](missing)
+        : node;
+      const updatedInner = mergeNode(updated.inner);
+      if (updatedInner !== updated.inner) {
+        const merged = mergeSources(
+          updatedInner.sources,
+          updated.wrapperSources,
+        );
+        const rebuilt = new NotCondition(
+          updatedInner,
+          merged,
+          updated.wrapperSources,
+        );
+        const postExpr = rebuilt.toExpression();
+        if (postExpr !== updated.toExpression()) {
+          const postMissing = missingBaseSources(
+            rebuilt.sources,
+            notOwnSources(donorByExpr.get(postExpr)),
+          );
+          if (postMissing.size > 0) {
+            return rebuilt[internal.withSources](postMissing);
+          }
+        }
+        return rebuilt;
+      }
+      return updated;
+    }
+    if (!exact) return node;
+    const missing = missingBaseSources(node.sources, exact.sources);
+    return missing.size > 0 ? node[internal.withSources](missing) : node;
+  };
+  return mergeNode(target);
+}
+
+function missingBaseSources(
+  existing: ReadonlySet<ExpressionSource>,
+  donor: ReadonlySet<ExpressionSource>,
+): ReadonlySet<ExpressionSource> {
+  if (donor.size === 0) return EMPTY_SOURCES;
+  const existingBases = new Set<ExpressionSource>();
+  for (const s of existing) existingBases.add(baseSourceOf(s));
+  let missing: Set<ExpressionSource> | undefined;
+  for (const s of donor) {
+    const base = baseSourceOf(s);
+    if (!existingBases.has(base)) {
+      existingBases.add(base);
+      (missing ??= new Set()).add(base);
+    }
+  }
+  return missing ?? EMPTY_SOURCES;
+}
+
+function baseSourceOf(source: ExpressionSource): ExpressionSource {
+  let cur = source;
+  while (cur[internal.baseSource] != null && cur[internal.baseSource] !== cur) {
+    cur = cur[internal.baseSource];
+  }
+  return cur;
 }
 
 function mergeMatchingChildSources(

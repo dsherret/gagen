@@ -38,3 +38,6 @@ export const flattenOr: unique symbol = Symbol("gagen.flattenOr");
 
 /** Copies a condition with additional tracked sources. */
 export const withSources: unique symbol = Symbol("gagen.withSources");
+
+/** Unwraps a source modifier wrapper (such as a `StepRef`) to its underlying source. */
+export const baseSource: unique symbol = Symbol("gagen.baseSource");

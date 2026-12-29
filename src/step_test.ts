@@ -17773,3 +17773,232 @@ Deno.test("whole-compound RawCondition sources transfer onto surviving compounds
     assertStringIncludes(out, "needs:\n      - job_a");
   }
 });
+
+Deno.test("factoring, complement merge, and absorption transfer matching leaf sources onto surviving untyped expressions", () => {
+  setup();
+  const chk = step({
+    id: "ls_chk",
+    name: "LS_Chk",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const drop = step({
+    id: "ls_drop",
+    name: "LS_Drop",
+    run: "echo v=1 >> $GITHUB_OUTPUT",
+    outputs: ["v"],
+  });
+  const untypedChk = expr("steps.ls_chk.outputs.ok").equals("true");
+  const typedChk = chk.outputs.ok.equals("true");
+  const dropLeaf = drop.outputs.v.equals("1");
+  const b = expr("matrix.b").equals("1");
+  const d = expr("matrix.d").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const shared = untypedChk.or(z);
+  const failure = conditions.status.failure();
+  const t = step({ id: "ls_t", name: "LS_T", run: "t" });
+
+  const innerWithChk = b.or(typedChk.and(d).and(dropLeaf));
+
+  const cases: StepLike[][] = [
+    // 1. extractCommonFactors remainder absorption
+    [
+      step.if(shared.and(k))(t),
+      step.if(shared.and(y.or(k.and(typedChk).and(dropLeaf))))(t),
+    ],
+    // 2. extractCommonFactors remainder tautology
+    [
+      step.if(shared.and(k).and(p))(t),
+      step.if(shared.and(k.and(p.not()).or(k.not())))(t),
+      step.if(shared.and(typedChk.and(dropLeaf).or(y)))(t),
+    ],
+    // 3. extractCommonFactors remainder tautology with status check in common
+    //    and a distinct status check in remainders so remainders collapse to always()
+    [
+      step.if(shared.and(failure).and(k).and(p))(t),
+      step.if(shared.and(failure).and(k.and(p.not()).or(k.not())))(t),
+      step.if(
+        shared.and(failure).and(
+          conditions.status.cancelled().or(typedChk.and(dropLeaf)),
+        ),
+      )(t),
+    ],
+    // 4. extractCommonFactors remainder tautology preserving status sub-branch
+    [
+      step.if(shared.and(k).and(p))(t),
+      step.if(shared.and(k.and(p.not()).or(k.not())))(t),
+      step.if(shared.and(failure.or(typedChk.and(dropLeaf))))(t),
+    ],
+    // 5. tryComplementMerge with typed leaf inside cancelled complementary term
+    [
+      step.if(untypedChk.and(innerWithChk))(t),
+      step.if(untypedChk.and(innerWithChk.not()))(t),
+    ],
+    // 6. complementEliminate cross-branch drop while sibling keeps untypedChk
+    [
+      step.if(x.and(innerWithChk))(t),
+      step.if(x.and(innerWithChk.not()))(t),
+      step.if(untypedChk.and(w))(t),
+    ],
+    // 7. applyAbsorption with typed leaf inside negated dropped child
+    [
+      step.if(untypedChk)(t),
+      step.if(untypedChk.and(innerWithChk.not()))(t),
+    ],
+    // 8. applyAbsorption cross-branch drop while sibling keeps untypedChk
+    [
+      step.if(x)(t),
+      step.if(x.and(typedChk).and(dropLeaf))(t),
+      step.if(untypedChk.and(w))(t),
+    ],
+    // 9. simplifyFactoredGroups cross-branch drop while non-group sibling keeps untypedChk
+    [
+      step.if(untypedChk.and(w))(t),
+      step.if(x.and(k))(t),
+      step.if(x.and(y.or(k.and(typedChk).and(dropLeaf))))(t),
+    ],
+    // 10. tryComplementMerge matching intermediate same-op AST subtree via RawCondition
+    [
+      step.if(
+        x.and(untypedChk).and(w).and(
+          b.or(
+            toCondition(
+              new ExpressionValue(x.and(untypedChk).toExpression(), chk),
+            ),
+          ),
+        ),
+      )(t),
+      step.if(
+        x.and(untypedChk).and(w).and(
+          b.or(
+            toCondition(
+              new ExpressionValue(x.and(untypedChk).toExpression(), chk),
+            ),
+          ).not(),
+        ),
+      )(t),
+    ],
+  ];
+
+  for (const items of cases) {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: LS_Chk\n        id: ls_chk");
+      assertEquals(out.includes("- name: LS_Drop\n"), false);
+      assertEquals(
+        out.indexOf("- name: LS_Chk\n") < out.indexOf("- name: LS_T\n"),
+        true,
+      );
+    }
+  }
+
+  // 11. cross-job Job source preserved in needs:
+  {
+    const js = step({
+      id: "ls_js",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const jobA = job("job_a", {
+      runsOn: "ubuntu-latest",
+      steps: [js],
+      outputs: { ok: js.outputs.ok },
+    });
+    const untypedJob = expr("needs.job_a.outputs.ok").equals("true");
+    const typedJob = jobA.outputs.ok.equals("true");
+    const jobShared = untypedJob.or(z);
+    const out = workflow({
+      name: "CI",
+      on: ["push"],
+      jobs: [
+        jobA,
+        job("build", {
+          runsOn: "ubuntu-latest",
+          steps: [
+            step.if(jobShared.and(k))(t),
+            step.if(jobShared.and(y.or(k.and(typedJob))))(t),
+          ],
+        }),
+      ],
+    }).toYamlString();
+    assertStringIncludes(out, "needs:\n      - job_a");
+  }
+
+  // 12. partially-typed leaf (one typed operand + one untyped operand) inherits
+  //     only the missing step source
+  {
+    const aStep = step({
+      id: "ls_a",
+      name: "LS_A",
+      run: "echo x=true >> $GITHUB_OUTPUT",
+      outputs: ["x"],
+    });
+    const partial = aStep.outputs.x.equals(expr("steps.ls_chk.outputs.ok"));
+    const full = aStep.outputs.x.equals(chk.outputs.ok);
+    const partialShared = partial.or(z);
+    const tPart = step({ id: "ls_tp", name: "LS_TP", run: "t" });
+    const out = stepsYaml([
+      step.if(partialShared.and(k))(tPart),
+      step.if(partialShared.and(y.or(k.and(full).and(dropLeaf))))(tPart),
+    ]);
+    assertStringIncludes(out, "- name: LS_A\n        id: ls_a");
+    assertStringIncludes(out, "- name: LS_Chk\n        id: ls_chk");
+    assertEquals(out.includes("- name: LS_Drop\n"), false);
+  }
+
+  // 13. dropped/cancelled StepRef modifiers (dependsOn creating a cycle) are
+  //     not resurrected onto surviving plain or untyped references to the same step
+  {
+    const m = step({
+      id: "ls_m",
+      name: "LS_M",
+      run: "echo m=1 >> $GITHUB_OUTPUT",
+      outputs: ["m"],
+    });
+    const tCyc = step({ id: "ls_tcyc", name: "LS_TCyc", run: "t" });
+    const refM = step.dependsOn(tCyc)(m);
+    const untypedM = expr("steps.ls_m.outputs.m").equals("1");
+    const mShared = m.outputs.m.equals("1").or(z);
+    const untypedMShared = untypedM.or(z);
+    const innerRefM = b.or(refM.outputs.m.equals("1").and(d));
+
+    for (
+      const items of [
+        // extractCommonFactors with typed m + absorbed refM
+        [
+          step.if(mShared.and(k))(tCyc),
+          step.if(mShared.and(y.or(k.and(refM.outputs.m.equals("1")))))(tCyc),
+        ],
+        // extractCommonFactors with untyped m + absorbed refM (pulls plain m, not refM's dependsOn)
+        [
+          step.if(untypedMShared.and(k))(tCyc),
+          step.if(untypedMShared.and(y.or(k.and(refM.outputs.m.equals("1")))))(
+            tCyc,
+          ),
+        ],
+        // tryComplementMerge with typed m + cancelled refM
+        [
+          step.if(m.outputs.m.equals("1").and(innerRefM))(tCyc),
+          step.if(m.outputs.m.equals("1").and(innerRefM.not()))(tCyc),
+        ],
+        // tryComplementMerge with untyped m + cancelled refM
+        [
+          step.if(untypedM.and(innerRefM))(tCyc),
+          step.if(untypedM.and(innerRefM.not()))(tCyc),
+        ],
+      ]
+    ) {
+      const out = stepsYaml(items);
+      assertStringIncludes(out, "- name: LS_M\n        id: ls_m");
+      assertEquals(
+        out.indexOf("- name: LS_M\n") < out.indexOf("- name: LS_TCyc\n"),
+        true,
+      );
+    }
+  }
+});

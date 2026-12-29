@@ -12,6 +12,7 @@ import {
   mergeDuplicateSources,
   mergeMatchingAndChildSources,
   mergeMatchingDisjunctiveChildSources,
+  mergeMatchingSubtreeSources,
   orConditions,
   propertyAccess,
   wrapperSourcesOf,
@@ -10237,7 +10238,7 @@ function simplifyFactoredGroups(
       if (i === firstIdx) {
         next.push(collapsed);
       } else if (!groupSet.has(i)) {
-        next.push(terms[i]);
+        next.push(mergeMatchingSubtreeSources(terms[i], group));
       }
     }
     return simplifyOrBranches(next, tautology, budget);
@@ -10298,6 +10299,7 @@ function complementEliminate(
   terms: Condition[],
   onTautology?: () => void,
 ): Condition[] {
+  const droppedPairs: Condition[] = [];
   let changed = true;
   while (changed) {
     changed = false;
@@ -10316,6 +10318,7 @@ function complementEliminate(
           ];
         }
         if (merged !== undefined) {
+          droppedPairs.push(terms[i], terms[j]);
           terms[i] = merged;
           terms.splice(j, 1);
           // re-flatten in case the merged result is an OR, unless the outer
@@ -10331,6 +10334,9 @@ function complementEliminate(
         }
       }
     }
+  }
+  if (droppedPairs.length > 0) {
+    return terms.map((t) => mergeMatchingSubtreeSources(t, droppedPairs));
   }
   return terms;
 }
@@ -10401,6 +10407,7 @@ function tryComplementMerge(
   for (let i = 1; i < filtered.length; i++) {
     result = result.and(filtered[i]);
   }
+  result = mergeMatchingSubtreeSources(result, [aOnly[0], bOnly[0]]);
   if (
     (containsStatusCheck(a) || containsStatusCheck(b)) &&
     !containsStatusCheck(result)
@@ -10768,9 +10775,15 @@ function runAbsorptionPass(
     }
   }
 
+  const absorbedConditions: Condition[] = [];
+  for (const j of absorbed) absorbedConditions.push(termSets[j].condition);
   return termSets
     .filter((_, i) => !absorbed.has(i))
-    .map(({ condition }) => condition);
+    .map(({ condition }) =>
+      absorbedConditions.length > 0
+        ? mergeMatchingSubtreeSources(condition, absorbedConditions)
+        : condition
+    );
 }
 
 const MAX_OR_COVER_STEPS = 64;
@@ -11074,7 +11087,7 @@ function extractCommonFactors(
       if (commonWrapperSources.size > 0) {
         result = result[internal.withSources](commonWrapperSources);
       }
-      return result;
+      return mergeMatchingSubtreeSources(result, terms);
     }
     let remainder = filtered[0];
     for (let i = 1; i < filtered.length; i++) {
@@ -11191,7 +11204,7 @@ function extractCommonFactors(
   // themselves form a tautology
   if (tautology.hit && orPart.toExpression() === "always()") {
     if (commonConditions.some(containsStatusCheck)) {
-      return result;
+      return mergeMatchingSubtreeSources(result, terms);
     }
     const hasBareAlways = remainders.some((r) => {
       if (r.toExpression() === "always()") {
@@ -11227,11 +11240,14 @@ function extractCommonFactors(
             statusTautology.hit && statusMerged?.toExpression() === "always()"
           )
         ) {
-          return simplifyOrConditions(
+          const preserved = simplifyOrConditions(
             [result, ...statusSubBranches.map((sb) => result.and(sb))],
             undefined,
             factorBudget,
           );
+          return preserved != null
+            ? mergeMatchingSubtreeSources(preserved, terms)
+            : undefined;
         }
       }
     }
@@ -11251,7 +11267,7 @@ function extractCommonFactors(
     }
     result = result[internal.withSources](allWrapperSources);
   }
-  return result;
+  return mergeMatchingSubtreeSources(result, terms);
 }
 
 // --- topological sort ---
