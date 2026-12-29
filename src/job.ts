@@ -6028,18 +6028,9 @@ function canReachInSim(
   const mergeIncomingBranches = (
     branches: readonly Condition[],
   ): Condition[] => {
-    if (branches.length <= 1) return [...branches];
-    let terms = deduplicateConditions(branches.map(deduplicateAndTerms));
-    const liveTerms = terms.filter((t) => !isAlwaysFalse(t));
-    if (liveTerms.length > 0) terms = liveTerms;
-    if (terms.length <= 1) return terms;
-    const hadStatus = terms.some(containsStatusCheck);
-    if (terms.some(isAlwaysTrue)) {
-      return [hadStatus ? conditions.status.always() : conditions.isTrue()];
-    }
-    terms = deduplicateConditions(complementEliminate(terms));
-    if (terms.length <= 1) return terms;
-    return applyAbsorption(terms);
+    if (branches.length === 0) return [];
+    const merged = simplifyOrConditions([...branches]);
+    return merged ? splitPropagatedOrBranches(merged) : [];
   };
 
   const getBaseSimContexts = (
@@ -6227,6 +6218,24 @@ function canReachInSim(
       return false;
     }
     if (visitNode(dep)) return true;
+    const simEntry = sim.simEntries.get(owner);
+    if (simEntry?.deps.has(dep)) {
+      const simConds = simEntry.depEdgeConditions.get(dep);
+      if (simConds == null) return false;
+      if (relativeCond != null) {
+        const next = toCondition(relativeCond);
+        const expr = next.toExpression();
+        const existing = simConds.find(
+          (c) => toCondition(c).toExpression() === expr,
+        );
+        if (existing != null) {
+          const prev = toCondition(existing);
+          const merged = mergeDuplicateSources(prev, next);
+          if (merged === prev) return false;
+          relativeCond = merged;
+        }
+      }
+    }
     let byDep = extraDeps.get(owner);
     if (!byDep) {
       byDep = new Map();
@@ -6262,15 +6271,22 @@ function canReachInSim(
     } else {
       return false;
     }
+    const ownerProp = sim.propagatedOf(owner);
     const ownerByExpr = seenIncoming.get(owner);
-    if (ownerByExpr) {
-      const ownerBranches = [...ownerByExpr.values()];
-      const toForward = ownerBranches.length > 1
-        ? deduplicateConditions([
-          ...ownerBranches,
-          ...mergeIncomingBranches(ownerBranches),
-        ])
-        : ownerBranches;
+    if (
+      (ownerProp && ownerProp.length > 0) ||
+      ownerByExpr
+    ) {
+      const ownerBase = ownerProp ?? [];
+      const ownerBranches = ownerByExpr ? [...ownerByExpr.values()] : [];
+      const combined = [...ownerBase, ...ownerBranches];
+      const toForward = deduplicateConditions([
+        ...ownerBranches,
+        ...(ownerBranches.length > 1
+          ? mergeIncomingBranches(ownerBranches)
+          : []),
+        ...mergeIncomingBranches(combined),
+      ]);
       for (const branch of toForward) {
         if (forwardBranchDownEdge(owner, branch, dep, newEdgeConds)) {
           return true;
@@ -6488,9 +6504,33 @@ function canReachInSim(
           return true;
         }
       }
-      const forwardBranches = allIncoming.length > 1
-        ? deduplicateConditions([branch, ...mergeIncomingBranches(allIncoming)])
-        : [branch];
+      // forward `branch`, merges among `allIncoming`, and any new branches
+      // produced by combining `sim.propagatedOf(step)` with `allIncoming`
+      // (mirroring `forwardStep` without re-forwarding unchanged `sim` branches)
+      const forwardList: Condition[] = [branch];
+      if (allIncoming.length > 1) {
+        forwardList.push(...mergeIncomingBranches(allIncoming));
+      }
+      const simProp = sim.propagatedOf(step);
+      if (simProp && simProp.length > 0) {
+        const baseMergedByExpr = new Map<string, Condition>();
+        for (const base of mergeIncomingBranches(simProp)) {
+          baseMergedByExpr.set(base.toExpression(), base);
+        }
+        for (
+          const merged of mergeIncomingBranches([...simProp, ...allIncoming])
+        ) {
+          const basePrev = baseMergedByExpr.get(merged.toExpression());
+          if (
+            !basePrev || mergeDuplicateSources(basePrev, merged) !== basePrev
+          ) {
+            forwardList.push(merged);
+          }
+        }
+      }
+      const forwardBranches = forwardList.length > 1
+        ? deduplicateConditions(forwardList)
+        : forwardList;
       if (simEntry) {
         for (const dep of simEntry.deps) {
           const edgeConds = simEntry.depEdgeConditions.get(dep);
@@ -6630,6 +6670,7 @@ interface DependsOnSim {
   phase1ContextsOf: (
     step: Step<string>,
   ) => readonly ConditionLike[] | undefined;
+  propagatedOf: (step: Step<string>) => readonly Condition[] | undefined;
   isPreservedExcluded: (step: Step<string>, target: Step<string>) => boolean;
   liveStepSourcesWithContext: (
     step: Step<string>,
@@ -7639,6 +7680,7 @@ function createDependsOnSim(
     },
     preservedEntriesOf: (step: Step<string>) => preservedStepContexts.get(step),
     phase1ContextsOf: (step: Step<string>) => phase1Contexts.get(step),
+    propagatedOf: (step: Step<string>) => allPropagated.get(step),
     isPreservedExcluded: (step: Step<string>, target: Step<string>) =>
       excludedPreserved?.get(step)?.has(target) ?? false,
     liveStepSourcesWithContext,
