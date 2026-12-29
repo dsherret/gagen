@@ -1774,6 +1774,107 @@ Deno.test("cli fails on an unknown flag instead of generating", async () => {
   }
 });
 
+Deno.test("writeOrLint and cli reject mutually exclusive mode flags without modifying files", async () => {
+  // direct writeOrLint rejects --lint + --update-pins without writing
+  const wf = workflow({
+    name: "ci",
+    on: {},
+    jobs: [{
+      id: "build",
+      runsOn: "ubuntu-latest",
+      steps: [step({ name: "Test", run: "echo hi" })],
+    }],
+  });
+  {
+    const { dir, filePath } = tempFilePath();
+    try {
+      const { output, exitCode } = await captureRun(
+        ["--lint", "--update-pins"],
+        () => wf.writeOrLint({ filePath, pinDeps: false }),
+      );
+      assertEquals(exitCode, 1);
+      assertStringIncludes(
+        output,
+        "Conflicting flags: --lint, --update-pins cannot be used together.",
+      );
+      assertEquals(fs.existsSync(filePath), false);
+    } finally {
+      Deno.removeSync(dir, { recursive: true });
+    }
+  }
+
+  // cli rejects every conflicting pair and triple without modifying scripts or yaml
+  const scriptContent =
+    `const checkout = "actions/checkout@v6";\n${generateScript}`;
+  const yamlContent =
+    `name: ci\non: {}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@${HASH} # v7\n`;
+  const conflicts: { args: string[]; expected: string }[] = [
+    {
+      args: ["--lint", "--pull-versions"],
+      expected:
+        "Conflicting flags: --lint, --pull-versions cannot be used together.",
+    },
+    {
+      args: ["--lint", "--update-pins"],
+      expected:
+        "Conflicting flags: --lint, --update-pins cannot be used together.",
+    },
+    {
+      args: ["--update-pins", "--pull-versions"],
+      expected:
+        "Conflicting flags: --update-pins, --pull-versions cannot be used together.",
+    },
+    {
+      args: ["--pull-versions", "--lint", "--update-pins"],
+      expected:
+        "Conflicting flags: --lint, --update-pins, --pull-versions cannot be used together.",
+    },
+  ];
+  for (const { args, expected } of conflicts) {
+    const dir = createWorkflowsDir({
+      fileName: "ci.mjs",
+      script: scriptContent,
+    });
+    fs.writeFileSync(
+      join(dir, ".github/workflows/ci.generated.yml"),
+      yamlContent,
+    );
+    try {
+      const { output, exitCode } = await runCliIn(dir, args);
+      assertEquals(exitCode, 1);
+      assertStringIncludes(output, expected);
+      assertEquals(
+        fs.readFileSync(join(dir, ".github/workflows/ci.mjs"), "utf8"),
+        scriptContent,
+      );
+      assertEquals(
+        fs.readFileSync(
+          join(dir, ".github/workflows/ci.generated.yml"),
+          "utf8",
+        ),
+        yamlContent,
+      );
+    } finally {
+      Deno.removeSync(dir, { recursive: true });
+    }
+  }
+
+  // repeating the same mode flag is valid
+  {
+    const { dir, filePath } = tempFilePath();
+    try {
+      await captureRun([], () => wf.writeOrLint({ filePath, pinDeps: false }));
+      const { exitCode } = await captureRun(
+        ["--lint", "--lint"],
+        () => wf.writeOrLint({ filePath, pinDeps: false }),
+      );
+      assertEquals(exitCode, undefined);
+    } finally {
+      Deno.removeSync(dir, { recursive: true });
+    }
+  }
+});
+
 Deno.test("cli generates the workflows in .github/workflows", async () => {
   const dir = createWorkflowsDir({
     fileName: "ci.mjs",

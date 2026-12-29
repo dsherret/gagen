@@ -151,21 +151,27 @@ const SCRIPT_FLAGS: readonly string[] = [
   "--update-pins",
 ];
 
-/** The command line flags that the gagen CLI reads. */
-export const KNOWN_FLAGS: readonly string[] = [
+/** Mutually exclusive mode flags; at most one may be passed per invocation. */
+const MODE_FLAGS: readonly string[] = [
   ...SCRIPT_FLAGS,
   "--pull-versions",
+];
+
+/** The command line flags that the gagen CLI reads. */
+export const KNOWN_FLAGS: readonly string[] = [
+  ...MODE_FLAGS,
   "--help",
   "-h",
 ];
 
 /**
- * Exits with an error when the command line has a flag not in `knownFlags`.
+ * Exits with an error when the command line has a flag not in `knownFlags` or
+ * combines mutually exclusive mode flags.
  *
- * Since gagen decides whether to write or lint from the process' flags, a
- * typo like `--lnit` or a CLI-only flag passed directly to a script would
- * otherwise be indistinguishable from no flag at all and would silently
- * overwrite the generated files.
+ * Since gagen decides whether to write, lint, update pins, or pull versions
+ * from the process' flags, a typo like `--lnit`, a CLI-only flag passed
+ * directly to a script, or conflicting mode flags would otherwise silently run
+ * the wrong operation or overwrite files on disk.
  */
 export function assertKnownFlags(
   args: readonly string[] = process.argv.slice(2),
@@ -174,10 +180,18 @@ export function assertKnownFlags(
   const unknown = args.filter((arg) =>
     arg.startsWith("-") && !knownFlags.includes(arg)
   );
-  if (unknown.length === 0) return;
-  console.error(`Unknown flag: ${unknown.join(", ")}`);
-  console.error(`Known flags: ${knownFlags.join(", ")}`);
-  process.exit(1);
+  if (unknown.length > 0) {
+    console.error(`Unknown flag: ${unknown.join(", ")}`);
+    console.error(`Known flags: ${knownFlags.join(", ")}`);
+    process.exit(1);
+  }
+  const activeModes = MODE_FLAGS.filter((flag) => args.includes(flag));
+  if (activeModes.length > 1) {
+    console.error(
+      `Conflicting flags: ${activeModes.join(", ")} cannot be used together.`,
+    );
+    process.exit(1);
+  }
 }
 
 /** Reads the file to lint against, failing with a hint when it is missing. */
