@@ -29778,3 +29778,591 @@ Deno.test("causalStopNodes prefers direct-status branch covers over partially ov
     }
   }
 });
+
+Deno.test("propsCoversWithDirectStatus allows paired mixed-status postNonStatus on pure non-status subsets without borrowing status", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const sVar = expr("matrix.s").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. pure non-status subset `[x && z]` under mixed `curCfg = !a || (a &&
+  //    failure())` or single mixed `m1 -> n` edge supplies its own paired
+  //    non-status + unsubsumed direct status, dropping unrelated status spoiler
+  //    `gp` (`q && cancelled()` or `q && failure()`)
+  for (
+    const variant of [
+      "cfg_cancelled_spoiler",
+      "edge_cancelled_spoiler",
+      "cfg_failure_spoiler",
+    ] as const
+  ) {
+    const prefix = `cc_direct_post_${variant}_cyc`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const mixed = a.not().or(a.and(failure));
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      ...(variant === "edge_cancelled_spoiler" ? {} : { if: mixed }),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(failure))(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const gpM1 = variant === "cfg_failure_spoiler"
+      ? q.and(failure)
+      : q.and(cancelled);
+    const m1Dep = variant === "edge_cancelled_spoiler"
+      ? m1.dependsOn(step.if(mixed)(nRef))
+      : m1.dependsOn(nRef);
+    const items: StepLike[] = [
+      step.dependsOn(step.if(gpM1)(m1), step.if(y)(e1))(gp),
+      step.if(x.and(failure))(e1),
+      step.if(x.and(failure)).dependsOn(c)(bStep),
+      step.if(x.and(z)).dependsOn(m1Dep)(p1),
+      step.if(x.and(z.not())).dependsOn(
+        m2.dependsOn(step.if(failure)(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 2. soundness probes: when `item`'s status branch (`p1`) supplies `failure()`
+  //    on `pairedPostNonStatus` (`x && z && !a`, either in full under
+  //    `requireDirectStatus = true` or on a subsumed `k` slice inside `pns`),
+  //    `predStatusCoversPairedPost` blocks pure `[x && z]` so non-status
+  //    spoiler `gp` cannot displace `p1`
+  for (const partialK of [false, true]) {
+    const prefix = partialK
+      ? "cc_direct_post_guard_sub_cyc"
+      : "cc_direct_post_guard_full_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const p3 = step({
+      id: `${prefix}_p3`,
+      name: `${prefix}_P3`,
+      run: "p3",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1"))
+        .and(p3.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.not().or(a.and(failure)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(failure))(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const items: StepLike[] = partialK
+      ? [
+        step.dependsOn(
+          step.if(x.and(z).and(a.not()).and(k))(m1),
+          step.if(y)(e1),
+        )(gp),
+        step.if(x.and(failure))(e1),
+        step.if(x.and(failure)).dependsOn(c)(bStep),
+        step.if(x.and(z).and(a.not()).and(k).and(failure)).dependsOn(
+          m1.dependsOn(nRef),
+        )(p1),
+        step.if(x.and(z).and(a.or(k.not()))).dependsOn(m1.dependsOn(nRef))(p3),
+        step.if(x.and(z.not())).dependsOn(
+          m2.dependsOn(step.if(failure)(nRef)),
+        )(p2),
+      ]
+      : [
+        step.dependsOn(step.if(x.and(z).and(a.not()))(m1), step.if(y)(e1))(gp),
+        step.if(x.and(failure))(e1),
+        step.if(x.and(failure)).dependsOn(c)(bStep),
+        step.if(x.and(z).and(a.not()).and(failure)).dependsOn(
+          m1.dependsOn(nRef),
+        )(p1),
+        step.if(x.and(z).and(a)).dependsOn(m1.dependsOn(nRef))(p3),
+        step.if(x.and(z.not())).dependsOn(
+          m2.dependsOn(step.if(failure)(nRef)),
+        )(p2),
+      ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. competing partial-overlap direct-status covers under
+  //    `requireDirectStatus = true` (both live `p1` and subsumed-on-`n` `p1`
+  //    with non-status `m2`): Pareto dominance drops spoiler cover `[x && k,
+  //    x && a]` in favor of `[x && a, x && z && !a && failure()]`
+  for (const subsumedOnN of [false, true]) {
+    const prefix = subsumedOnN
+      ? "cc_direct_post_pareto_subsumed_cyc"
+      : "cc_direct_post_pareto_live_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const p3 = step({
+      id: `${prefix}_p3`,
+      name: `${prefix}_P3`,
+      run: "p3",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1"))
+        .and(p3.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.not().or(a.and(failure)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(failure))(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(k))(m1), step.if(y)(e1))(gp),
+      step.if(x.and(failure))(e1),
+      step.if(x.and(failure)).dependsOn(c)(bStep),
+      step.if(x.and(z).and(a.not()).and(failure)).dependsOn(
+        m1.dependsOn(nRef),
+      )(p1),
+      step.if(x.and(a)).dependsOn(m1.dependsOn(nRef))(p3),
+      subsumedOnN
+        ? step.dependsOn(
+          step.if(q.and(failure))(m2.dependsOn(nRef)),
+          step.if(x.and(k.not().or(z.not())).and(a.not()))(m2.dependsOn(nRef)),
+        )(p2)
+        : step.if(q.or(x.and(k.not().or(z.not())).and(a.not()))).dependsOn(
+          m2.dependsOn(step.if(failure)(nRef)),
+        )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 4. per-element `safePairedPost` and post-`curCfg` `[pns]` isolation:
+  //    unrelated sibling non-status branches `q && !a` or `q` in `p1` (for a
+  //    non-status disjunct of `curNeed`) must not let spoiler `gp` (`q &&
+  //    failure()`) contaminate `pns = x && z && !a`
+  for (const wideQ of [false, true]) {
+    const prefix = wideQ
+      ? "cc_direct_post_sibling_wide_q_cyc"
+      : "cc_direct_post_sibling_q_nota_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.not().or(a.and(failure)),
+      run: "n",
+    });
+    const needCond = x.and(failure).or(q.and(a.not()));
+    const nRef = n.dependsOn(step.if(needCond)(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const p1Cond = wideQ ? x.and(z).or(q) : x.and(z).or(q.and(a.not()));
+    const items: StepLike[] = [
+      step.dependsOn(step.if(q.and(failure))(m1), step.if(y)(e1))(gp),
+      step.if(needCond)(e1),
+      step.if(needCond).dependsOn(c)(bStep),
+      step.if(p1Cond).dependsOn(m1.dependsOn(nRef))(p1),
+      step.if(x.and(z.not())).dependsOn(
+        m2.dependsOn(step.if(failure)(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 5. wrapped mixed-status unrelated spoiler `q && (r || (s && cancelled()))`
+  //    (with a job-level wrapper-only source preserved through propagation and
+  //    `q && cancelled()` triggering `requireDirectStatus = true`) outside
+  //    `pns = x && z && !a` must not block `[x && z]`
+  {
+    const prefix = "cc_direct_post_wrap_mixed_spoiler_cyc";
+    const auxJob = job(`${prefix}_aux`, {
+      runsOn: "ubuntu-latest",
+      outputs: { v: expr("'1'") },
+      steps: [step({ run: "aux" })],
+    });
+    const inner = r.or(sVar.and(cancelled));
+    const rawNeg = new ExpressionValue(inner.toExpression(), auxJob).not();
+    const wrappedMixed = q.and(inner.not().and(rawNeg).not());
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.not().or(a.and(failure)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(failure))(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const items: StepLike[] = [
+      step.dependsOn(
+        step.if(wrappedMixed)(m1),
+        step.if(q.and(cancelled))(m1),
+        step.if(y)(e1),
+      )(gp),
+      step.if(x.and(failure))(e1),
+      step.if(x.and(failure)).dependsOn(c)(bStep),
+      step.if(x.and(z)).dependsOn(m1.dependsOn(nRef))(p1),
+      step.if(x.and(z.not())).dependsOn(
+        m2.dependsOn(step.if(failure)(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () =>
+          workflow({
+            name: "test",
+            on: {},
+            jobs: [
+              auxJob,
+              { id: "j", runsOn: "ubuntu-latest", steps: list },
+            ],
+          }).toYamlString(),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 6. acyclic control: `gp` supplies pure non-status `x && z` under mixed
+  //    `curCfg = !a || (a && failure())` alongside `other` (`q && cancelled()`)
+  //    on `m1`; `[x && z]` drops `other`, keeps `gp` in `stopNodes`, and lets
+  //    `gp -> e1` absorb `bStep -> d`
+  {
+    const prefix = "cc_direct_post_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const e3 = step({
+      id: `${prefix}_e3`,
+      name: `${prefix}_E3`,
+      if: d.outputs.d.equals("1"),
+      run: "e3",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const other = step({
+      id: `${prefix}_o`,
+      name: `${prefix}_O`,
+      run: "o",
+      outputs: ["o"],
+    });
+    const r2 = step({ id: `${prefix}_r2`, name: `${prefix}_R2`, run: "r2" });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1").and(other.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.not().or(a.and(failure)),
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x.and(failure))(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const gpRef = gp.dependsOn(
+      step.if(z)(m1.dependsOn(nRef)),
+      step.if(k.and(failure))(e1),
+      step.if(y)(e2),
+    );
+    const items: StepLike[] = [
+      step.if(x)(gpRef),
+      step.if(q.and(cancelled)).dependsOn(m1)(other),
+      step.if(x.and(z.not())).dependsOn(
+        m2.dependsOn(step.if(failure)(nRef)),
+        step.if(failure)(e3),
+      )(r2),
+      step.if(x.and(k.not()).and(failure))(e2),
+      step.if(x.and(failure)).dependsOn(c)(bStep),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_C\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_GP\n`) &&
+          out.indexOf(`- name: ${prefix}_GP\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+});
