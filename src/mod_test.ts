@@ -6893,26 +6893,48 @@ Deno.test("pinYamlContent skips already-pinned SHA refs", () => {
   assertStringIncludes(content, `uses: actions/checkout@${existingHash}`);
 });
 
-Deno.test("pinYamlContent migrates legacy footer pins to inline on second run", () => {
+Deno.test("writeOrLint migrates legacy footer pins to inline without resolving", () => {
+  setup();
   const hash = "a".repeat(40);
-  // simulate a file written in the legacy footer convention: the `uses:`
-  // line has the hash with no inline comment, and the ref comes from cache
-  // (as parsed from the old footer format)
-  const yaml = `jobs:
-  j:
+  const wf = workflow({
+    name: "ci",
+    on: {},
+    jobs: [{
+      id: "build",
+      runsOn: "ubuntu-latest",
+      steps: [step({ uses: "actions/checkout@v6" })],
+    }],
+  });
+
+  const tmpDir = Deno.makeTempDirSync();
+  const filePath = new URL(`file://${tmpDir}/ci.yml`);
+  const legacyContent = `name: ci
+on: {}
+jobs:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@${hash}
+
+# gagen:pin actions/checkout@v6 = ${hash}
 `;
-  const cache: PinEntry[] = [{ original: "actions/checkout@v6", pinned: hash }];
-  const resolve = () => {
-    throw new Error("should not be called");
-  };
-  const { content, pins } = pinYamlContent(yaml, resolve, cache);
-  assertEquals(pins.length, 1);
-  assertEquals(pins[0].original, "actions/checkout@v6");
-  assertEquals(pins[0].pinned, hash);
-  assertStringIncludes(content, `uses: actions/checkout@${hash} # v6`);
+  Deno.writeTextFileSync(filePath, legacyContent);
+
+  try {
+    wf.writeOrLint({
+      filePath,
+      pinDeps: {
+        resolve: () => {
+          throw new Error("should not be called");
+        },
+      },
+    });
+    const migrated = Deno.readTextFileSync(filePath);
+    assertStringIncludes(migrated, `uses: actions/checkout@${hash} # v6\n`);
+    assertEquals(migrated.includes("# gagen:pin"), false);
+  } finally {
+    Deno.removeSync(tmpDir, { recursive: true });
+  }
 });
 
 Deno.test("pinYamlContent preserves pins on second run via inline comment", () => {
