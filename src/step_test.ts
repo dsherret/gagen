@@ -18593,3 +18593,379 @@ Deno.test("coversCondition preserves wrapper-only sources when checking status-c
     );
   }
 });
+
+Deno.test("causalStopNodes traverses Phase-2 predecessors when cur covers need in Phase 1", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const z = expr("matrix.z").equals("1");
+
+  // 1. Phase-2 condition-source parent P2 -> cur when B also delivers `x` to
+  //    cur in Phase 1; independent `E_ind` absorbs `x && !k` so `{P2}` alone
+  //    cannot absorb `D -> B` and `P2` must stay in `stopNodes`
+  {
+    const d = step({ id: "cp2_d1", name: "CP2_D1", run: "d", outputs: ["d"] });
+    const e2 = step({
+      id: "cp2_e21",
+      name: "CP2_E21",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const eInd = step({
+      id: "cp2_ei1",
+      name: "CP2_EI1",
+      if: d.outputs.d.equals("1"),
+      run: "ei",
+    });
+    const p2 = step({
+      id: "cp2_p21",
+      name: "CP2_P21",
+      run: "p2",
+      outputs: ["o"],
+    });
+    const b = step({
+      id: "cp2_b1",
+      name: "CP2_B1",
+      if: p2.outputs.o.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const cur = step({
+      id: "cp2_c1",
+      name: "CP2_C1",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+      outputs: ["o"],
+    });
+    const items: StepLike[] = [
+      step.if(x).dependsOn(cur)(b),
+      step.if(x.and(cur.outputs.o.equals("1"))).dependsOn(step.if(k)(e2))(p2),
+      step.if(x.and(k.not()))(eInd),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.cp2_b1.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CP2_D1\n") < out.indexOf("- name: CP2_C1\n") &&
+          out.indexOf("- name: CP2_C1\n") < out.indexOf("- name: CP2_B1\n") &&
+          out.indexOf("- name: CP2_D1\n") < out.indexOf("- name: CP2_E21\n") &&
+          out.indexOf("- name: CP2_E21\n") < out.indexOf("- name: CP2_P21\n") &&
+          out.indexOf("- name: CP2_P21\n") < out.indexOf("- name: CP2_B1\n"),
+        true,
+      );
+    }
+    // cyclic counterparts: missing `eInd` leaves `x && !k` unabsorbed; removing
+    // `cur.outputs.o` removes the acyclic `P2 -> cur` path so `B -> P2 -> E2`
+    // stays in `avoidCycle`
+    for (
+      const bad of [
+        [items[0], items[1]],
+        [items[0], step.if(x).dependsOn(step.if(k)(e2))(p2), items[2]],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(bad),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 2. Phase-2 activated StepRef.dependencies (`mRef = step.dependsOn(cur)(m)`)
+  //    when B also delivers `x` to cur in Phase 1
+  {
+    const d = step({ id: "cp2_d2", name: "CP2_D2", run: "d", outputs: ["d"] });
+    const e2 = step({
+      id: "cp2_e22",
+      name: "CP2_E22",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const eInd = step({
+      id: "cp2_ei2",
+      name: "CP2_EI2",
+      if: d.outputs.d.equals("1"),
+      run: "ei",
+    });
+    const m = step({ id: "cp2_m2", name: "CP2_M2", run: "m", outputs: ["m"] });
+    const p2 = step({
+      id: "cp2_p22",
+      name: "CP2_P22",
+      run: "p2",
+      outputs: ["o"],
+    });
+    const b = step({
+      id: "cp2_b2",
+      name: "CP2_B2",
+      if: p2.outputs.o.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const cur = step({
+      id: "cp2_c2",
+      name: "CP2_C2",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+      outputs: ["o"],
+    });
+    const mRef = step.dependsOn(cur)(m);
+    const items: StepLike[] = [
+      step.if(x).dependsOn(cur)(b),
+      step.if(x.and(mRef.outputs.m.equals("1"))).dependsOn(step.if(k)(e2))(p2),
+      step.if(x.and(k.not()))(eInd),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.cp2_b2.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CP2_D2\n") < out.indexOf("- name: CP2_C2\n") &&
+          out.indexOf("- name: CP2_C2\n") < out.indexOf("- name: CP2_B2\n") &&
+          out.indexOf("- name: CP2_D2\n") < out.indexOf("- name: CP2_E22\n") &&
+          out.indexOf("- name: CP2_E22\n") < out.indexOf("- name: CP2_P22\n") &&
+          out.indexOf("- name: CP2_P22\n") < out.indexOf("- name: CP2_B2\n"),
+        true,
+      );
+    }
+    for (
+      const bad of [
+        [items[0], items[1]],
+        [
+          items[0],
+          step.if(x.and(m.outputs.m.equals("1"))).dependsOn(step.if(k)(e2))(p2),
+          items[2],
+        ],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(bad),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. Phase-1 dependsOn parent `M -> cur` widened from `z` to `x || z` in
+  //    Phase 2 by `P2 -> M` while B delivers `x` to cur in Phase 1
+  {
+    const d = step({ id: "cp2_d3", name: "CP2_D3", run: "d", outputs: ["d"] });
+    const e2 = step({
+      id: "cp2_e23",
+      name: "CP2_E23",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const eInd = step({
+      id: "cp2_ei3",
+      name: "CP2_EI3",
+      if: d.outputs.d.equals("1"),
+      run: "ei",
+    });
+    const m = step({ id: "cp2_m3", name: "CP2_M3", run: "m", outputs: ["m"] });
+    const p2 = step({
+      id: "cp2_p23",
+      name: "CP2_P23",
+      run: "p2",
+      outputs: ["o"],
+    });
+    const b = step({
+      id: "cp2_b3",
+      name: "CP2_B3",
+      if: p2.outputs.o.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const cur = step({
+      id: "cp2_c3",
+      name: "CP2_C3",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+      outputs: ["o"],
+    });
+    const items: StepLike[] = [
+      step.if(x).dependsOn(cur)(b),
+      step.if(z).dependsOn(cur)(m),
+      step.if(z)(eInd),
+      step.if(x.and(m.outputs.m.equals("1"))).dependsOn(step.if(k)(e2))(p2),
+      step.if(x.and(k.not()))(eInd),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.cp2_b3.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CP2_D3\n") < out.indexOf("- name: CP2_C3\n") &&
+          out.indexOf("- name: CP2_C3\n") < out.indexOf("- name: CP2_M3\n") &&
+          out.indexOf("- name: CP2_C3\n") < out.indexOf("- name: CP2_B3\n") &&
+          out.indexOf("- name: CP2_D3\n") < out.indexOf("- name: CP2_E23\n") &&
+          out.indexOf("- name: CP2_E23\n") < out.indexOf("- name: CP2_P23\n") &&
+          out.indexOf("- name: CP2_P23\n") < out.indexOf("- name: CP2_B3\n"),
+        true,
+      );
+    }
+    assertThrows(
+      () => stepsYaml([items[0], items[1], items[2], items[3]]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 4. Phase-1 parent `P1` (`x && k`) + Phase-2 parent `P2` (`x && !k`) form a
+  //    split cover on `cur` while B delivers `x` to cur in Phase 1
+  {
+    const d = step({ id: "cp2_d4", name: "CP2_D4", run: "d", outputs: ["d"] });
+    const e1 = step({
+      id: "cp2_e14",
+      name: "CP2_E14",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: "cp2_e24",
+      name: "CP2_E24",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const eInd = step({
+      id: "cp2_ei4",
+      name: "CP2_EI4",
+      if: d.outputs.d.equals("1"),
+      run: "ei",
+    });
+    const p1 = step({
+      id: "cp2_p14",
+      name: "CP2_P14",
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: "cp2_p24",
+      name: "CP2_P24",
+      run: "p2",
+      outputs: ["o"],
+    });
+    const b = step({
+      id: "cp2_b4",
+      name: "CP2_B4",
+      if: p1.outputs.o.equals("1").and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const cur = step({
+      id: "cp2_c4",
+      name: "CP2_C4",
+      if: dRef.outputs.d.equals("1"),
+      run: "cur",
+      outputs: ["o"],
+    });
+    const items: StepLike[] = [
+      step.if(x).dependsOn(cur)(b),
+      step.if(x.and(k)).dependsOn(cur, e1)(p1),
+      step.if(x.and(k.not()).and(cur.outputs.o.equals("1"))).dependsOn(
+        step.if(w)(e2),
+      )(p2),
+      step.if(x.and(k.not()).and(w.not()))(eInd),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.cp2_b4.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: CP2_D4\n") < out.indexOf("- name: CP2_C4\n") &&
+          out.indexOf("- name: CP2_C4\n") < out.indexOf("- name: CP2_P14\n") &&
+          out.indexOf("- name: CP2_C4\n") < out.indexOf("- name: CP2_B4\n") &&
+          out.indexOf("- name: CP2_D4\n") < out.indexOf("- name: CP2_E14\n") &&
+          out.indexOf("- name: CP2_E14\n") < out.indexOf("- name: CP2_P14\n") &&
+          out.indexOf("- name: CP2_D4\n") < out.indexOf("- name: CP2_E24\n") &&
+          out.indexOf("- name: CP2_E24\n") < out.indexOf("- name: CP2_P24\n") &&
+          out.indexOf("- name: CP2_P14\n") < out.indexOf("- name: CP2_B4\n") &&
+          out.indexOf("- name: CP2_P24\n") < out.indexOf("- name: CP2_B4\n"),
+        true,
+      );
+    }
+    assertThrows(
+      () => stepsYaml([items[0], items[1], items[2]]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+  }
+
+  // 5. non-vacuous cyclic probes guarding `noBlockedBase`:
+  //    5a. a blockedTarget-guarded direct branch (`x && !k && b.b` on `m`) must
+  //        not strip `b.b` across `m -> n -> c` to fabricate coverage
+  //    5b. a Phase-1-dead edge (`q -> a` absorbed by `b.dependsOn(q)`) must not
+  //        un-absorb in `noBlockedBase` to fabricate a Phase-2 widening of `a`
+  {
+    const y = expr("matrix.y").equals("1");
+    const a1 = step({
+      id: "cp2_a5",
+      name: "CP2_A5",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const b = step({
+      id: "cp2_b5",
+      name: "CP2_B5",
+      if: a1.outputs.a1.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "cp2_d5", name: "CP2_D5", run: "d", outputs: ["d"] });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const c = step({
+      id: "cp2_c5",
+      name: "CP2_C5",
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const e1 = step({
+      id: "cp2_e5",
+      name: "CP2_E5",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const n = step({
+      id: "cp2_n5",
+      name: "CP2_N5",
+      if: c.outputs.c.equals("1"),
+      run: "n",
+      outputs: ["n"],
+    });
+    const m = step({
+      id: "cp2_m5",
+      name: "CP2_M5",
+      if: n.outputs.n.equals("1"),
+      run: "m",
+    });
+    const q = step({ id: "cp2_q5", name: "CP2_Q5", run: "q" });
+
+    for (
+      const bad of [
+        [
+          step.if(x.and(k)).dependsOn(c)(a1),
+          step.if(y).dependsOn(e1)(a1),
+          step.if(x)(e1),
+          step.if(x.and(k.not())).dependsOn(c, m)(b),
+          step.if(x.and(k.not()).and(b.outputs.b.equals("1")))(m),
+        ],
+        [
+          step.if(x).dependsOn(c, q)(b),
+          step.if(x.and(a1.outputs.a1.equals("1")))(q),
+          step.if(y).dependsOn(c, e1)(a1),
+          step.if(x)(e1),
+        ],
+      ]
+    ) {
+      for (const list of [bad, [...bad].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+});
