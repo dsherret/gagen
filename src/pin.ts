@@ -394,8 +394,9 @@ export interface VersionChange {
 /**
  * Rewrites literal `"owner/repo@<ref>"` (or single-quoted) strings in
  * source code to use the target version from the given map. Only matches
- * literals with a single owner/repo[/path]@ref shape; variables, template
- * substitutions, and non-string forms are left alone.
+ * literals with a single owner/repo[/path]@ref shape; explicit 40-character
+ * commit hashes, variables, template substitutions, and non-string forms are
+ * left alone.
  */
 export function pullVersionsInSource(
   source: string,
@@ -406,7 +407,7 @@ export function pullVersionsInSource(
     /(["'])([^"'@\s/]+\/[^"'@\s/]+(?:\/[^"'\s]+)?)@([^"'@\s]+)\1/g,
     (match, quote: string, action: string, ref: string) => {
       const target = versions.get(action);
-      if (!target || target === ref) return match;
+      if (!target || target === ref || isCommitHash(ref)) return match;
       changes.push({ action, from: ref, to: target });
       return `${quote}${action}@${target}${quote}`;
     },
