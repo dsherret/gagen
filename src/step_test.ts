@@ -22977,3 +22977,236 @@ Deno.test("coversCondition preserves hasDirectStatus for explicit always() and t
     }
   }
 });
+
+Deno.test("coversCondition applies common-factor reduction across over-cap branches", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const c = expr("matrix.c").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 6 disjunctive factors (64 > 32) overflow `expandOrBranches`
+  let big: Condition = expr("matrix.a0").equals("1").or(
+    expr("matrix.b0").equals("1"),
+  );
+  for (let i = 1; i < 6; i++) {
+    big = big.and(
+      expr(`matrix.a${i}`).equals("1").or(expr(`matrix.b${i}`).equals("1")),
+    );
+  }
+
+  const runCase = (
+    prefix: string,
+    branch1: Condition,
+    branch2: Condition,
+    needCond: Condition,
+    expectCycle: boolean,
+  ) => {
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: dRef.outputs.d.equals("1"),
+      run: "s",
+    });
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const gpRef = gp.dependsOn(
+      step.if(branch1)(m.dependsOn(s)),
+      step.if(branch2)(m.dependsOn(s)),
+      step.if(k.and(needCond))(e1),
+      step.if(y)(e2),
+    );
+    const items: StepLike[] = [
+      step.if(x)(gpRef),
+      step.if(x.and(k.not()).and(needCond))(e2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      if (expectCycle) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      } else {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_E1\n`) &&
+            out.indexOf(`- name: ${prefix}_E1\n`) <
+              out.indexOf(`- name: ${prefix}_GP\n`),
+          true,
+        );
+      }
+    }
+  };
+
+  // 1. 2-branch non-status common-factor complement reduction over `big`
+  runCase(
+    "ccfr_nonstatus_ok",
+    big.and(a.or(b)),
+    big.and(a.not()),
+    big,
+    false,
+  );
+  runCase(
+    "ccfr_nonstatus_cyc",
+    big.and(a.or(b)),
+    big.and(c),
+    big.and(a.or(b)),
+    true,
+  );
+
+  // 2. 2-branch status-bearing common-factor reduction over `big`
+  runCase(
+    "ccfr_status_ok",
+    big.and(a.or(b)).and(failure),
+    big.and(a.not()).and(failure),
+    big.and(failure),
+    false,
+  );
+
+  // 3. 2-branch partial-reduction factoring: `big && ((p && a) || q)` ||
+  //    `big && p && !a` reduces to `big && (p || q)`
+  runCase(
+    "ccfr_partial_ok",
+    big.and(p.and(a).or(q)),
+    big.and(p.and(a.not())),
+    big.and(p.or(q)),
+    false,
+  );
+  runCase(
+    "ccfr_partial_cyc",
+    big.and(p.and(a).or(q)),
+    big.and(p.and(c)),
+    big.and(p.and(a).or(q)),
+    true,
+  );
+
+  // 4. cyclic soundness probes: common-factor reduction of subsumed
+  //    complementary status branches must not synthesize `always()` either at
+  //    top level (`big && (a || failure())` + `big && !failure()`) or inside a
+  //    disjunctive AND-child (`big && (p || (q && failure()))` +
+  //    `big && q && !failure()`)
+  {
+    const always = conditions.status.always();
+    for (
+      const [prefix, a1Cond, a2Cond, needCond] of [
+        [
+          "ccfr_comp",
+          big.and(a.or(failure)),
+          big.and(failure.not()),
+          q.and(big).and(cancelled),
+        ],
+        [
+          "ccfr_comp_disj",
+          big.and(p.or(q.and(failure))),
+          big.and(q.and(failure.not())),
+          x.and(big).and(p.or(always.and(q))),
+        ],
+      ] as const
+    ) {
+      const a1 = step({
+        id: `${prefix}_a1`,
+        name: `${prefix}_A1`,
+        run: "a1",
+        outputs: ["a1"],
+      });
+      const a2 = step({
+        id: `${prefix}_a2`,
+        name: `${prefix}_A2`,
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const pCov = step({
+        id: `${prefix}_pc`,
+        name: `${prefix}_PC`,
+        run: "pc",
+        outputs: ["p"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: a1.outputs.a1.equals("1")
+          .and(a2.outputs.a2.equals("1"))
+          .and(pCov.outputs.p.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const s = step({
+        id: `${prefix}_s`,
+        name: `${prefix}_S`,
+        if: step.if(bStep.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+        run: "s",
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const m = step.dependsOn(step.if(needCond)(s))(
+        step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" }),
+      );
+      const items: StepLike[] = [
+        step.if(needCond).dependsOn(m)(bStep),
+        step.if(big.or(needCond)).dependsOn(m)(pCov),
+        step.if(a1Cond).dependsOn(m)(a1),
+        step.if(a2Cond).dependsOn(m)(a2),
+        step.if(y).dependsOn(e)(a1),
+        step.if(needCond)(e),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+});

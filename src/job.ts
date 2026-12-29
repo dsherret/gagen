@@ -7988,32 +7988,50 @@ function coversCondition(
     return false;
   }
 
-  const unexpandedInput = simplifiedInput
+  const factorReduced = (terms: Condition[]): Condition[] => {
+    if (terms.length < 2) return [];
+    const reduced = extractCommonFactors(terms, { remaining: 32 }, true);
+    if (reduced == null) return [];
+    return (
+      hasWrapperOnlySources(reduced, "||")
+        ? [reduced]
+        : reduced[internal.flattenOr]()
+    ).map(deduplicateAndTerms);
+  };
+  const factoredSimplified = factorReduced(simplifiedInput);
+
+  const unexpandedInput = [...simplifiedInput, ...factoredSimplified]
     .flatMap((c) => distributeStatusDisjuncts(c, 256, hasWrappers))
     .map(deduplicateAndTerms);
   const rawBranches = simplifyOrBranches(unexpandedInput);
   if (rawBranches.length === 0 || rawBranches.every(isDeadCondition)) {
     return false;
   }
+  const factoredRaw = factorReduced(rawBranches);
 
-  const expandedInput = rawBranches
+  const expandedInput = [...rawBranches, ...factoredRaw]
     .flatMap((c) => expandOrBranches(c, 32, hasWrappers))
     .map(deduplicateAndTerms);
   const mergedBranches = simplifyOrBranches(expandedInput);
   if (mergedBranches.length === 0 || mergedBranches.every(isDeadCondition)) {
     return false;
   }
+  const factoredMerged = factorReduced(mergedBranches);
   if (isAlwaysFalse(need)) return true;
 
   const mergedHasStatus = simplifiedInput.some(containsStatusCheck) ||
     rawBranches.some(containsStatusCheck) ||
-    mergedBranches.some(containsStatusCheck);
+    mergedBranches.some(containsStatusCheck) ||
+    factoredMerged.some(containsStatusCheck);
   const needHasStatus = containsStatusCheck(need);
   if (needHasStatus && !mergedHasStatus) return false;
   if (
     simplifiedInput.some(isAlwaysTrue) ||
+    factoredSimplified.some(isAlwaysTrue) ||
     rawBranches.some(isAlwaysTrue) ||
-    mergedBranches.some(isAlwaysTrue)
+    factoredRaw.some(isAlwaysTrue) ||
+    mergedBranches.some(isAlwaysTrue) ||
+    factoredMerged.some(isAlwaysTrue)
   ) {
     return !needHasStatus;
   }
@@ -8045,7 +8063,12 @@ function coversCondition(
       }
       const termExpr = child.toExpression();
       terms.add(termExpr);
-      if (containsStatusCheck(child)) hasDirectStatus = true;
+      if (
+        containsStatusCheck(child) &&
+        (allowTautologyStatus || !containsAlwaysCall(child))
+      ) {
+        hasDirectStatus = true;
+      }
       if (!coverTermConds.has(termExpr)) {
         coverTermConds.set(termExpr, child);
       }
@@ -8072,10 +8095,13 @@ function coversCondition(
     }
   }
   for (const c of simplifiedInput) addCover(c, false);
+  for (const c of factoredSimplified) addCover(c, false);
   for (const c of unexpandedInput) addCover(c, false);
   for (const c of rawBranches) addCover(c, false);
+  for (const c of factoredRaw) addCover(c, false);
   for (const c of expandedInput) addCover(c, false);
   for (const c of mergedBranches) addCover(c, false);
+  for (const c of factoredMerged) addCover(c, false);
   if (
     needHasStatus &&
     extraAbsorptionNonStatus &&
@@ -8083,14 +8109,16 @@ function coversCondition(
   ) {
     const rawStatusOnly = rawInput.filter(containsStatusCheck);
     if (rawStatusOnly.length > 0 && rawStatusOnly.length < rawInput.length) {
-      for (const c of simplifyOrBranches(rawStatusOnly)) addCover(c, false);
+      const simpStatusOnly = simplifyOrBranches(rawStatusOnly);
+      for (const c of simpStatusOnly) addCover(c, false);
+      for (const c of factorReduced(simpStatusOnly)) addCover(c, false);
     }
   }
   if (hasWrappers) {
     // expand wrapper-bearing disjunctions solely for boolean coverage without
     // re-running complement elimination so wrapped branches cannot synthesize
     // `always()` or merge non-mergeable complements
-    for (const c of mergedBranches) {
+    for (const c of [...mergedBranches, ...factoredMerged]) {
       for (const dist of distributeStatusDisjuncts(c, 256, false)) {
         for (const exp of expandOrBranches(dist, 32, false)) {
           addCover(deduplicateAndTerms(exp), false);
@@ -8232,6 +8260,14 @@ function coversCondition(
     if (!isBranchCovered(nb)) return false;
   }
   return true;
+}
+
+function containsAlwaysCall(condition: Condition): boolean {
+  const withoutStrings = condition.toExpression().replace(
+    /'(?:''|[^'])*'/g,
+    "''",
+  );
+  return /(?:^|[^A-Za-z0-9_.-])always\s*\(/i.test(withoutStrings);
 }
 
 // mirror `applyAbsorption`: check Phase C (`disjunctiveImplies`) only on
