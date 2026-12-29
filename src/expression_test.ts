@@ -206,6 +206,145 @@ Deno.test("ComparisonCondition with logical operators in string literal preserve
   );
 });
 
+Deno.test("ComparisonCondition parenthesizes operands with top-level comparison operators", () => {
+  // left-associativity and relative precedence of ==, !=, <, <=, >, >=
+  assertEquals(
+    expr("a").equals(expr("b == c")).toExpression(),
+    "a == (b == c)",
+  );
+  assertEquals(
+    expr("a").equals(expr("b == c")).not().toExpression(),
+    "a != (b == c)",
+  );
+  assertEquals(
+    expr("a").notEquals(expr("b != c")).toExpression(),
+    "a != (b != c)",
+  );
+  assertEquals(
+    expr("a == b").greaterThan(0).toExpression(),
+    "(a == b) > 0",
+  );
+  assertEquals(
+    expr("a == b").greaterThan(0).not().toExpression(),
+    "(a == b) <= 0",
+  );
+  assertEquals(
+    expr("a").greaterThan(expr("b == c")).toExpression(),
+    "a > (b == c)",
+  );
+  assertEquals(
+    expr("a").lessThan(expr("b < c")).toExpression(),
+    "a < (b < c)",
+  );
+  assertEquals(
+    expr("a <= b").lessThanOrEqual(expr("c >= d")).toExpression(),
+    "a <= b <= (c >= d)",
+  );
+  assertEquals(
+    expr("a == b").equals(expr("c == d")).toExpression(),
+    "a == b == (c == d)",
+  );
+  assertEquals(
+    expr("a == b").greaterThan(expr("c == d")).toExpression(),
+    "(a == b) > (c == d)",
+  );
+  assertEquals(
+    expr("a < b == c").greaterThan(0).toExpression(),
+    "(a < b == c) > 0",
+  );
+  assertEquals(
+    expr("a").equals(expr("b < c")).toExpression(),
+    "a == b < c",
+  );
+
+  // logical operands (standalone `&&` and `||`) on either side
+  assertEquals(
+    expr("a && b").equals(true).toExpression(),
+    "(a && b) == true",
+  );
+  assertEquals(
+    expr("a").equals(expr("b && c")).toExpression(),
+    "a == (b && c)",
+  );
+  assertEquals(
+    expr("a || b").greaterThan(0).toExpression(),
+    "(a || b) > 0",
+  );
+
+  // operators inside quotes, parens, or index brackets are not wrapped
+  // (chosen so unskipped operators would otherwise force parens)
+  assertEquals(
+    expr("a").greaterThan(literal("x > y")).toExpression(),
+    "a > 'x > y'",
+  );
+  assertEquals(
+    expr("a").equals(literal("it's == ok")).toExpression(),
+    "a == 'it''s == ok'",
+  );
+  assertEquals(
+    expr("a").equals(literal("it''s == ok")).toExpression(),
+    "a == 'it''''s == ok'",
+  );
+  assertEquals(
+    expr("a").equals(expr("format('{0} == {1}', b, c)")).toExpression(),
+    "a == format('{0} == {1}', b, c)",
+  );
+  assertEquals(
+    expr("a").equals(expr("fn(b == c)")).toExpression(),
+    "a == fn(b == c)",
+  );
+  assertEquals(
+    expr("(a == b)").greaterThan(0).toExpression(),
+    "(a == b) > 0",
+  );
+  assertEquals(
+    expr("true").equals(expr("(a == b)")).toExpression(),
+    "true == (a == b)",
+  );
+  assertEquals(
+    expr("items[a == b]").greaterThan(1).toExpression(),
+    "items[a == b] > 1",
+  );
+  assertEquals(
+    expr("1").equals(expr("items[a == b]")).toExpression(),
+    "1 == items[a == b]",
+  );
+  assertEquals(
+    expr("!a").equals(expr("!b")).toExpression(),
+    "!a == !b",
+  );
+
+  // top-level operators after closed groups, index brackets, or quoted strings
+  assertEquals(
+    expr("a").equals(expr("fn(x) == b")).toExpression(),
+    "a == (fn(x) == b)",
+  );
+  assertEquals(
+    expr("a").equals(expr("items[0] == b")).toExpression(),
+    "a == (items[0] == b)",
+  );
+  assertEquals(
+    expr("(a == b) == (c == d)").greaterThan(0).toExpression(),
+    "((a == b) == (c == d)) > 0",
+  );
+  assertEquals(
+    expr("a").equals(expr("'it''s' == 'ok'")).toExpression(),
+    "a == ('it''s' == 'ok')",
+  );
+  assertEquals(
+    expr("a").equals(expr("items[')'] == b")).toExpression(),
+    "a == (items[')'] == b)",
+  );
+
+  // formatting is preserved across `withSources`
+  const wrapped = expr("a == b").greaterThan(expr("c == d"));
+  const s = { id: "s1" };
+  assertEquals(
+    wrapped[internal.withSources](new Set([s])).toExpression(),
+    "(a == b) > (c == d)",
+  );
+});
+
 Deno.test("ExpressionValue sources flow from both sides of a comparison", () => {
   const leftSrc = { id: "step_after" };
   const rightSrc = { id: "step_before" };
