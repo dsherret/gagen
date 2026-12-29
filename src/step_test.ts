@@ -18002,3 +18002,196 @@ Deno.test("factoring, complement merge, and absorption transfer matching leaf so
     }
   }
 });
+
+Deno.test("runAbsorptionPass re-runs Phase B OR-cover after Phase B and Phase C RawCondition upgrades", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const m = expr("matrix.m").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const u = expr("matrix.u").equals("1");
+  const v = expr("matrix.v").equals("1");
+
+  // 1. Phase B -> Phase B: a later OR-covered branch upgrades a RawCondition in
+  //    an earlier surviving branch, unlocking its OR-cover in both orders
+  {
+    const c = step({ id: "pb_c1", name: "PB_C1", run: "c", outputs: ["c"] });
+    const cyc = step({
+      id: "pb_cyc1",
+      name: "PB_Cyc1",
+      if: c.outputs.c.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const items: StepLike[] = [
+      step.if(p.or(q)).if("matrix.a == '1' || matrix.b == '1'").if(
+        cyc.outputs.v.equals("1"),
+      )(c),
+      step.if(a)(c),
+      step.if(b)(c),
+      step.if(u)(c),
+      step.if(v)(c),
+      step.if(p.and(u.or(v)).and(a.or(b)).and(cyc.outputs.v.equals("1")))(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PB_C1\n        id: pb_c1");
+      assertEquals(out.includes("- name: PB_Cyc1\n"), false);
+      assertEquals(out.includes("steps.pb_cyc1.outputs.v"), false);
+    }
+  }
+
+  // 2. Phase C -> Phase B: a Phase C absorption upgrades a RawCondition in a
+  //    surviving branch into a disjunction covered by multiple surviving branches
+  {
+    const c = step({ id: "pb_c2", name: "PB_C2", run: "c", outputs: ["c"] });
+    const cyc = step({
+      id: "pb_cyc2",
+      name: "PB_Cyc2",
+      if: c.outputs.c.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const items: StepLike[] = [
+      step.if(k.or(m)).if(p.or(q)).if("matrix.a == '1' || matrix.b == '1'").if(
+        cyc.outputs.v.equals("1"),
+      )(c),
+      step.if(k.or(m).and(a))(c),
+      step.if(p.or(q).and(b))(c),
+      step.if(r.and(u.or(v)))(c),
+      step.if(
+        r.and(m).and(p).and(u).and(a.or(b)).and(cyc.outputs.v.equals("1")),
+      )(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PB_C2\n        id: pb_c2");
+      assertEquals(out.includes("- name: PB_Cyc2\n"), false);
+      assertEquals(out.includes("steps.pb_cyc2.outputs.v"), false);
+    }
+  }
+
+  // 3. Phase C -> Phase B under preserveStatusChecks = true rerun:
+  //    Pass 1 drops all status-check branches so applyAbsorption reruns with
+  //    preserveStatusChecks = true, where Phase C -> Phase B absorbs the cyclic
+  //    status branch and transfers its exclusive StepRef modifier onto the
+  //    surviving status-check cover
+  {
+    const setupDep = step({ id: "pb_setup", name: "PB_Setup", run: "setup" });
+    const chk = step({
+      id: "pb_chk",
+      name: "PB_Chk",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const refChk = step.dependsOn(setupDep)(chk);
+    const untypedChk = expr("steps.pb_chk.outputs.ok").equals("true");
+    const typedRefChk = refChk.outputs.ok.equals("true");
+    const failure = conditions.status.failure();
+    const c = step({ id: "pb_c3", name: "PB_C3", run: "c", outputs: ["c"] });
+    const cyc = step({
+      id: "pb_cyc3",
+      name: "PB_Cyc3",
+      if: c.outputs.c.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const items: StepLike[] = [
+      step.if(typedRefChk.or(m)).if(p.or(q)).if(
+        "matrix.a == '1' || matrix.b == '1'",
+      ).if(failure).if(cyc.outputs.v.equals("1"))(c),
+      step.if(untypedChk.or(m).and(a).and(failure))(c),
+      step.if(p.or(q).and(b))(c),
+      step.if(r.and(u.or(v)).and(failure))(c),
+      step.if(r.and(u.or(v)))(c),
+      step.if(
+        r.and(m).and(p).and(u).and(a.or(b)).and(failure).and(
+          cyc.outputs.v.equals("1"),
+        ),
+      )(c),
+      step.if(untypedChk.or(m).and(a))(c),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PB_Setup\n        id: pb_setup");
+      assertStringIncludes(out, "- name: PB_Chk\n        id: pb_chk");
+      assertStringIncludes(out, "failure()");
+      assertEquals(out.includes("- name: PB_Cyc3\n"), false);
+      assertEquals(out.includes("steps.pb_cyc3.outputs.v"), false);
+      assertEquals(
+        out.indexOf("- name: PB_Setup\n") < out.indexOf("- name: PB_Chk\n") &&
+          out.indexOf("- name: PB_Chk\n") < out.indexOf("- name: PB_C3\n"),
+        true,
+      );
+    }
+  }
+
+  // 4. immediate propagation of Phase A donors during Phase B preserves outer
+  //    parenthesization-sensitive sources and wrapper-only sources regardless of
+  //    branch order
+  {
+    const w = expr("matrix.w").equals("1");
+    const x = expr("matrix.x").equals("1");
+    const y = expr("matrix.y").equals("1");
+    const z = expr("matrix.z").equals("1");
+    const cExpr = expr("matrix.c").equals("1");
+
+    // 4a. parenthesization-sensitive Phase A donor matches before j2 drops parens
+    const outerSrc = step({ id: "pb_outer", name: "PB_Outer", run: "outer" });
+    const t4a = step({ id: "pb_t4a", name: "PB_T4A", run: "t" });
+    const rawPQ = toCondition("matrix.p == '1' || matrix.q == '1'");
+    const rawAB = toCondition("matrix.a == '1' || matrix.b == '1'");
+    const rawABOrC = rawAB.or(cExpr);
+    const rawOuter = toCondition(
+      new ExpressionValue(rawABOrC.toExpression(), outerSrc),
+    );
+    const items4a: StepLike[] = [
+      step.if(p.and(z))(t4a),
+      step.if(p.and(z).and(rawOuter))(t4a),
+      step.if(rawPQ.and(rawABOrC))(t4a),
+      step.if(u)(t4a),
+      step.if(v)(t4a),
+      step.if(w)(t4a),
+      step.if(y)(t4a),
+      step.if(p.or(q).and(cExpr).and(u.or(v)))(t4a),
+      step.if(p.and(a.or(b)).and(w.or(y)))(t4a),
+    ];
+    for (const list of [items4a, [...items4a].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PB_Outer\n        id: pb_outer");
+      assertEquals(
+        out.indexOf("- name: PB_Outer\n") < out.indexOf("- name: PB_T4A\n"),
+        true,
+      );
+    }
+
+    // 4b. wrapper-only source from Phase A donor attaches before same-sweep
+    //     Phase B can absorb the unlocked branch
+    const wrapSrc = step({ id: "pb_wrap", name: "PB_Wrap", run: "wrap" });
+    const t4b = step({ id: "pb_t4b", name: "PB_T4B", run: "t" });
+    const rawXOrY = toCondition(
+      new ExpressionValue(x.or(y).toExpression(), wrapSrc),
+    );
+    const items4b: StepLike[] = [
+      step.if(p.and(z))(t4b),
+      step.if(p.and(z).and(rawXOrY))(t4b),
+      step.if(p.or(q).or(r).and(x))(t4b),
+      step.if(p.or(q).or(r).and(y))(t4b),
+      step.if(u)(t4b),
+      step.if(v)(t4b),
+      step.if(p.or(q).and(r).and(x).and(u.or(v)))(t4b),
+      step.if(rawPQ.or(r).and(x.or(y)))(t4b),
+    ];
+    for (const list of [items4b, [...items4b].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: PB_Wrap\n        id: pb_wrap");
+      assertEquals(
+        out.indexOf("- name: PB_Wrap\n") < out.indexOf("- name: PB_T4B\n"),
+        true,
+      );
+    }
+  }
+});

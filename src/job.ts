@@ -10552,13 +10552,13 @@ function runAbsorptionPass(
     return true;
   };
 
-  const conditionDonorGroups = (
-    cond: Condition,
-  ): { terms: ReadonlySet<string>; donors: readonly Condition[] }[] => {
-    const groups: {
-      terms: ReadonlySet<string>;
-      donors: readonly Condition[];
-    }[] = [{
+  type DonorGroup = {
+    terms: ReadonlySet<string>;
+    donors: readonly Condition[];
+  };
+
+  const conditionDonorGroups = (cond: Condition): DonorGroup[] => {
+    const groups: DonorGroup[] = [{
       terms: new Set(cond[internal.getAndTerms]()),
       donors: [cond],
     }];
@@ -10574,21 +10574,15 @@ function runAbsorptionPass(
   // collect all matching donors per surviving target in a single call so
   // outer-expression sources attach before inner RawCondition upgrades alter
   // parenthesization, and iterate to a fixed point as upgrades expose matches
-  const propagateDonorsToFixedPoint = (
-    donorGroups: readonly {
-      terms: ReadonlySet<string>;
-      donors: readonly Condition[];
-    }[],
-  ): boolean => {
-    if (donorGroups.length === 0) return false;
-    let anyChanged = false;
+  const propagateDonorsToFixedPoint = (groups: readonly DonorGroup[]) => {
+    if (groups.length === 0) return;
     let changed = true;
     while (changed) {
       changed = false;
       for (let i = 0; i < termSets.length; i++) {
         if (absorbed.has(i)) continue;
         const matchingDonors: Condition[] = [];
-        for (const group of donorGroups) {
+        for (const group of groups) {
           if (
             disjunctiveImplies(termSets[i].condition, group.terms, {
               remaining: MAX_OR_COVER_STEPS,
@@ -10608,27 +10602,20 @@ function runAbsorptionPass(
           )
         ) {
           changed = true;
-          anyChanged = true;
         }
       }
     }
-    return anyChanged;
   };
 
   // batch exact subset and whole-compound donor merges per surviving cover
   // before any inner RawCondition upgrade can alter outer parenthesization
-  const mergeDirectDonors = (
-    donorGroups: readonly {
-      terms: ReadonlySet<string>;
-      donors: readonly Condition[];
-    }[],
-  ) => {
-    if (donorGroups.length === 0) return;
+  const mergeDirectDonors = (groups: readonly DonorGroup[]) => {
+    if (groups.length === 0) return;
     for (let i = 0; i < termSets.length; i++) {
       if (absorbed.has(i)) continue;
       const coverExpr = termSets[i].condition.toExpression();
       const matchingDonors: Condition[] = [];
-      for (const group of donorGroups) {
+      for (const group of groups) {
         if (
           isSubsetOf(termSets[i].terms, group.terms) ||
           group.terms.has(coverExpr)
@@ -10649,54 +10636,47 @@ function runAbsorptionPass(
   // onto direct covers first (before disjunctive RawCondition upgrades can
   // alter parenthesization), then propagate onto disjunctive covers to a fixed
   // point before OR-cover checks wrapper-only sources
-  const phaseAGroups: {
-    terms: ReadonlySet<string>;
-    donors: readonly Condition[];
-  }[] = [];
+  const donorGroups: DonorGroup[] = [];
   for (let j = 0; j < termSets.length; j++) {
     if (absorbed.has(j)) {
-      phaseAGroups.push(...conditionDonorGroups(termSets[j].condition));
+      donorGroups.push(...conditionDonorGroups(termSets[j].condition));
     }
   }
-  mergeDirectDonors(phaseAGroups);
-  propagateDonorsToFixedPoint(phaseAGroups);
+  mergeDirectDonors(donorGroups);
+  propagateDonorsToFixedPoint(donorGroups);
 
-  // OR-cover absorption: drop any branch whose disjunctive AND-child is
-  // completely covered by other non-absorbed branches (e.g.
-  // `outer && (A || B)` when `A` and `B` are both present)
-  const orCoverDonors: {
-    terms: ReadonlySet<string>;
-    donors: readonly Condition[];
-  }[] = [];
-  for (let j = 0; j < termSets.length; j++) {
-    if (absorbed.has(j)) continue;
-    const cover = findOrCover(j, termSets, absorbed, preserveStatusChecks);
-    if (!cover) continue;
-    absorbed.add(j);
-    const phaseBGroups: {
-      terms: ReadonlySet<string>;
-      donors: readonly Condition[];
-    }[] = [];
-    for (const { donors } of cover) {
-      const group = {
-        terms: new Set(donors.map((d) => d.toExpression())),
-        donors,
-      };
-      orCoverDonors.push(group);
-      phaseBGroups.push(group);
+  // iterate OR-cover absorption (Phase B), disjunctive-child absorption
+  // (Phase C), and incremental source propagation together to a fixed point so
+  // upgrading a RawCondition inside a surviving branch exposes disjunctive or
+  // normalized children for both Phase B and Phase C regardless of order
+  let passChanged = true;
+  while (passChanged) {
+    passChanged = false;
+
+    // OR-cover absorption: drop any branch whose disjunctive AND-child is
+    // completely covered by other non-absorbed branches (e.g.
+    // `outer && (A || B)` when `A` and `B` are both present)
+    let phaseBChanged = true;
+    while (phaseBChanged) {
+      phaseBChanged = false;
+      for (let j = 0; j < termSets.length; j++) {
+        if (absorbed.has(j)) continue;
+        const cover = findOrCover(j, termSets, absorbed, preserveStatusChecks);
+        if (!cover) continue;
+        absorbed.add(j);
+        phaseBChanged = true;
+        for (const { donors } of cover) {
+          donorGroups.push({
+            terms: new Set(donors.map((d) => d.toExpression())),
+            donors,
+          });
+        }
+        donorGroups.push(...conditionDonorGroups(termSets[j].condition));
+        mergeDirectDonors(donorGroups);
+        propagateDonorsToFixedPoint(donorGroups);
+      }
     }
-    phaseBGroups.push(...conditionDonorGroups(termSets[j].condition));
-    mergeDirectDonors(phaseBGroups);
-    propagateDonorsToFixedPoint(phaseBGroups);
-  }
 
-  // disjunctive-child absorption + post-absorption source propagation to a
-  // fixed point: upgrading a RawCondition inside a surviving branch (via
-  // source propagation) can expose disjunctive or normalized children that
-  // absorb earlier-index or unmatched branches
-  let phaseCChanged = true;
-  while (phaseCChanged) {
-    phaseCChanged = false;
     const newlyAbsorbed = new Set<number>();
     for (let i = 0; i < termSets.length; i++) {
       if (absorbed.has(i) || newlyAbsorbed.has(i)) continue;
@@ -10759,19 +10739,13 @@ function runAbsorptionPass(
       }
     }
     if (newlyAbsorbed.size > 0) {
-      for (const j of newlyAbsorbed) absorbed.add(j);
-      phaseCChanged = true;
-    }
-
-    const allGroups: {
-      terms: ReadonlySet<string>;
-      donors: readonly Condition[];
-    }[] = [...orCoverDonors];
-    for (const j of absorbed) {
-      allGroups.push(...conditionDonorGroups(termSets[j].condition));
-    }
-    if (propagateDonorsToFixedPoint(allGroups)) {
-      phaseCChanged = true;
+      for (const j of newlyAbsorbed) {
+        absorbed.add(j);
+        donorGroups.push(...conditionDonorGroups(termSets[j].condition));
+      }
+      mergeDirectDonors(donorGroups);
+      propagateDonorsToFixedPoint(donorGroups);
+      passChanged = true;
     }
   }
 
