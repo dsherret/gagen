@@ -20978,3 +20978,557 @@ Deno.test("coversCondition does not let subsumed status branches synthesize alwa
     }
   }
 });
+
+Deno.test("findMinimal and forwardPropGroup match factored and merged suppressor status branches", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const v = expr("matrix.v").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const u1 = expr("matrix.u1").equals("1");
+  const u2 = expr("matrix.u2").equals("1");
+  const bCond = expr("matrix.b").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const c1 = expr("matrix.c1").equals("1");
+  const c2 = expr("matrix.c2").equals("1");
+  const d1 = expr("matrix.d1").equals("1");
+  const d2 = expr("matrix.d2").equals("1");
+  const failure = conditions.status.failure();
+
+  // 1. `findMinimal`: factored/merged suppressors, OR-covered status branches
+  //    on a needed root (`r2`), and multiple `sourceRoots` where one also
+  //    carries a suppressor
+  {
+    const buildFindMinimalCase = (
+      prefix: string,
+      opts: {
+        factor: Condition;
+        pConjIf?: Condition;
+        mergedSuppressors?: boolean;
+        r2OrStatus?: boolean;
+        r2Absorbs?: boolean;
+      },
+    ): StepLike[] => {
+      const f = opts.factor;
+      const effP = opts.pConjIf ? f.and(opts.pConjIf).and(p) : f.and(p);
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const a = step({
+        id: `${prefix}_a`,
+        name: `${prefix}_A`,
+        run: "a",
+        outputs: ["a"],
+      });
+      const a2 = step({
+        id: `${prefix}_a2`,
+        name: `${prefix}_A2`,
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const a2RefConj = step.dependsOn(
+        step.if(effP.and(failure).and(bStep.outputs.b.equals("1")))(d),
+      )(a2);
+      const pConj = step({
+        id: `${prefix}_pc`,
+        name: `${prefix}_PC`,
+        if: opts.pConjIf,
+        run: "pc",
+      });
+      const r = step({ id: `${prefix}_r`, name: `${prefix}_R`, run: "r" });
+      const r2 = step({ id: `${prefix}_r2`, name: `${prefix}_R2`, run: "r2" });
+      const r2Deps: StepLike[] = [step.if(f.and(u1))(pConj)];
+      if (opts.r2OrStatus) {
+        r2Deps.push(
+          step.if(f.and(u2))(pConj),
+          step.if(f.and(u1.or(u2)).and(failure))(pConj),
+        );
+      }
+      if (opts.r2Absorbs) {
+        r2Deps.push(step.if(effP.and(failure))(a.dependsOn(e)));
+      }
+      const r2Item = step.dependsOn(...r2Deps)(r2);
+
+      if (opts.mergedSuppressors) {
+        const rSup1 = step({
+          id: `${prefix}_rs1`,
+          name: `${prefix}_RS1`,
+          run: "rs1",
+        });
+        const rSup2 = step({
+          id: `${prefix}_rs2`,
+          name: `${prefix}_RS2`,
+          run: "rs2",
+        });
+        return [
+          step.if(f.and(p))(pConj),
+          step.if(f.and(u1).and(failure))(pConj),
+          step.if(f.and(p).and(failure).and(a2RefConj.outputs.a2.equals("1")))(
+            pConj,
+          ),
+          r2Item,
+          step.if(f.and(z).and(bCond).and(failure)).dependsOn(pConj)(rSup1),
+          step.if(f.and(z).and(bCond.not()).and(failure)).dependsOn(pConj)(
+            rSup2,
+          ),
+          step.dependsOn(
+            step.if(f.and(u1))(pConj),
+            step.if(f.and(z))(pConj),
+            step.if(effP.and(failure))(a.dependsOn(e)),
+          )(r),
+        ];
+      }
+      const rSup = step({
+        id: `${prefix}_rs`,
+        name: `${prefix}_RS`,
+        run: "rs",
+      });
+      return [
+        step.if(f.and(p))(pConj),
+        step.if(f.and(u1).and(failure))(pConj),
+        step.if(f.and(p).and(failure).and(a2RefConj.outputs.a2.equals("1")))(
+          pConj,
+        ),
+        r2Item,
+        step.if(f.and(bCond).and(failure)).dependsOn(pConj)(rSup),
+        step.dependsOn(
+          step.if(f.and(u1))(pConj),
+          step.if(f.and(bCond))(pConj),
+          step.if(effP.and(failure))(a.dependsOn(e)),
+        )(r),
+      ];
+    };
+
+    const buildMultiSourceRootCase = (
+      prefix: string,
+      r2Absorbs: boolean,
+    ): StepLike[] => {
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const a = step({
+        id: `${prefix}_a`,
+        name: `${prefix}_A`,
+        run: "a",
+        outputs: ["a"],
+      });
+      const a2 = step({
+        id: `${prefix}_a2`,
+        name: `${prefix}_A2`,
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const a2RefConj = step.dependsOn(
+        step.if(x.and(p).and(failure).and(bStep.outputs.b.equals("1")))(d),
+      )(a2);
+      const pConj = step({
+        id: `${prefix}_pc`,
+        name: `${prefix}_PC`,
+        run: "pc",
+      });
+      const p1 = step({ id: `${prefix}_p1`, name: `${prefix}_P1`, run: "p1" });
+      const p2 = step({ id: `${prefix}_p2`, name: `${prefix}_P2`, run: "p2" });
+      const r = step({ id: `${prefix}_r`, name: `${prefix}_R`, run: "r" });
+      const r2 = step({ id: `${prefix}_r2`, name: `${prefix}_R2`, run: "r2" });
+      const r2Item = r2Absorbs
+        ? step.dependsOn(
+          step.if(x.and(u1))(pConj),
+          step.if(x.and(p).and(failure))(a.dependsOn(e)),
+        )(r2)
+        : step.if(x.and(u1)).dependsOn(pConj)(r2);
+      return [
+        step.dependsOn(
+          step.if(x.and(p))(pConj),
+          step.if(x.and(u1).and(failure))(pConj),
+          step.if(x.and(v).and(failure))(pConj),
+          step.if(x.and(p).and(failure).and(a2RefConj.outputs.a2.equals("1")))(
+            pConj,
+          ),
+        )(p1),
+        step.dependsOn(
+          step.if(x.and(p))(pConj),
+          step.if(x.and(u1).and(failure))(pConj),
+          step.if(x.and(p).and(failure).and(a2RefConj.outputs.a2.equals("1")))(
+            pConj,
+          ),
+        )(p2),
+        r2Item,
+        step.dependsOn(
+          step.if(x.and(u1))(pConj),
+          step.if(x.and(v))(pConj),
+          step.if(x.and(p).and(failure))(a.dependsOn(e)),
+        )(r),
+      ];
+    };
+
+    for (
+      const items of [
+        buildFindMinimalCase("fms_x", { factor: x }),
+        buildFindMinimalCase("fms_xy", { factor: x.and(y), pConjIf: q }),
+        buildFindMinimalCase("fms_mrg", { factor: x, mergedSuppressors: true }),
+        buildFindMinimalCase("fms_or", {
+          factor: x,
+          mergedSuppressors: true,
+          r2OrStatus: true,
+        }),
+        buildMultiSourceRootCase("fms_ms", false),
+      ]
+    ) {
+      for (const list of [items, [...items].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+
+    for (
+      const { prefix, items } of [
+        {
+          prefix: "fms_ok",
+          items: buildFindMinimalCase("fms_ok", { factor: x, r2Absorbs: true }),
+        },
+        {
+          prefix: "fms_or_ok",
+          items: buildFindMinimalCase("fms_or_ok", {
+            factor: x,
+            mergedSuppressors: true,
+            r2OrStatus: true,
+            r2Absorbs: true,
+          }),
+        },
+        {
+          prefix: "fms_ms_ok",
+          items: buildMultiSourceRootCase("fms_ms_ok", true),
+        },
+      ]
+    ) {
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_E\n`) &&
+            out.indexOf(`- name: ${prefix}_E\n`) <
+              out.indexOf(`- name: ${prefix}_A\n`),
+          true,
+        );
+      }
+    }
+  }
+
+  // 2. `forwardPropGroup`: Phase-2 forwarding on a conditional `mid` with
+  //    multi-disjunct common factors, over-32 sibling branches, and factored /
+  //    merged status suppressors must keep merged branch attribution exact
+  //    without hitting root-enumeration truncation or hiding cycles
+  {
+    const buildStatusFpgCase = (
+      prefix: string,
+      opts: {
+        factor: Condition;
+        mergedSuppressors?: boolean;
+        allAbsorb: boolean;
+      },
+    ): StepLike[] => {
+      const f = opts.factor;
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const a = step({
+        id: `${prefix}_a`,
+        name: `${prefix}_A`,
+        run: "a",
+        outputs: ["a"],
+      });
+      const a2 = step({
+        id: `${prefix}_a2`,
+        name: `${prefix}_A2`,
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        if: f.and(p).and(failure).and(dRef.outputs.d.equals("1")),
+        run: "c",
+      });
+      const mid = step({
+        id: `${prefix}_mid`,
+        name: `${prefix}_MID`,
+        run: "mid",
+        outputs: ["m"],
+      });
+      const ae = step.if(f.and(p).and(failure))(a.dependsOn(e));
+      const makePhase2 = (
+        id: string,
+        cond: Condition,
+        withAe: boolean,
+      ): StepLike => {
+        const inner = step({
+          id: `${prefix}_${id}_i`,
+          name: `${prefix}_${id}_I`,
+          run: id,
+        });
+        const outer = step({
+          id: `${prefix}_${id}`,
+          name: `${prefix}_${id.toUpperCase()}`,
+          run: id,
+        });
+        const innerRef = step.if(cond.and(mid.outputs.m.equals("1")))(inner);
+        return withAe
+          ? step.dependsOn(innerRef, ae)(outer)
+          : step.dependsOn(innerRef)(outer);
+      };
+
+      const items: StepLike[] = [
+        step.if(y).dependsOn(
+          a2.dependsOn(c),
+          step.if(y.and(failure))(a.dependsOn(e)),
+        )(mid),
+        makePhase2("p1b", f.and(p).and(k).and(failure), opts.allAbsorb),
+        makePhase2("p2", f.and(p).and(k.not()).and(failure), opts.allAbsorb),
+        makePhase2("p3", f.and(p), true),
+        makePhase2(
+          "pabs",
+          f.and(
+            (opts.mergedSuppressors ? z : bCond).or(p.and(k).and(failure)),
+          ),
+          true,
+        ),
+      ];
+      if (opts.mergedSuppressors) {
+        items.push(
+          makePhase2("ps1", f.and(z).and(bCond).and(failure), true),
+          makePhase2("ps2", f.and(z).and(bCond.not()).and(failure), true),
+        );
+      } else {
+        items.push(makePhase2("ps", f.and(bCond).and(failure), true));
+      }
+      for (let i = 0; i < 6; i++) {
+        const si = expr(`matrix.s${i}`).equals("1");
+        for (const suf of ["a", "b"]) {
+          items.push(makePhase2(`s${i}${suf}`, f.and(si), true));
+        }
+      }
+      return items;
+    };
+
+    const buildNonStatusFpgCase = (
+      prefix: string,
+      opts: {
+        factor: Condition;
+        siblingCount: number;
+        allAbsorb: boolean;
+      },
+    ): StepLike[] => {
+      const f = opts.factor;
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const a = step({
+        id: `${prefix}_a`,
+        name: `${prefix}_A`,
+        run: "a",
+        outputs: ["a"],
+      });
+      const a2 = step({
+        id: `${prefix}_a2`,
+        name: `${prefix}_A2`,
+        run: "a2",
+        outputs: ["a2"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        if: f.and(p).and(dRef.outputs.d.equals("1")),
+        run: "c",
+      });
+      const mid = step({
+        id: `${prefix}_mid`,
+        name: `${prefix}_MID`,
+        run: "mid",
+        outputs: ["m"],
+      });
+      const np1 = step({
+        id: `${prefix}_np1`,
+        name: `${prefix}_NP1`,
+        if: f.and(p).and(k).and(mid.outputs.m.equals("1")),
+        run: "np1",
+      });
+      const np2 = step({
+        id: `${prefix}_np2`,
+        name: `${prefix}_NP2`,
+        if: f.and(p).and(k.not()).and(mid.outputs.m.equals("1")),
+        run: "np2",
+      });
+      const ae = step.if(f.and(p))(a.dependsOn(e));
+      const items: StepLike[] = [
+        step.if(y).dependsOn(a2.dependsOn(c), step.if(y)(a.dependsOn(e)))(mid),
+        opts.allAbsorb ? step.dependsOn(ae)(np1) : np1,
+        opts.allAbsorb ? step.dependsOn(ae)(np2) : np2,
+      ];
+      for (let i = 0; i < opts.siblingCount; i++) {
+        const si = expr(`matrix.s${i}`).equals("1");
+        const sufs = i < 6 ? ["a", "b"] : ["a"];
+        for (const suf of sufs) {
+          const s = step({
+            id: `${prefix}_s${i}${suf}`,
+            name: `${prefix}_S${i}${suf}`,
+            if: f.and(si).and(mid.outputs.m.equals("1")),
+            run: `s${i}${suf}`,
+          });
+          items.push(step.dependsOn(ae)(s));
+        }
+      }
+      return items;
+    };
+
+    for (
+      const { prefix, items } of [
+        {
+          prefix: "fpg_sx_ok",
+          items: buildStatusFpgCase("fpg_sx_ok", {
+            factor: x,
+            allAbsorb: true,
+          }),
+        },
+        {
+          prefix: "fpg_sm_ok",
+          items: buildStatusFpgCase("fpg_sm_ok", {
+            factor: c1.or(c2).and(d1.or(d2)),
+            mergedSuppressors: true,
+            allAbsorb: true,
+          }),
+        },
+        {
+          prefix: "fpg_nmd_ok",
+          items: buildNonStatusFpgCase("fpg_nmd_ok", {
+            factor: c1.or(c2),
+            siblingCount: 6,
+            allAbsorb: true,
+          }),
+        },
+        {
+          prefix: "fpg_n34_ok",
+          items: buildNonStatusFpgCase("fpg_n34_ok", {
+            factor: x,
+            siblingCount: 34,
+            allAbsorb: true,
+          }),
+        },
+      ]
+    ) {
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_E\n`) &&
+            out.indexOf(`- name: ${prefix}_E\n`) <
+              out.indexOf(`- name: ${prefix}_A\n`),
+          true,
+        );
+      }
+    }
+
+    for (
+      const items of [
+        buildStatusFpgCase("fpg_sx_cyc", { factor: x, allAbsorb: false }),
+        buildStatusFpgCase("fpg_sm_cyc", {
+          factor: c1.or(c2).and(d1.or(d2)),
+          mergedSuppressors: true,
+          allAbsorb: false,
+        }),
+        buildNonStatusFpgCase("fpg_nmd_cyc", {
+          factor: c1.or(c2),
+          siblingCount: 6,
+          allAbsorb: false,
+        }),
+        buildNonStatusFpgCase("fpg_n34_cyc", {
+          factor: x,
+          siblingCount: 34,
+          allAbsorb: false,
+        }),
+      ]
+    ) {
+      for (const list of [items, [...items].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+});
