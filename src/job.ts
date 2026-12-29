@@ -10036,8 +10036,9 @@ function waitCancelTargetRefs(
  * 4. Deduplicates again, since complement merges can produce duplicates
  * 5. Absorption: A || (A && B) → A (including disjunctive covers and OR-covers)
  * 6. Flattens remaining wrapper-free OR branches and re-runs steps 1–5
- * 7. Simplifies factored subsets sharing an AND-term when a branch has a
- *    disjunctive AND-child and factoring strictly reduces remainder disjuncts
+ * 7. Simplifies factored subsets sharing an AND-term when a wrapper-free
+ *    disjunctive AND-child survives into the subset's remainders and
+ *    `simplifyOrBranches` simplifies those remainders
  * 8. Common factor extraction: (A && B) || (A && C) → A && (B || C)
  *
  * Direct absorption runs before flattening nested OR branches so compound
@@ -10137,10 +10138,10 @@ function simplifyOrBranches(
 }
 
 /**
- * Simplifies proper subsets of `terms` that share a non-disjunctive AND-term
- * when at least one branch in the subset has a wrapper-free disjunctive
- * AND-child and simplifying that subset's remainders strictly reduces its
- * remainder-level disjunct count.
+ * Simplifies proper subsets of `terms` that share an AND-term (including
+ * shared disjunctive AND-terms) when at least one wrapper-free disjunctive
+ * AND-child survives into the subset's remainders and `simplifyOrBranches`
+ * simplifies those remainders.
  */
 function simplifyFactoredGroups(
   terms: Condition[],
@@ -10152,42 +10153,49 @@ function simplifyFactoredGroups(
   const branchInfo = terms.map((t) => {
     if (hasWrapperOnlySources(t, "&&")) return undefined;
     const children = t[internal.flattenAnd]();
-    const nonDisjunctiveTerms = new Set<string>();
-    let hasDisjunctiveChild = false;
+    const andTerms = new Set<string>();
+    const disjunctiveTerms = new Set<string>();
     for (const c of children) {
-      if (c[internal.flattenOr]().length > 1) {
-        if (!hasWrapperOnlySources(c, "||")) hasDisjunctiveChild = true;
-      } else {
-        nonDisjunctiveTerms.add(c.toExpression());
+      const expr = c.toExpression();
+      andTerms.add(expr);
+      if (
+        c[internal.flattenOr]().length > 1 && !hasWrapperOnlySources(c, "||")
+      ) {
+        disjunctiveTerms.add(expr);
       }
     }
-    return { nonDisjunctiveTerms, hasDisjunctiveChild };
+    return { andTerms, disjunctiveTerms };
   });
 
   const factorIndices = new Map<string, number[]>();
-  const factorHasDisjunctive = new Set<string>();
   for (let i = 0; i < terms.length; i++) {
     const info = branchInfo[i];
     if (!info) continue;
-    for (const termExpr of info.nonDisjunctiveTerms) {
+    for (const termExpr of info.andTerms) {
       let indices = factorIndices.get(termExpr);
       if (!indices) {
         indices = [];
         factorIndices.set(termExpr, indices);
       }
       indices.push(i);
-      if (info.hasDisjunctiveChild) factorHasDisjunctive.add(termExpr);
     }
   }
 
   const candidates: number[][] = [];
   const seenGroups = new Set<string>();
-  for (const [termExpr, indices] of factorIndices) {
-    if (!factorHasDisjunctive.has(termExpr)) continue;
+  for (const indices of factorIndices.values()) {
     if (indices.length < 2 || indices.length >= terms.length) continue;
     const key = indices.join(",");
     if (seenGroups.has(key)) continue;
     seenGroups.add(key);
+    // admit a group only when at least one wrapper-free disjunctive AND-child
+    // survives into its remainders (i.e. is not shared by every branch in the group)
+    const hasRemainderDisjunctive = indices.some((i) =>
+      [...branchInfo[i]!.disjunctiveTerms].some((d) =>
+        !indices.every((j) => branchInfo[j]!.andTerms.has(d))
+      )
+    );
+    if (!hasRemainderDisjunctive) continue;
     candidates.push(indices);
   }
   if (candidates.length === 0) return terms;
@@ -10199,54 +10207,20 @@ function simplifyFactoredGroups(
     if (budget.remaining <= 0) break;
     budget.remaining--;
     const group = indices.map((i) => terms[i]);
-    const common = new Set(group[0][internal.getAndTerms]());
-    for (let k = 1; k < group.length; k++) {
-      const s = new Set(group[k][internal.getAndTerms]());
-      for (const t of common) {
-        if (!s.has(t)) common.delete(t);
-      }
-    }
-    if (common.size === 0) continue;
-
-    const countRemainderDisjuncts = (cond: Condition): number => {
-      const rem = cond[internal.flattenAnd]().filter(
-        (c) => !common.has(c.toExpression()),
-      );
-      if (rem.length === 0) return 0;
-      if (rem.length === 1) return rem[0][internal.flattenOr]().length;
-      return 1;
-    };
-
-    let beforeDisjuncts = 0;
-    for (const g of group) {
-      beforeDisjuncts += Math.max(1, countRemainderDisjuncts(g));
-    }
-
-    const collapsed = extractCommonFactors(group, budget);
+    const collapsed = extractCommonFactors(group, budget, true);
     if (!collapsed) continue;
 
-    const collapsedBranches = collapsed[internal.flattenOr]().length > 1 &&
-        !hasWrapperOnlySources(collapsed, "||")
-      ? collapsed[internal.flattenOr]()
-      : [collapsed];
-    let afterDisjuncts = 0;
-    for (const b of collapsedBranches) {
-      afterDisjuncts += countRemainderDisjuncts(b);
-    }
-
-    if (afterDisjuncts < beforeDisjuncts) {
-      const groupSet = new Set(indices);
-      const firstIdx = indices[0];
-      const next: Condition[] = [];
-      for (let i = 0; i < terms.length; i++) {
-        if (i === firstIdx) {
-          next.push(...collapsedBranches);
-        } else if (!groupSet.has(i)) {
-          next.push(terms[i]);
-        }
+    const groupSet = new Set(indices);
+    const firstIdx = indices[0];
+    const next: Condition[] = [];
+    for (let i = 0; i < terms.length; i++) {
+      if (i === firstIdx) {
+        next.push(collapsed);
+      } else if (!groupSet.has(i)) {
+        next.push(terms[i]);
       }
-      return simplifyOrBranches(next, tautology, budget);
     }
+    return simplifyOrBranches(next, tautology, budget);
   }
 
   return terms;
@@ -10919,6 +10893,7 @@ function disjunctiveImplies(
 function extractCommonFactors(
   terms: Condition[],
   factorBudget: { remaining: number } = { remaining: 32 },
+  requireReduction = false,
 ): Condition | undefined {
   if (terms.length < 2) return undefined;
 
@@ -11011,8 +10986,44 @@ function extractCommonFactors(
   }
 
   const tautology = { hit: false };
-  let orPart = simplifyOrConditions(remainders, tautology, factorBudget) ??
-    orConditions(remainders);
+  const simplifiedBranches = simplifyOrBranches(
+    remainders,
+    tautology,
+    factorBudget,
+  );
+  if (requireReduction && !tautology.hit) {
+    // compare against wrapper-free flattened remainders (before step 8
+    // sub-factoring or orConditions wrapper hoisting) so partial factoring
+    // commits only when simplifyOrBranches genuinely simplified the remainders
+    const flatRemainders: Condition[] = [];
+    for (const r of remainders) {
+      if (
+        r[internal.flattenOr]().length > 1 && !hasWrapperOnlySources(r, "||")
+      ) {
+        flatRemainders.push(...r[internal.flattenOr]());
+      } else {
+        flatRemainders.push(r);
+      }
+    }
+    if (
+      simplifiedBranches.length === flatRemainders.length &&
+      simplifiedBranches.every(
+        (b, idx) => b.toExpression() === flatRemainders[idx].toExpression(),
+      )
+    ) {
+      return undefined;
+    }
+  }
+
+  let orPart: Condition;
+  if (simplifiedBranches.length === 0) {
+    orPart = orConditions(remainders);
+  } else if (simplifiedBranches.length === 1) {
+    orPart = simplifiedBranches[0];
+  } else {
+    orPart = extractCommonFactors(simplifiedBranches, factorBudget) ??
+      orConditions(simplifiedBranches);
+  }
 
   if (allWrapperSources.size > 0) {
     const isWrapperSafe = (candidate: Condition): boolean => {
@@ -11036,6 +11047,15 @@ function extractCommonFactors(
       tautology.hit = false;
       orPart = orConditions(remainders);
       if (!isWrapperSafe(orPart)) return undefined;
+      if (requireReduction) {
+        const rawBefore = remainders.reduce(
+          (sum, r) => sum + r[internal.flattenOr]().length,
+          0,
+        );
+        if (orPart[internal.flattenOr]().length >= rawBefore) {
+          return undefined;
+        }
+      }
     }
   }
 
