@@ -5491,11 +5491,37 @@ function isPreservedEdgeAcyclicallyAbsorbed(
           // an already-processed external root outside `scope` or a shared root
           // whose sibling arm is hit directly by `blockedTargets`)
           const isAbsorbedBySharedRoots = (): boolean => {
+            // `rootsKillTo` and `runOnlyRootsSim` exclude `blockedTargets`, so
+            // shared-root verification is only sound when `sender` covers
+            // `senderNeed` without `blockedTargets`
+            if (!clean.excludesBlocked) return false;
+
+            // keep nodes that can reach `sender` (avoiding blockedTargets and
+            // `from`) un-excluded in `simKeepInjectors` and un-restricted in
+            // `absorberArmSteps`, and collect candidate roots across pre-pruning
+            // `stopNodes` (for all checks including `necessary`) plus any
+            // remaining `reachesSender` injectors (for `cleanFull`/`cleanSplit`
+            // and `unsafe` classification only, never `necessary`)
+            const reachesSenderAvoid = new Set<Step<string>>(blockedTargets);
+            reachesSenderAvoid.add(from);
+            if (extraExcludedSteps) {
+              for (const s of extraExcludedSteps) reachesSenderAvoid.add(s);
+            }
+            const reachesSender = reachableAvoiding(
+              sender,
+              reachesSenderAvoid,
+              revAdj,
+            );
+            const causalStopNodesAll = new Set<Step<string>>(stopNodes);
+            for (const u of prunedStopNodes) causalStopNodesAll.add(u);
+
             const candidateRootSets: ReadonlySet<Step<string>>[] = [];
+            const stopRootSets: ReadonlySet<Step<string>>[] = [];
             const ambiguousRootSets: ReadonlySet<Step<string>>[] = [];
             const addCandidateRoots = (
               roots: ReadonlySet<Step<string>>,
-              ambiguous = false,
+              ambiguous: boolean,
+              fromStopNodes: boolean,
             ) => {
               if (roots.size === 0) return;
               for (const r of roots) {
@@ -5510,6 +5536,12 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                 ambiguousRootSets.push(roots);
               }
               if (
+                fromStopNodes &&
+                !stopRootSets.some((existing) => sameStepSet(existing, roots))
+              ) {
+                stopRootSets.push(roots);
+              }
+              if (
                 candidateRootSets.some((existing) =>
                   sameStepSet(existing, roots)
                 )
@@ -5518,43 +5550,44 @@ function isPreservedEdgeAcyclicallyAbsorbed(
               }
               candidateRootSets.push(roots);
             };
-            for (const u of stopNodes) {
-              if (
-                u === from ||
-                blockedTargets.has(u) ||
-                extraExcludedSteps?.has(u)
-              ) {
-                continue;
-              }
-              const uEntry = graph.get(u);
-              if (!uEntry) continue;
-              if (uEntry.directContexts) {
-                for (const dc of uEntry.directContexts) {
-                  addCandidateRoots(dc.roots, Boolean(dc.ambiguous));
+            const collectFromNodes = (
+              nodes: ReadonlySet<Step<string>>,
+              fromStopNodes: boolean,
+            ) => {
+              for (const u of nodes) {
+                if (
+                  u === from ||
+                  blockedTargets.has(u) ||
+                  extraExcludedSteps?.has(u)
+                ) {
+                  continue;
+                }
+                const uEntry = graph.get(u);
+                if (!uEntry) continue;
+                if (uEntry.directContexts) {
+                  for (const dc of uEntry.directContexts) {
+                    addCandidateRoots(
+                      dc.roots,
+                      Boolean(dc.ambiguous),
+                      fromStopNodes,
+                    );
+                  }
+                }
+                if (uEntry.propagatedDirect) {
+                  for (const dc of uEntry.propagatedDirect) {
+                    addCandidateRoots(
+                      dc.roots,
+                      Boolean(dc.ambiguous),
+                      fromStopNodes,
+                    );
+                  }
                 }
               }
-              if (uEntry.propagatedDirect) {
-                for (const dc of uEntry.propagatedDirect) {
-                  addCandidateRoots(dc.roots, Boolean(dc.ambiguous));
-                }
-              }
-            }
+            };
+            collectFromNodes(causalStopNodesAll, true);
+            collectFromNodes(reachesSender, false);
             if (candidateRootSets.length === 0) return false;
 
-            // keep nodes that can reach `sender` (avoiding blockedTargets and
-            // `from`) un-excluded in `simKeepInjectors` and un-restricted in
-            // `absorberArmSteps` so a Phase-2 injector carrying a weak
-            // absorbing arm is not silenced
-            const reachesSenderAvoid = new Set<Step<string>>(blockedTargets);
-            reachesSenderAvoid.add(from);
-            if (extraExcludedSteps) {
-              for (const s of extraExcludedSteps) reachesSenderAvoid.add(s);
-            }
-            const reachesSender = reachableAvoiding(
-              sender,
-              reachesSenderAvoid,
-              revAdj,
-            );
             const testExcluded = new Set<Step<string>>([from]);
             if (extraExcludedSteps) {
               for (const s of extraExcludedSteps) testExcluded.add(s);
@@ -5564,6 +5597,50 @@ function isPreservedEdgeAcyclicallyAbsorbed(
               if (reachesFromAvoidingSender.has(w) && !reachesSender.has(w)) {
                 testExcluded.add(w);
               }
+            }
+            // verify `sender` still delivers `cond` to `from` without
+            // `blockedTargets` (or `blockedTargets`-rooted edges), so
+            // `rootsKillTo` cannot vacuously succeed when `blockedTargets`
+            // supplies an uncovered `sender -> from` slice
+            const blockedNonFromRoots = new Set<Step<string>>();
+            for (const r of blockedTargets) {
+              if (r !== from) blockedNonFromRoots.add(r);
+            }
+            if (extraExcludedSteps) {
+              for (const r of extraExcludedSteps) {
+                if (r !== from) blockedNonFromRoots.add(r);
+              }
+            }
+            const { sim: baselineSim } = runDeadEdgeCleanSim(
+              scope,
+              graph,
+              propagatedToNode,
+              testExcluded,
+              forcedDropped,
+              excludedCondEdges,
+              true,
+              {
+                sharedRoots: blockedNonFromRoots,
+                keepFrom: from,
+                skipFromDirectToExprs: verifiedExternalToExprs,
+                preserveSeedStepSources: true,
+                recordKeepFromStepBranches: true,
+              },
+            );
+            const baselineSenderToBranches: Condition[] = [];
+            for (
+              const { cond: br, senders: brSenders } of baselineSim
+                .keepFromStepBranches()
+            ) {
+              if (brSenders.has(sender) && hasLiveToSource(br)) {
+                baselineSenderToBranches.push(br);
+              }
+            }
+            if (
+              baselineSenderToBranches.length === 0 ||
+              !coversCondition(baselineSenderToBranches, cond)
+            ) {
+              return false;
             }
             const rootsKillTo = (
               blockedRootSets: readonly ReadonlySet<Step<string>>[],
@@ -5655,8 +5732,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
 
             // never allow a safe root set whose roots overlap an unsafe root
             // set to silence that unsafe root set, nor a disjunctive multi-root
-            // superset containing a non-safe strict subset from
-            // `candidateRootSets`
+            // superset containing a non-safe strict subset from `stopRootSets`
             const unsafeRoots = new Set<Step<string>>();
             for (const uRoots of unsafe) {
               for (const r of uRoots) unsafeRoots.add(r);
@@ -5674,7 +5750,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
               roots: ReadonlySet<Step<string>>,
             ): boolean => {
               if (roots.size <= 1) return false;
-              for (const sub of candidateRootSets) {
+              for (const sub of stopRootSets) {
                 if (
                   sub.size < roots.size &&
                   isStepSetSubset(sub, roots) &&
@@ -5724,18 +5800,97 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                   absorberArmSteps.add(w);
                 }
               }
-              const remExcludedNoSpoiler = new Set<Step<string>>(rootExcluded);
-              for (const w of avoidCycle) {
-                if (
-                  !reachesFromAvoidingSender.has(w) || reachesSender.has(w)
-                ) {
-                  remExcludedNoSpoiler.add(w);
-                }
-              }
               const remainingSplitAbsorbs = (
                 blockedSets: readonly ReadonlySet<Step<string>>[],
                 keptAbsorberRoots: ReadonlySet<Step<string>>,
               ): boolean => {
+                // exclude unrelated `avoidCycle` spoilers (not reached by
+                // `keptAbsorberRoots`) while keeping pruned/narrower
+                // `cleanSplit` nodes reached by `keptAbsorberRoots` active so
+                // Phase-2 borrowers on them are not silenced; also verify every
+                // `to`-bearing branch delivered to `from` is absorbed strictly
+                // by `keptAbsorberRoots` plus non-`avoidCycle` paths so a
+                // cycle-member spoiler touched narrowly by `keptAbsorberRoots`
+                // cannot absorb an unrelated borrower
+                const keptSim = runOnlyRootsSim(keptAbsorberRoots);
+                const keptEntry = keptSim.simEntries.get(from);
+                const remExcludedNoSpoiler = new Set<Step<string>>(
+                  rootExcluded,
+                );
+                for (const w of avoidCycle) {
+                  const wEntry = keptSim.simEntries.get(w);
+                  const reachedByKept = Boolean(
+                    wEntry &&
+                      (wEntry.hasUnconditionalContext ||
+                        wEntry.contexts.length > 0),
+                  );
+                  if (
+                    !reachedByKept &&
+                    (!reachesFromAvoidingSender.has(w) || reachesSender.has(w))
+                  ) {
+                    remExcludedNoSpoiler.add(w);
+                  }
+                }
+                let allowedWithNoCycleEntry: GraphEntry | undefined;
+                const getAllowedWithNoCycleEntry = (): GraphEntry => {
+                  const { sim: noCycleBlockedSim } = runDeadEdgeCleanSim(
+                    scope,
+                    graph,
+                    propagatedToNode,
+                    avoidCycle,
+                    forcedDropped,
+                    excludedCondEdges,
+                    false,
+                    {
+                      sharedRoots: new Set(),
+                      blockedRootSets: blockedSets,
+                      keepFrom: from,
+                      skipFromDirectToExprs: verifiedExternalToExprs,
+                    },
+                  );
+                  const noCycleEntry = noCycleBlockedSim.simEntries.get(from);
+                  if (
+                    keptEntry?.hasUnconditionalContext ||
+                    noCycleEntry?.hasUnconditionalContext
+                  ) {
+                    return {
+                      deps: keptEntry?.deps ?? noCycleEntry?.deps ?? new Set(),
+                      depEdgeConditions: keptEntry?.depEdgeConditions ??
+                        noCycleEntry?.depEdgeConditions ??
+                        new Map(),
+                      afterDeps: new Set(),
+                      contexts: [],
+                      hasUnconditionalContext: true,
+                    };
+                  }
+                  const contexts: ConditionLike[] = [];
+                  for (const ctx of keptEntry?.contexts ?? []) {
+                    for (
+                      const b of splitPropagatedOrBranches(toCondition(ctx))
+                    ) {
+                      if (!isOnlyFromExcludedPhase1Sender(b, rootExcluded)) {
+                        contexts.push(b);
+                      }
+                    }
+                  }
+                  for (const ctx of noCycleEntry?.contexts ?? []) {
+                    for (
+                      const b of splitPropagatedOrBranches(toCondition(ctx))
+                    ) {
+                      if (!isOnlyFromExcludedPhase1Sender(b, avoidCycle)) {
+                        contexts.push(b);
+                      }
+                    }
+                  }
+                  return {
+                    deps: keptEntry?.deps ?? noCycleEntry?.deps ?? new Set(),
+                    depEdgeConditions: keptEntry?.depEdgeConditions ??
+                      noCycleEntry?.depEdgeConditions ??
+                      new Map(),
+                    afterDeps: new Set(),
+                    contexts,
+                  };
+                };
                 for (const excl of [rootExcluded, remExcludedNoSpoiler]) {
                   const { sim: remSim } = runDeadEdgeCleanSim(
                     scope,
@@ -5752,9 +5907,22 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                       restrictStepsOnlyRoots: keptAbsorberRoots,
                       keepFrom: from,
                       skipFromDirectToExprs: verifiedExternalToExprs,
+                      recordKeepFromStepBranches: true,
                     },
                   );
                   if (remSim.liveSourcesOf(from).has(to)) return false;
+                  for (
+                    const { cond: branch } of remSim.keepFromStepBranches()
+                  ) {
+                    if (!hasLiveToSource(branch)) continue;
+                    if (!keepsToLive(keptEntry, branch, rootExcluded)) continue;
+                    allowedWithNoCycleEntry ??= getAllowedWithNoCycleEntry();
+                    if (
+                      keepsToLive(allowedWithNoCycleEntry, branch, rootExcluded)
+                    ) {
+                      return false;
+                    }
+                  }
                 }
                 return true;
               };
@@ -5792,7 +5960,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
             // conjunctive multi-root necessity: every root set in `necessary`
             // individually kills `from -> to` when removed, so all of them must
             // execute whenever `from -> to` fires
-            const necessary = candidateRootSets.filter(
+            const necessary = stopRootSets.filter(
               (r) =>
                 !hasUnsafeOverlap(r) &&
                 !hasNonSafeStrictSubset(r) &&
@@ -5858,6 +6026,8 @@ interface DirectSeedConfig {
   skipDirectBranch?: (step: Step<string>, branch: Condition) => boolean;
   /** Preserves every step-source branch seeded in `directSeed` against later absorption. */
   preserveSeedStepSources?: boolean;
+  /** Records step-source branches delivered to `keepFrom` without altering `liveSourcesOf`. */
+  recordKeepFromStepBranches?: boolean;
 }
 
 function runDeadEdgeCleanSim(
@@ -8232,6 +8402,10 @@ interface DependsOnSim {
   preservedEntriesOf: (
     step: Step<string>,
   ) => ReadonlyMap<string, PreservedContextEntry> | undefined;
+  keepFromStepBranches: () => readonly {
+    cond: Condition;
+    senders: ReadonlySet<Step<string>>;
+  }[];
   phase1ContextsOf: (
     step: Step<string>,
   ) => readonly ConditionLike[] | undefined;
@@ -8636,6 +8810,27 @@ function createDependsOnSim(
     step: Step<string>;
     cond: Condition;
   }[] = [];
+  const keepFromStepBranches = new Map<
+    string,
+    { cond: Condition; senders: Set<Step<string>> }
+  >();
+  const recordKeepFromBranch = (
+    cond: Condition,
+    deliveringStep?: Step<string>,
+  ) => {
+    for (const sub of splitPropagatedOrBranches(cond)) {
+      if (!hasLiveStepSource(sub, forcedDropped)) continue;
+      const expr = sub.toExpression();
+      let entry = keepFromStepBranches.get(expr);
+      if (entry) {
+        entry.cond = mergeDuplicateSources(entry.cond, sub);
+      } else {
+        entry = { cond: sub, senders: new Set() };
+        keepFromStepBranches.set(expr, entry);
+      }
+      if (deliveringStep) entry.senders.add(deliveringStep);
+    }
+  };
 
   if (directSeed) {
     const onlyRoots = directSeed.onlyRoots;
@@ -8646,6 +8841,7 @@ function createDependsOnSim(
     const addSeedContext = (
       step: Step<string>,
       cond: ConditionLike | undefined,
+      deliveringStep?: Step<string>,
     ): boolean => {
       const base = graph.get(step);
       const isGlobalUncond = Boolean(base?.hasUnconditionalContext);
@@ -8685,6 +8881,15 @@ function createDependsOnSim(
               seedPreservedStepBranches.push({ step, cond: sub });
             }
           }
+        }
+      }
+      if (
+        directSeed.recordKeepFromStepBranches &&
+        step === directSeed.keepFrom &&
+        branchesToApply
+      ) {
+        for (const b of branchesToApply) {
+          recordKeepFromBranch(b, deliveringStep);
         }
       }
       if (simEntry.hasUnconditionalContext) return true;
@@ -8803,7 +9008,7 @@ function createDependsOnSim(
           ) {
             continue;
           }
-          if (addSeedContext(dep, dc.cond)) {
+          if (addSeedContext(dep, dc.cond, owner)) {
             enqueueDelivery(dep, dc.roots);
           }
         }
@@ -9079,6 +9284,18 @@ function createDependsOnSim(
     if (!scope.has(target) || isDeadCondition(cond)) return false;
     if (isRestrictedTransferBlocked(target, sender)) return false;
     const entry = ensureSimEntry(target);
+    const blockGlobalUncondStatus = Boolean(
+      directSeed && graph.get(target)?.hasUnconditionalContext,
+    );
+    if (
+      directSeed?.recordKeepFromStepBranches &&
+      target === directSeed.keepFrom
+    ) {
+      for (const branch of splitPropagatedOrBranches(cond)) {
+        if (blockGlobalUncondStatus && containsStatusCheck(branch)) continue;
+        recordKeepFromBranch(branch, sender);
+      }
+    }
     if (entry.hasUnconditionalContext) {
       if (
         directSeed?.preserveSeedStepSources &&
@@ -9108,9 +9325,6 @@ function createDependsOnSim(
     }
     let added = false;
     let targetExtra = allPropagated.get(target);
-    const blockGlobalUncondStatus = Boolean(
-      directSeed && graph.get(target)?.hasUnconditionalContext,
-    );
     for (const branch of splitPropagatedOrBranches(cond)) {
       if (blockGlobalUncondStatus && containsStatusCheck(branch)) continue;
       const expr = branch.toExpression();
@@ -9388,6 +9602,7 @@ function createDependsOnSim(
       }
     },
     preservedEntriesOf: (step: Step<string>) => preservedStepContexts.get(step),
+    keepFromStepBranches: () => [...keepFromStepBranches.values()],
     phase1ContextsOf: (step: Step<string>) => phase1Contexts.get(step),
     propagatedOf: (step: Step<string>) => allPropagated.get(step),
     isPreservedExcluded: (step: Step<string>, target: Step<string>) =>
