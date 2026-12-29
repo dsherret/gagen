@@ -140,9 +140,18 @@ interface DirectContext {
   widensDep?: boolean;
 }
 
+/**
+ * Relative conditions carried on a `dependsOn` target edge:
+ * - `null`: at least one unguarded edge exists and no status-check or
+ *   wrapper-only-source edge exists.
+ * - `(ConditionLike | null)[]`: conditional edge relative conditions, with a
+ *   leading `null` when an unguarded edge coexists with status-check or
+ *   wrapper-only-source edges.
+ */
+type DepEdgeConds = (ConditionLike | null)[] | null;
+
 interface DepEdgeRootEntry {
-  /** Null means at least one unconditional edge from `roots` to `dep`. */
-  conds: ConditionLike[] | null;
+  conds: DepEdgeConds;
   roots: Set<Step<string>>;
 }
 
@@ -154,12 +163,8 @@ interface Phase1StepDepContext {
 
 interface GraphEntry {
   deps: Set<Step<string>>;
-  /**
-   * Relative StepRef conditions carried on each `dependsOn` target edge:
-   * `null` means at least one unconditional edge to that dep exists;
-   * an array records each conditional edge's relative condition.
-   */
-  depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
+  /** Relative StepRef conditions carried on each `dependsOn` target edge. */
+  depEdgeConditions: Map<Step<string>, DepEdgeConds>;
   /** Per-root `dependsOn` edge conditions so shared roots do not overwrite independent ones. */
   depEdgeEntries?: Map<Step<string>, DepEdgeRootEntry[]>;
   /** Per-encounter `dependsOn` contexts delivered during flattening, with root attribution. */
@@ -233,24 +238,9 @@ function recordDepEdge(
 ): void {
   entry.deps.add(dep);
   const existing = entry.depEdgeConditions.get(dep);
-  if (existing === null) return;
-  if (relativeCond == null) {
-    entry.depEdgeConditions.set(dep, null);
-    return;
-  }
-  if (existing) {
-    const next = toCondition(relativeCond);
-    const expr = next.toExpression();
-    const idx = existing.findIndex((c) =>
-      toCondition(c).toExpression() === expr
-    );
-    if (idx !== -1) {
-      existing[idx] = mergeDuplicateSources(toCondition(existing[idx]), next);
-    } else {
-      existing.push(relativeCond);
-    }
-  } else {
-    entry.depEdgeConditions.set(dep, [relativeCond]);
+  const { next, changed } = mergeDepEdgeConds(existing, relativeCond);
+  if (changed) {
+    entry.depEdgeConditions.set(dep, next);
   }
 }
 
@@ -322,21 +312,80 @@ function recordDepEdgeEntry(
     });
     return;
   }
-  if (item.conds === null) return;
-  if (relativeCond == null) {
-    item.conds = null;
-    return;
+  const { next, changed } = mergeDepEdgeConds(item.conds, relativeCond);
+  if (changed) {
+    item.conds = next;
   }
-  const next = toCondition(relativeCond);
-  const expr = next.toExpression();
-  const idx = item.conds.findIndex((c) =>
-    toCondition(c).toExpression() === expr
+}
+
+/**
+ * Merges a `dependsOn` edge condition (`undefined` for unguarded) into an
+ * existing `DepEdgeConds` without mutating `existing`, preserving status-check
+ * and wrapper-only-source edges alongside unguarded (`null`) edges so they are
+ * not dropped during absorption or forwarding.
+ */
+function mergeDepEdgeConds(
+  existing: DepEdgeConds | undefined,
+  relativeCond?: ConditionLike,
+): { next: DepEdgeConds; changed: boolean; added: DepEdgeConds | undefined } {
+  if (relativeCond == null) {
+    if (existing === null) {
+      return { next: null, changed: false, added: undefined };
+    }
+    if (existing === undefined) {
+      return { next: null, changed: true, added: null };
+    }
+    if (existing.includes(null)) {
+      return { next: existing, changed: false, added: undefined };
+    }
+    const keptConds = existing.filter(
+      (c): c is ConditionLike =>
+        c != null && survivesUnguardedDepEdge(toCondition(c)),
+    );
+    return keptConds.length === 0
+      ? { next: null, changed: true, added: null }
+      : { next: [null, ...keptConds], changed: true, added: null };
+  }
+  const cond = toCondition(relativeCond);
+  if (existing === undefined) {
+    return { next: [relativeCond], changed: true, added: [relativeCond] };
+  }
+  if (existing === null) {
+    if (!survivesUnguardedDepEdge(cond)) {
+      return { next: null, changed: false, added: undefined };
+    }
+    return {
+      next: [null, relativeCond],
+      changed: true,
+      added: [relativeCond],
+    };
+  }
+  if (existing.includes(null) && !survivesUnguardedDepEdge(cond)) {
+    return { next: existing, changed: false, added: undefined };
+  }
+  const expr = cond.toExpression();
+  const idx = existing.findIndex(
+    (c) => c != null && toCondition(c).toExpression() === expr,
   );
   if (idx !== -1) {
-    item.conds[idx] = mergeDuplicateSources(toCondition(item.conds[idx]), next);
-  } else {
-    item.conds.push(relativeCond);
+    const prev = toCondition(existing[idx]!);
+    const merged = mergeDuplicateSources(prev, cond);
+    if (merged === prev) {
+      return { next: existing, changed: false, added: undefined };
+    }
+    const next = [...existing];
+    next[idx] = merged;
+    return { next, changed: true, added: [merged] };
   }
+  return {
+    next: [...existing, relativeCond],
+    changed: true,
+    added: [relativeCond],
+  };
+}
+
+function survivesUnguardedDepEdge(cond: Condition): boolean {
+  return containsStatusCheck(cond) || hasAnyWrapperOnlySources(cond);
 }
 
 function sameStepSet(
@@ -2273,6 +2322,7 @@ function runConditionSourceDeps(
     for (const [dep, edgeConds] of entry.depEdgeConditions) {
       if (edgeConds == null) continue;
       for (const edgeCond of edgeConds) {
+        if (edgeCond == null) continue;
         const cond = toCondition(edgeCond);
         if (isAlwaysFalse(cond) || isAlwaysTrue(cond)) continue;
         for (const s of cond.sources) {
@@ -3188,30 +3238,29 @@ function runConditionSourceDeps(
             const edgeConds = entry.depEdgeConditions.get(dep);
             if (unguardedLiveSrcSet.has(dep) && edgeConds == null) continue;
             let forwardedAny = false;
+            const forwardCtx = (ctx: ConditionLike | undefined) => {
+              if (ctx != null) {
+                const cond = toCondition(ctx);
+                if (!isDeadCondition(cond)) {
+                  applyToTarget(dep, cond, allRoots, true);
+                  recordWidened(step, dep);
+                  forwardedAny = true;
+                }
+              }
+            };
             for (const branch of branches) {
               const baseCtx = combineAndConditions(
                 propagatableCondition(branch),
                 cfgIf,
               );
               if (edgeConds == null) {
-                if (baseCtx != null) {
-                  const cond = toCondition(baseCtx);
-                  if (!isDeadCondition(cond)) {
-                    applyToTarget(dep, cond, allRoots, true);
-                    recordWidened(step, dep);
-                    forwardedAny = true;
-                  }
-                }
+                forwardCtx(baseCtx);
               } else {
                 for (const edgeCond of edgeConds) {
-                  const childCtx = combineAndConditions(baseCtx, edgeCond);
-                  if (childCtx != null) {
-                    const cond = toCondition(childCtx);
-                    if (!isDeadCondition(cond)) {
-                      applyToTarget(dep, cond, allRoots, true);
-                      recordWidened(step, dep);
-                      forwardedAny = true;
-                    }
+                  if (edgeCond == null) {
+                    if (!unguardedLiveSrcSet.has(dep)) forwardCtx(baseCtx);
+                  } else {
+                    forwardCtx(combineAndConditions(baseCtx, edgeCond));
                   }
                 }
               }
@@ -3299,44 +3348,40 @@ function runConditionSourceDeps(
                 const applyWithConds = (
                   dep: Step<string>,
                   depEntry: GraphEntry,
-                  conds: ConditionLike[] | null | undefined,
+                  conds: DepEdgeConds | undefined,
                   roots: ReadonlySet<Step<string>>,
                 ) => {
-                  if (conds == null) {
+                  const deliver = (ctx: ConditionLike | undefined) => {
                     if (!unwidenedOnly) {
                       applyDirectContext(
                         depEntry,
-                        baseCtx,
+                        ctx,
                         roots,
                         srcAmbiguous,
                       );
                     }
                     recordPropagatedDirect(
                       dep,
-                      baseCtx,
+                      ctx,
                       roots,
                       unwidenedOnly,
                       srcAmbiguous,
                     );
+                  };
+                  if (
+                    conds == null ||
+                    (baseCtx == null && conds.includes(null))
+                  ) {
+                    deliver(baseCtx);
                   } else {
                     for (const ec of conds) {
-                      const childCtx = combineAndConditions(baseCtx, ec);
-                      if (!isDeadCondition(childCtx)) {
-                        if (!unwidenedOnly) {
-                          applyDirectContext(
-                            depEntry,
-                            childCtx,
-                            roots,
-                            srcAmbiguous,
-                          );
+                      if (ec == null) {
+                        deliver(baseCtx);
+                      } else {
+                        const childCtx = combineAndConditions(baseCtx, ec);
+                        if (!isDeadCondition(childCtx)) {
+                          deliver(childCtx);
                         }
-                        recordPropagatedDirect(
-                          dep,
-                          childCtx,
-                          roots,
-                          unwidenedOnly,
-                          srcAmbiguous,
-                        );
                       }
                     }
                   }
@@ -4755,7 +4800,7 @@ function simulateSccContexts(
         const edgeConds = entry.depEdgeConditions.get(dep);
         if (!edgeConds) continue;
         for (const ec of edgeConds) {
-          if (hasInSccSource(toCondition(ec))) return true;
+          if (ec != null && hasInSccSource(toCondition(ec))) return true;
         }
       }
     }
@@ -7114,7 +7159,7 @@ function causalStopNodes(
   ): {
     forwarded: Condition[];
     predProp?: Condition;
-    edgeConds?: ConditionLike[] | null;
+    edgeConds?: DepEdgeConds;
   } => {
     if (!cleanFiredCondEdges.get(pred)?.has(cur)) return { forwarded: [] };
     if (isDeadCondition(pred.config.if)) return { forwarded: [] };
@@ -7147,8 +7192,7 @@ function causalStopNodes(
     }
     const depCtx = toCondition(depProp);
     const out: Condition[] = [];
-    let hasUnguarded = false;
-    const guardedConds: ConditionLike[] = [];
+    let edgeConds: DepEdgeConds | undefined;
     for (const source of eff.sources) {
       if (
         !isStepSource(source) ||
@@ -7179,32 +7223,29 @@ function causalStopNodes(
         !isContradictoryCondition(prop)
       ) {
         out.push(toCondition(prop));
-        if (edgeCond == null) hasUnguarded = true;
-        else guardedConds.push(edgeCond);
+        edgeConds = mergeDepEdgeConds(edgeConds, edgeCond).next;
       }
     }
     return {
       forwarded: out,
       predProp: out.length > 0 ? depCtx : undefined,
-      edgeConds: out.length === 0
-        ? undefined
-        : hasUnguarded
-        ? guardedConds.some((c) => containsStatusCheck(toCondition(c)))
-          ? [conditions.isTrue(), ...guardedConds]
-          : null
-        : guardedConds,
+      edgeConds,
     };
   };
 
   const forwardedDownDepEdge = (
     baseProps: readonly Condition[],
-    edgeConds: ConditionLike[] | null | undefined,
+    edgeConds: DepEdgeConds | undefined,
   ): Condition[] => {
     if (baseProps.length === 0) return [];
     if (edgeConds == null) return [...baseProps];
     const out: Condition[] = [];
     for (const base of baseProps) {
       for (const ec of edgeConds) {
+        if (ec == null) {
+          out.push(base);
+          continue;
+        }
         const cleanEc = stripBlockedBranches(toCondition(ec));
         if (cleanEc == null) continue;
         const combined = combineAndConditions(base, cleanEc);
@@ -9938,7 +9979,7 @@ function canReachInSim(
   const contextQueue: { step: Step<string>; branch: Condition }[] = [];
   const extraDeps = new Map<
     Step<string>,
-    Map<Step<string>, ConditionLike[] | null>
+    Map<Step<string>, DepEdgeConds>
   >();
   const baseSimContextsCache = new Map<Step<string>, Condition[]>();
 
@@ -10100,7 +10141,7 @@ function canReachInSim(
     owner: Step<string>,
     branch: Condition,
     dep: Step<string>,
-    edgeConds: ConditionLike[] | null | undefined,
+    edgeConds: DepEdgeConds | undefined,
   ): boolean => {
     if (isDeadCondition(owner.config.if)) return false;
     const baseCtx = combineAndConditions(
@@ -10114,6 +10155,16 @@ function canReachInSim(
       return false;
     }
     for (const edgeCond of edgeConds) {
+      if (edgeCond == null) {
+        if (
+          baseCtx != null &&
+          !isDeadCondition(baseCtx) &&
+          deliverContext(dep, toCondition(baseCtx))
+        ) {
+          return true;
+        }
+        continue;
+      }
       const childCtx = combineAndConditions(baseCtx, edgeCond);
       if (
         childCtx != null &&
@@ -10138,19 +10189,10 @@ function canReachInSim(
     const simEntry = sim.simEntries.get(owner);
     if (simEntry?.deps.has(dep)) {
       const simConds = simEntry.depEdgeConditions.get(dep);
-      if (simConds == null) return false;
-      if (relativeCond != null) {
-        const next = toCondition(relativeCond);
-        const expr = next.toExpression();
-        const existing = simConds.find(
-          (c) => toCondition(c).toExpression() === expr,
-        );
-        if (existing != null) {
-          const prev = toCondition(existing);
-          const merged = mergeDuplicateSources(prev, next);
-          if (merged === prev) return false;
-          relativeCond = merged;
-        }
+      const simCheck = mergeDepEdgeConds(simConds ?? null, relativeCond);
+      if (!simCheck.changed) return false;
+      if (simCheck.added != null && simCheck.added.length === 1) {
+        relativeCond = simCheck.added[0] ?? undefined;
       }
     }
     let byDep = extraDeps.get(owner);
@@ -10159,35 +10201,12 @@ function canReachInSim(
       extraDeps.set(owner, byDep);
     }
     const prevConds = byDep.get(dep);
-    let newEdgeConds: ConditionLike[] | null | undefined;
-    if (relativeCond == null) {
-      if (prevConds === null) return false;
-      byDep.set(dep, null);
-      newEdgeConds = null;
-    } else if (prevConds !== null) {
-      const next = toCondition(relativeCond);
-      const expr = next.toExpression();
-      if (!prevConds) {
-        byDep.set(dep, [next]);
-        newEdgeConds = [next];
-      } else {
-        const idx = prevConds.findIndex(
-          (c) => toCondition(c).toExpression() === expr,
-        );
-        if (idx === -1) {
-          prevConds.push(next);
-          newEdgeConds = [next];
-        } else {
-          const prev = toCondition(prevConds[idx]);
-          const merged = mergeDuplicateSources(prev, next);
-          if (merged === prev) return false;
-          prevConds[idx] = merged;
-          newEdgeConds = [merged];
-        }
-      }
-    } else {
-      return false;
-    }
+    const { next: nextConds, changed, added: newEdgeConds } = mergeDepEdgeConds(
+      prevConds,
+      relativeCond,
+    );
+    if (!changed) return false;
+    byDep.set(dep, nextConds);
     const ownerProp = sim.propagatedOf(owner);
     const ownerByExpr = seenIncoming.get(owner);
     if (
@@ -10961,10 +10980,10 @@ function createDependsOnSim(
     cfg: DirectSeedConfig,
   ): {
     deps: Set<Step<string>>;
-    depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
+    depEdgeConditions: Map<Step<string>, DepEdgeConds>;
   } => {
     const deps = new Set<Step<string>>();
-    const depEdgeConditions = new Map<Step<string>, ConditionLike[] | null>();
+    const depEdgeConditions = new Map<Step<string>, DepEdgeConds>();
     for (const dep of entry.deps) {
       const rootEntries = entry.depEdgeEntries?.get(dep);
       if (rootEntries && rootEntries.length > 0) {
@@ -10973,29 +10992,17 @@ function createDependsOnSim(
         );
         if (kept.length === 0) continue;
         deps.add(dep);
-        if (kept.some((re) => re.conds === null)) {
-          depEdgeConditions.set(dep, null);
-        } else {
-          const merged: ConditionLike[] = [];
-          const byExpr = new Map<string, number>();
-          for (const re of kept) {
-            for (const c of re.conds!) {
-              const cond = toCondition(c);
-              const expr = cond.toExpression();
-              const idx = byExpr.get(expr);
-              if (idx !== undefined) {
-                merged[idx] = mergeDuplicateSources(
-                  toCondition(merged[idx]),
-                  cond,
-                );
-              } else {
-                byExpr.set(expr, merged.length);
-                merged.push(c);
-              }
+        let merged: DepEdgeConds | undefined;
+        for (const re of kept) {
+          if (re.conds === null) {
+            merged = mergeDepEdgeConds(merged, undefined).next;
+          } else {
+            for (const c of re.conds) {
+              merged = mergeDepEdgeConds(merged, c ?? undefined).next;
             }
           }
-          depEdgeConditions.set(dep, merged);
         }
+        depEdgeConditions.set(dep, merged!);
         continue;
       }
       if (cfg.onlyRoots || cfg.restrictSteps?.has(dep)) continue;
@@ -11066,7 +11073,7 @@ function createDependsOnSim(
           ? filterDepEdges(base, directSeed)
           : {
             deps: new Set<Step<string>>(),
-            depEdgeConditions: new Map<Step<string>, ConditionLike[] | null>(),
+            depEdgeConditions: new Map<Step<string>, DepEdgeConds>(),
           };
         simEntry = {
           deps,
@@ -11529,34 +11536,13 @@ function createDependsOnSim(
     addPin(activatedRefDeps, { from: owner, to: dep });
     const hadDep = entry.deps.has(dep);
     const prevConds = entry.depEdgeConditions.get(dep);
-    let edgeChanged = !hadDep;
-    if (relativeCond == null) {
-      if (prevConds !== null) {
-        entry.depEdgeConditions.set(dep, null);
-        edgeChanged = true;
-      }
-    } else if (prevConds !== null) {
-      const next = toCondition(relativeCond);
-      const expr = next.toExpression();
-      if (!prevConds) {
-        recordDepEdge(entry, dep, relativeCond);
-        edgeChanged = true;
-      } else {
-        const idx = prevConds.findIndex(
-          (c) => toCondition(c).toExpression() === expr,
-        );
-        if (idx === -1) {
-          recordDepEdge(entry, dep, relativeCond);
-          edgeChanged = true;
-        } else {
-          const prev = toCondition(prevConds[idx]);
-          const merged = mergeDuplicateSources(prev, next);
-          if (merged !== prev) {
-            prevConds[idx] = merged;
-            edgeChanged = true;
-          }
-        }
-      }
+    const { next: nextConds, changed } = mergeDepEdgeConds(
+      prevConds,
+      relativeCond,
+    );
+    const edgeChanged = !hadDep || changed;
+    if (changed) {
+      entry.depEdgeConditions.set(dep, nextConds);
     }
     entry.deps.add(dep);
     if (
@@ -11743,24 +11729,40 @@ function createDependsOnSim(
       for (const dep of entry.deps) {
         if (!scope.has(dep)) continue;
         const edgeConds = entry.depEdgeConditions.get(dep);
-        if (edgeConds == null) {
+        const forwardUncondEdge = () => {
           if (cfgIf == null) {
             if (applyUnconditional(dep, step)) stepChanged = true;
           } else {
             const cond = toCondition(cfgIf);
             if (applyBranch(dep, cond, step, cond)) stepChanged = true;
           }
+        };
+        if (
+          edgeConds == null ||
+          (cfgIf == null && edgeConds.includes(null))
+        ) {
+          forwardUncondEdge();
         } else {
           const baseCond = cfgIf != null
             ? toCondition(cfgIf)
             : conditions.isTrue();
           for (const edgeCond of edgeConds) {
-            const childCtx = combineAndConditions(cfgIf, edgeCond);
-            if (
-              childCtx != null &&
-              applyBranch(dep, toCondition(childCtx), step, baseCond, edgeCond)
-            ) {
-              stepChanged = true;
+            if (edgeCond == null) {
+              forwardUncondEdge();
+            } else {
+              const childCtx = combineAndConditions(cfgIf, edgeCond);
+              if (
+                childCtx != null &&
+                applyBranch(
+                  dep,
+                  toCondition(childCtx),
+                  step,
+                  baseCond,
+                  edgeCond,
+                )
+              ) {
+                stepChanged = true;
+              }
             }
           }
         }
@@ -11784,12 +11786,27 @@ function createDependsOnSim(
           }
         } else {
           for (const edgeCond of edgeConds) {
-            const childCtx = combineAndConditions(baseCtx, edgeCond);
-            if (
-              childCtx != null &&
-              applyBranch(dep, toCondition(childCtx), step, baseCond, edgeCond)
-            ) {
-              stepChanged = true;
+            if (edgeCond == null) {
+              if (
+                baseCond != null &&
+                applyBranch(dep, baseCond, step, baseCond)
+              ) {
+                stepChanged = true;
+              }
+            } else {
+              const childCtx = combineAndConditions(baseCtx, edgeCond);
+              if (
+                childCtx != null &&
+                applyBranch(
+                  dep,
+                  toCondition(childCtx),
+                  step,
+                  baseCond,
+                  edgeCond,
+                )
+              ) {
+                stepChanged = true;
+              }
             }
           }
         }
@@ -11928,9 +11945,9 @@ function createDependsOnSim(
 }
 
 function cloneDepEdgeConditions(
-  source: Map<Step<string>, ConditionLike[] | null>,
-): Map<Step<string>, ConditionLike[] | null> {
-  const copy = new Map<Step<string>, ConditionLike[] | null>();
+  source: Map<Step<string>, DepEdgeConds>,
+): Map<Step<string>, DepEdgeConds> {
+  const copy = new Map<Step<string>, DepEdgeConds>();
   for (const [dep, conds] of source) {
     copy.set(dep, conds === null ? null : [...conds]);
   }
