@@ -10,6 +10,7 @@ import {
   isAlwaysTrue,
   mergeDuplicateSources,
   mergeMatchingAndChildSources,
+  mergeMatchingDisjunctiveChildSources,
   orConditions,
   propertyAccess,
   wrapperSourcesOf,
@@ -10033,21 +10034,26 @@ function waitCancelTargetRefs(
  * 2. Deduplicates AND-terms within each condition (A && B && A → A && B)
  * 3. Complement elimination: A && X || A && !X → A (with inline OR-flattening)
  * 4. Deduplicates again, since complement merges can produce duplicates
- * 5. Absorption: A || (A && B) → A
- * 6. Common factor extraction: (A && B) || (A && C) → A && (B || C)
+ * 5. Absorption: A || (A && B) → A (including disjunctive covers and OR-covers)
+ * 6. Flattens remaining wrapper-free OR branches and re-runs steps 1–5
+ * 7. Simplifies factored subsets sharing an AND-term when a branch has a
+ *    disjunctive AND-child and factoring strictly reduces remainder disjuncts
+ * 8. Common factor extraction: (A && B) || (A && C) → A && (B || C)
  *
- * Note: OR-flattening is done inline during complement elimination (not upfront)
- * so that absorption can still match compound conditions against their parents.
+ * Direct absorption runs before flattening nested OR branches so compound
+ * conditions still match their parents in O(1) without expansion.
  */
 function simplifyOrConditions(
   input: Condition[],
+  tautology?: { hit: boolean },
+  factorBudget: { remaining: number } = { remaining: 32 },
 ): Condition | undefined {
-  const terms = simplifyOrBranches(input);
+  const terms = simplifyOrBranches(input, tautology, factorBudget);
   if (terms.length === 0) return undefined;
   if (terms.length === 1) return terms[0];
 
-  // 6. common factor extraction: (A && B) || (A && C) → A && (B || C)
-  const factored = extractCommonFactors(terms);
+  // 8. common factor extraction: (A && B) || (A && C) → A && (B || C)
+  const factored = extractCommonFactors(terms, factorBudget);
   if (factored != null) return factored;
 
   // OR the remaining conditions together so absorption sees every branch
@@ -10055,11 +10061,16 @@ function simplifyOrConditions(
 }
 
 /**
- * Runs steps 1–5 of `simplifyOrConditions` (dedup, complement elimination,
- * absorption) and returns the resulting disjunctive branches before common
- * factor extraction.
+ * Runs steps 1–7 of `simplifyOrConditions` (dedup, complement elimination,
+ * absorption, post-absorption nested-OR flattening, and partial factored-group
+ * simplification) and returns the resulting disjunctive branches before full
+ * common factor extraction.
  */
-function simplifyOrBranches(input: readonly Condition[]): Condition[] {
+function simplifyOrBranches(
+  input: readonly Condition[],
+  tautology?: { hit: boolean },
+  factorBudget: { remaining: number } = { remaining: 32 },
+): Condition[] {
   if (input.length === 0) return [];
   if (input.length === 1) return [input[0]];
 
@@ -10070,6 +10081,7 @@ function simplifyOrBranches(input: readonly Condition[]): Condition[] {
   if (liveTerms.length > 0) terms = liveTerms;
   if (terms.length <= 1) return terms;
   if (terms.some(isAlwaysTrue)) {
+    if (tautology) tautology.hit = true;
     return [
       terms.some(containsStatusCheck)
         ? conditions.status.always()
@@ -10081,7 +10093,14 @@ function simplifyOrBranches(input: readonly Condition[]): Condition[] {
   terms = terms.map(deduplicateAndTerms);
 
   // 3. complement elimination (iterative, with inline OR-flattening)
-  terms = complementEliminate(terms);
+  terms = complementEliminate(
+    terms,
+    tautology
+      ? () => {
+        tautology.hit = true;
+      }
+      : undefined,
+  );
   if (terms.length <= 1) return terms;
 
   // 4. dedup again after complement merges
@@ -10089,7 +10108,148 @@ function simplifyOrBranches(input: readonly Condition[]): Condition[] {
   if (terms.length <= 1) return terms;
 
   // 5. absorption: if A's AND-terms ⊆ B's AND-terms, B is redundant
-  return applyAbsorption(terms);
+  terms = applyAbsorption(terms);
+  if (terms.length <= 1) return terms;
+
+  // 6. flatten remaining wrapper-free OR branches so complement elimination,
+  // absorption, and common factor extraction see inner disjuncts
+  if (
+    terms.some(
+      (t) =>
+        t[internal.flattenOr]().length > 1 && !hasWrapperOnlySources(t, "||"),
+    )
+  ) {
+    const flattened: Condition[] = [];
+    for (const t of terms) {
+      if (
+        t[internal.flattenOr]().length > 1 && !hasWrapperOnlySources(t, "||")
+      ) {
+        flattened.push(...t[internal.flattenOr]());
+      } else {
+        flattened.push(t);
+      }
+    }
+    return simplifyOrBranches(flattened, tautology, factorBudget);
+  }
+
+  // 7. simplify factored subsets when a branch carries a disjunctive AND-child
+  return simplifyFactoredGroups(terms, tautology, factorBudget);
+}
+
+/**
+ * Simplifies proper subsets of `terms` that share a non-disjunctive AND-term
+ * when at least one branch in the subset has a wrapper-free disjunctive
+ * AND-child and simplifying that subset's remainders strictly reduces its
+ * remainder-level disjunct count.
+ */
+function simplifyFactoredGroups(
+  terms: Condition[],
+  tautology: { hit: boolean } | undefined,
+  budget: { remaining: number },
+): Condition[] {
+  if (terms.length < 3 || budget.remaining <= 0) return terms;
+
+  const branchInfo = terms.map((t) => {
+    if (hasWrapperOnlySources(t, "&&")) return undefined;
+    const children = t[internal.flattenAnd]();
+    const nonDisjunctiveTerms = new Set<string>();
+    let hasDisjunctiveChild = false;
+    for (const c of children) {
+      if (c[internal.flattenOr]().length > 1) {
+        if (!hasWrapperOnlySources(c, "||")) hasDisjunctiveChild = true;
+      } else {
+        nonDisjunctiveTerms.add(c.toExpression());
+      }
+    }
+    return { nonDisjunctiveTerms, hasDisjunctiveChild };
+  });
+
+  const factorIndices = new Map<string, number[]>();
+  const factorHasDisjunctive = new Set<string>();
+  for (let i = 0; i < terms.length; i++) {
+    const info = branchInfo[i];
+    if (!info) continue;
+    for (const termExpr of info.nonDisjunctiveTerms) {
+      let indices = factorIndices.get(termExpr);
+      if (!indices) {
+        indices = [];
+        factorIndices.set(termExpr, indices);
+      }
+      indices.push(i);
+      if (info.hasDisjunctiveChild) factorHasDisjunctive.add(termExpr);
+    }
+  }
+
+  const candidates: number[][] = [];
+  const seenGroups = new Set<string>();
+  for (const [termExpr, indices] of factorIndices) {
+    if (!factorHasDisjunctive.has(termExpr)) continue;
+    if (indices.length < 2 || indices.length >= terms.length) continue;
+    const key = indices.join(",");
+    if (seenGroups.has(key)) continue;
+    seenGroups.add(key);
+    candidates.push(indices);
+  }
+  if (candidates.length === 0) return terms;
+
+  // try smallest (most specific) shared groups first
+  candidates.sort((a, b) => a.length - b.length);
+
+  for (const indices of candidates) {
+    if (budget.remaining <= 0) break;
+    budget.remaining--;
+    const group = indices.map((i) => terms[i]);
+    const common = new Set(group[0][internal.getAndTerms]());
+    for (let k = 1; k < group.length; k++) {
+      const s = new Set(group[k][internal.getAndTerms]());
+      for (const t of common) {
+        if (!s.has(t)) common.delete(t);
+      }
+    }
+    if (common.size === 0) continue;
+
+    const countRemainderDisjuncts = (cond: Condition): number => {
+      const rem = cond[internal.flattenAnd]().filter(
+        (c) => !common.has(c.toExpression()),
+      );
+      if (rem.length === 0) return 0;
+      if (rem.length === 1) return rem[0][internal.flattenOr]().length;
+      return 1;
+    };
+
+    let beforeDisjuncts = 0;
+    for (const g of group) {
+      beforeDisjuncts += Math.max(1, countRemainderDisjuncts(g));
+    }
+
+    const collapsed = extractCommonFactors(group, budget);
+    if (!collapsed) continue;
+
+    const collapsedBranches = collapsed[internal.flattenOr]().length > 1 &&
+        !hasWrapperOnlySources(collapsed, "||")
+      ? collapsed[internal.flattenOr]()
+      : [collapsed];
+    let afterDisjuncts = 0;
+    for (const b of collapsedBranches) {
+      afterDisjuncts += countRemainderDisjuncts(b);
+    }
+
+    if (afterDisjuncts < beforeDisjuncts) {
+      const groupSet = new Set(indices);
+      const firstIdx = indices[0];
+      const next: Condition[] = [];
+      for (let i = 0; i < terms.length; i++) {
+        if (i === firstIdx) {
+          next.push(...collapsedBranches);
+        } else if (!groupSet.has(i)) {
+          next.push(terms[i]);
+        }
+      }
+      return simplifyOrBranches(next, tautology, budget);
+    }
+  }
+
+  return terms;
 }
 
 function deduplicateConditions(terms: Condition[]): Condition[] {
@@ -10377,6 +10537,63 @@ function runAbsorptionPass(
     }
   }
 
+  // disjunctive-child absorption: if every AND-child of a surviving branch `i`
+  // is implied by `j`'s AND-terms (directly or through a disjunctive AND-child
+  // of `i`, e.g. `x && (a || b)` covering `x && a && c`), `j` is redundant
+  const disjunctiveAbsorbed: number[] = [];
+  for (let i = 0; i < termSets.length; i++) {
+    if (absorbed.has(i)) continue;
+    const iCond = termSets[i].condition;
+    if (
+      !iCond[internal.flattenAnd]().some((c) =>
+        c[internal.flattenOr]().length > 1
+      )
+    ) {
+      continue;
+    }
+    const iHasStatusCheck = containsStatusCheck(iCond);
+    for (let j = 0; j < termSets.length; j++) {
+      if (i === j || absorbed.has(j)) continue;
+      if (
+        preserveStatusChecks &&
+        !iHasStatusCheck &&
+        containsStatusCheck(termSets[j].condition)
+      ) {
+        continue;
+      }
+      if (hasWrapperOnlySources(termSets[j].condition, "&&")) continue;
+      if (
+        disjunctiveImplies(termSets[i].condition, termSets[j].terms, {
+          remaining: MAX_OR_COVER_STEPS,
+        })
+      ) {
+        absorbed.add(j);
+        disjunctiveAbsorbed.push(j);
+        // merge in-place so transitive absorption chains retain sources even
+        // when a later cover starts from a RawCondition
+        termSets[i].condition = mergeMatchingDisjunctiveChildSources(
+          termSets[i].condition,
+          termSets[j].condition,
+        );
+      }
+    }
+  }
+  for (const j of disjunctiveAbsorbed) {
+    for (let i = 0; i < termSets.length; i++) {
+      if (absorbed.has(i)) continue;
+      if (
+        disjunctiveImplies(termSets[i].condition, termSets[j].terms, {
+          remaining: MAX_OR_COVER_STEPS,
+        })
+      ) {
+        termSets[i].condition = mergeMatchingDisjunctiveChildSources(
+          termSets[i].condition,
+          termSets[j].condition,
+        );
+      }
+    }
+  }
+
   return termSets
     .filter((_, i) => !absorbed.has(i))
     .map(({ condition }) => condition);
@@ -10536,11 +10753,35 @@ function isSubsetOf(
   return true;
 }
 
+function disjunctiveImplies(
+  cover: Condition,
+  donorTerms: ReadonlySet<string>,
+  budget: { remaining: number },
+): boolean {
+  for (const child of cover[internal.flattenAnd]()) {
+    if (donorTerms.has(child.toExpression())) continue;
+    const orBranches = child[internal.flattenOr]();
+    if (orBranches.length <= 1 || budget.remaining <= 0) return false;
+    budget.remaining--;
+    if (
+      !orBranches.some((branch) =>
+        disjunctiveImplies(branch, donorTerms, budget)
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Extracts AND-terms common to ALL OR branches (distributive law):
  * (A && B) || (A && C) → A && (B || C)
  */
-function extractCommonFactors(terms: Condition[]): Condition | undefined {
+function extractCommonFactors(
+  terms: Condition[],
+  factorBudget: { remaining: number } = { remaining: 32 },
+): Condition | undefined {
   if (terms.length < 2) return undefined;
 
   // get AND-term string sets for each OR term
@@ -10631,21 +10872,85 @@ function extractCommonFactors(terms: Condition[]): Condition | undefined {
     result = result.and(commonConditions[i]);
   }
 
-  const orPart = orConditions(remainders);
+  const tautology = { hit: false };
+  let orPart = simplifyOrConditions(remainders, tautology, factorBudget) ??
+    orConditions(remainders);
 
   if (allWrapperSources.size > 0) {
-    // if .or() absorbed or simplified away any remainder from a branch with
-    // wrapper-only sources, skip factoring to avoid dropping or leaking sources
-    if (isAlwaysTrue(orPart) || orPart.toExpression() === "always()") {
-      return undefined;
+    const isWrapperSafe = (candidate: Condition): boolean => {
+      if (isAlwaysTrue(candidate) || candidate.toExpression() === "always()") {
+        return false;
+      }
+      const candidateExprs = new Set(
+        candidate[internal.flattenOr]().map((c) => c.toExpression()),
+      );
+      for (let i = 0; i < remainders.length; i++) {
+        if (!branchHasWrapper[i]) continue;
+        for (const remChild of remainders[i][internal.flattenOr]()) {
+          if (!candidateExprs.has(remChild.toExpression())) return false;
+        }
+      }
+      return true;
+    };
+    if (!isWrapperSafe(orPart)) {
+      // simplifying remainders absorbed or collapsed a branch with wrapper-only
+      // sources; fall back to unsimplified OR before skipping factoring
+      tautology.hit = false;
+      orPart = orConditions(remainders);
+      if (!isWrapperSafe(orPart)) return undefined;
     }
-    const orPartExprs = new Set(
-      orPart[internal.flattenOr]().map((c) => c.toExpression()),
-    );
-    for (let i = 0; i < remainders.length; i++) {
-      if (!branchHasWrapper[i]) continue;
-      for (const remChild of remainders[i][internal.flattenOr]()) {
-        if (!orPartExprs.has(remChild.toExpression())) return undefined;
+  }
+
+  // avoid synthesizing `always()` when a tautology among remainders collapsed
+  // alongside status checks: if `common` already carries a status check, the
+  // tautological remainders collapse directly to `common`; otherwise preserve
+  // the status-check branches verbatim alongside `common` unless a source-free
+  // bare `always()` remainder was present or the status-check remainders
+  // themselves form a tautology
+  if (tautology.hit && orPart.toExpression() === "always()") {
+    if (commonConditions.some(containsStatusCheck)) {
+      return result;
+    }
+    const hasBareAlways = remainders.some((r) => {
+      if (r.toExpression() === "always()") {
+        return !hasWrapperOnlySources(r, "||") && r.sources.size === 0;
+      }
+      if (hasWrapperOnlySources(r, "||")) return false;
+      return r[internal.flattenOr]().some(
+        (b) => b.toExpression() === "always()" && b.sources.size === 0,
+      );
+    });
+    if (!hasBareAlways) {
+      const statusSubBranches: Condition[] = [];
+      for (const r of remainders) {
+        const subBranches =
+          r[internal.flattenOr]().length > 1 && !hasWrapperOnlySources(r, "||")
+            ? r[internal.flattenOr]()
+            : [r];
+        for (const sb of subBranches) {
+          if (containsStatusCheck(sb)) {
+            statusSubBranches.push(sb);
+          }
+        }
+      }
+      if (statusSubBranches.length > 0) {
+        const statusTautology = { hit: false };
+        const statusMerged = simplifyOrConditions(
+          statusSubBranches,
+          statusTautology,
+          factorBudget,
+        );
+        if (
+          !(
+            statusTautology.hit && statusMerged?.toExpression() === "always()"
+          )
+        ) {
+          return simplifyOrConditions(
+            [result, ...statusSubBranches.map((sb) => result.and(sb))],
+            undefined,
+            factorBudget,
+          );
+        }
       }
     }
   }
