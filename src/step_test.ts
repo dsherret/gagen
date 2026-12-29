@@ -20738,3 +20738,243 @@ Deno.test("sub-simulations in isPreservedEdgeAcyclicallyAbsorbed pin phantom edg
     }
   }
 });
+
+Deno.test("coversCondition does not let subsumed status branches synthesize always() from tautologies", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+  const always = conditions.status.always();
+
+  const buildProbe = (
+    prefix: string,
+    opts: {
+      mIf?: Condition;
+      needCond?: Condition;
+      pCovCond?: Condition;
+      withA3?: boolean;
+      extraItems: (
+        m: StepLike,
+        a1: Step<"a1">,
+        a2: Step<"a2">,
+        a3?: Step<"a3">,
+      ) => StepLike[];
+    },
+  ): StepLike[] => {
+    const needCond = opts.needCond ?? a.and(failure);
+    const pCovCond = opts.pCovCond ?? x.or(needCond);
+    const a1 = step({
+      id: `${prefix}_a1`,
+      name: `${prefix}_A1`,
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const a2 = step({
+      id: `${prefix}_a2`,
+      name: `${prefix}_A2`,
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const a3 = opts.withA3
+      ? step({
+        id: `${prefix}_a3`,
+        name: `${prefix}_A3`,
+        run: "a3",
+        outputs: ["a3"],
+      })
+      : undefined;
+    const pCov = step({
+      id: `${prefix}_pc`,
+      name: `${prefix}_PC`,
+      run: "pc",
+      outputs: ["p"],
+    });
+    let bIf = a1.outputs.a1.equals("1")
+      .and(a2.outputs.a2.equals("1"))
+      .and(pCov.outputs.p.equals("1"));
+    if (a3) bIf = bIf.and(a3.outputs.a3.equals("1"));
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: bIf,
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const m = step.dependsOn(step.if(needCond)(c))(
+      step({
+        id: `${prefix}_m`,
+        name: `${prefix}_M`,
+        if: opts.mIf,
+        run: "m",
+      }),
+    );
+    return [
+      step.if(needCond).dependsOn(m)(b),
+      step.if(pCovCond).dependsOn(m)(pCov),
+      ...opts.extraItems(m, a1, a2, a3),
+      step.if(y).dependsOn(e)(a1),
+      step.if(needCond)(e),
+    ];
+  };
+
+  // 1. cyclic probes: `x && failure()` is subsumed by `pCov`'s `x`, so
+  //    combining it with a post-expansion tautology (`k && (p || !p)` + `!k`),
+  //    a pre-expansion tautology (`k` + `!k`, single or split), a tautological
+  //    or non-tautological `curCfg`, or complementary status branches
+  //    (`x && failure()` + `x && !failure()`) must not synthesize `always()`
+  //    and spare `e`
+  const cyclicCases: StepLike[][] = [
+    buildProbe("csa_post", {
+      extraItems: (m, a1, a2) => [
+        step.if(k.and(p.or(p.not()))).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a1),
+        step.if(x.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
+    buildProbe("csa_pre", {
+      extraItems: (m, a1, a2) => [
+        step.if(k).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a1),
+        step.if(x.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
+    buildProbe("csa_split", {
+      withA3: true,
+      extraItems: (m, a1, a2, a3) => [
+        step.if(k).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a3!),
+        step.if(x.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
+    buildProbe("csa_cfg", {
+      mIf: q.or(q.not()),
+      extraItems: (m, a1, a2) => [
+        step.if(k.and(p.or(p.not()))).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a1),
+        step.if(x.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
+    buildProbe("csa_cfg_pre", {
+      mIf: q.or(q.not()),
+      extraItems: (m, a1, a2) => [
+        step.if(k).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a1),
+        step.if(x.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
+    buildProbe("csa_cfg_p", {
+      mIf: p,
+      needCond: a.and(p).and(failure),
+      extraItems: (m, a1, a2) => [
+        step.if(k).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a1),
+        step.if(x.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
+    buildProbe("csa_comp", {
+      needCond: a.and(x).and(cancelled),
+      extraItems: (m, a1, a2) => [
+        step.if(x.and(failure)).dependsOn(m)(a1),
+        step.if(x.and(failure.not())).dependsOn(m)(a2),
+      ],
+    }),
+  ];
+  for (const items of cyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 2. acyclic counterparts: unsubsumed `z && failure()` (paired with either
+  //    post-expansion or pre-expansion tautology) or explicit `always()` still
+  //    legitimately covers `a && failure()`
+  for (
+    const [prefix, items] of [
+      [
+        "csa_ok_z",
+        buildProbe("csa_ok_z", {
+          extraItems: (m, a1, a2) => [
+            step.if(k.and(p.or(p.not()))).dependsOn(m)(a1),
+            step.if(k.not()).dependsOn(m)(a1),
+            step.if(z.and(failure)).dependsOn(m)(a2),
+          ],
+        }),
+      ],
+      [
+        "csa_ok_pre_z",
+        buildProbe("csa_ok_pre_z", {
+          extraItems: (m, a1, a2) => [
+            step.if(k).dependsOn(m)(a1),
+            step.if(k.not()).dependsOn(m)(a1),
+            step.if(z.and(failure)).dependsOn(m)(a2),
+          ],
+        }),
+      ],
+      [
+        "csa_ok_alw",
+        buildProbe("csa_ok_alw", {
+          extraItems: (m, a1, a2) => [
+            step.if(always).dependsOn(m)(a1),
+            step.if(x.and(failure)).dependsOn(m)(a2),
+          ],
+        }),
+      ],
+      [
+        "csa_ok_comp",
+        buildProbe("csa_ok_comp", {
+          needCond: a.and(x).and(cancelled),
+          pCovCond: z.or(a.and(x).and(cancelled)),
+          extraItems: (m, a1, a2) => [
+            step.if(x.and(failure)).dependsOn(m)(a1),
+            step.if(x.and(failure.not())).dependsOn(m)(a2),
+          ],
+        }),
+      ],
+    ] as const
+  ) {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${prefix}_D\n`), true);
+      assertEquals(out.includes(`- name: ${prefix}_B\n`), true);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_C\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_M\n`) &&
+          out.indexOf(`- name: ${prefix}_M\n`) <
+            out.indexOf(`- name: ${prefix}_A1\n`) &&
+          out.indexOf(`- name: ${prefix}_A1\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+});

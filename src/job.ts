@@ -7510,7 +7510,7 @@ function coversCondition(
     term[internal.flattenOr]().some(
       (b) => isAlwaysTrue(b) || b.toExpression() === "always()",
     );
-  const coverEntries: { terms: Set<string>; hasStatus: boolean }[] = [];
+  const coverEntries: { terms: Set<string>; hasDirectStatus: boolean }[] = [];
   const seenCoverExprs = new Set<string>();
   const coverTermConds = new Map<string, Condition>();
   const addCover = (cond: Condition) => {
@@ -7519,10 +7519,12 @@ function coversCondition(
     if (seenCoverExprs.has(expr)) return;
     seenCoverExprs.add(expr);
     const terms = new Set<string>();
+    let hasDirectStatus = false;
     for (const child of cond[internal.flattenAnd]()) {
       if (!isTautologyConjunct(child)) {
         const termExpr = child.toExpression();
         terms.add(termExpr);
+        if (containsStatusCheck(child)) hasDirectStatus = true;
         if (!coverTermConds.has(termExpr)) {
           coverTermConds.set(termExpr, child);
         }
@@ -7530,7 +7532,7 @@ function coversCondition(
     }
     coverEntries.push({
       terms,
-      hasStatus: containsStatusCheck(cond),
+      hasDirectStatus,
     });
   };
   for (const c of rawInput) addCover(c);
@@ -7563,7 +7565,6 @@ function coversCondition(
   }
 
   let hasUnabsorbedStatusCover = false;
-  let statusAlways = false;
   if (statusSource !== undefined) {
     if (statusSource.length > 0) {
       const statusRaw = statusSource
@@ -7579,7 +7580,6 @@ function coversCondition(
           extraAbsorptionNonStatus,
         );
         hasUnabsorbedStatusCover = statusKept.length > 0;
-        statusAlways = statusKept.some((c) => c.toExpression() === "always()");
       }
     }
   } else if (mergedHasStatus) {
@@ -7589,29 +7589,33 @@ function coversCondition(
       extraAbsorptionNonStatus,
     );
     hasUnabsorbedStatusCover = statusKept.length > 0;
-    statusAlways = mergedBranches.some((c) => c.toExpression() === "always()");
   }
 
   if (
     coverEntries.some(
       (cover) =>
         cover.terms.size === 0 &&
-        (!needHasStatus || hasUnabsorbedStatusCover || statusAlways),
+        (!needHasStatus || hasUnabsorbedStatusCover),
     )
   ) {
     return true;
   }
   if (isAlwaysTrue(need)) return false;
 
-  let complementPairs: [string, string][] | undefined;
-  const getComplementPairs = (): readonly [string, string][] => {
+  let complementPairs: [string, string, boolean][] | undefined;
+  const getComplementPairs = (): readonly [string, string, boolean][] => {
     if (complementPairs) return complementPairs;
     complementPairs = [];
     const entries = [...coverTermConds.entries()];
     for (let i = 0; i < entries.length; i++) {
       for (let j = i + 1; j < entries.length; j++) {
         if (areComplements(entries[i][1], entries[j][1])) {
-          complementPairs.push([entries[i][0], entries[j][0]]);
+          complementPairs.push([
+            entries[i][0],
+            entries[j][0],
+            containsStatusCheck(entries[i][1]) ||
+            containsStatusCheck(entries[j][1]),
+          ]);
         }
       }
     }
@@ -7624,12 +7628,15 @@ function coversCondition(
   ): boolean =>
     coverEntries.some(
       (cover) =>
-        (!requireStatus || hasUnabsorbedStatusCover || cover.hasStatus) &&
+        (!requireStatus || hasUnabsorbedStatusCover || cover.hasDirectStatus) &&
         isSubsetOf(cover.terms, nbTerms),
     );
 
   // resolve subsumed complement splits (e.g. `k || (x && !k)` covering `x`)
-  // by case-splitting on complementary literals present in `coverEntries`
+  // by case-splitting on complementary literals present in `coverEntries`;
+  // skip status-check complement pairs when `hasUnabsorbedStatusCover` is
+  // false so subsumed status branches (e.g. `x && failure()` + `x && !failure()`)
+  // cannot re-synthesize `always()` via case-splitting
   const termsCovered = (
     nbTerms: Set<string>,
     requireStatus: boolean,
@@ -7637,7 +7644,8 @@ function coversCondition(
   ): boolean => {
     if (termsCoveredDirect(nbTerms, requireStatus)) return true;
     if (depth <= 0 || coverEntries.length < 2) return false;
-    for (const [pos, neg] of getComplementPairs()) {
+    for (const [pos, neg, isStatusPair] of getComplementPairs()) {
+      if (isStatusPair && requireStatus && !hasUnabsorbedStatusCover) continue;
       if (nbTerms.has(pos) || nbTerms.has(neg)) continue;
       const withPos = new Set(nbTerms);
       withPos.add(pos);
@@ -7692,14 +7700,20 @@ function coversCondition(
 }
 
 // mirror `applyAbsorption`: check Phase C (`disjunctiveImplies`) only on
-// pre-distribution, pre-expansion status branches from `simplifiedInput`, then
-// check Phase A / Phase B (`isSubsetOf` / `terms.has` and recursive OR-cover)
-// on surviving status branches with wrapper sources intact
+// pre-distribution, pre-expansion status branches from `sourceBranches`
+// (`rawInput` when `simplifiedInput` synthesized `always()` without an
+// explicit `always()` in `rawInput`, otherwise `simplifiedInput`), then check
+// Phase A / Phase B (`isSubsetOf` / `terms.has` and recursive OR-cover) on
+// surviving status branches with wrapper sources intact
 function filterUnsubsumedStatusBranches(
   rawInput: readonly Condition[],
   simplifiedInput: readonly Condition[],
   extraAbsorptionNonStatus?: readonly Condition[],
 ): { nonStatusKept: Condition[]; statusKept: Condition[] } {
+  const hasSynthesizedAlways =
+    simplifiedInput.some((c) => c.toExpression() === "always()") &&
+    !rawInput.some((c) => c.toExpression() === "always()");
+  const sourceBranches = hasSynthesizedAlways ? rawInput : simplifiedInput;
   const nonStatusEntries: {
     cond: Condition;
     expr: string;
@@ -7709,7 +7723,7 @@ function filterUnsubsumedStatusBranches(
   const seenNonStatus = new Set<string>();
   const addNonStatus = (c: Condition) => {
     const d = deduplicateAndTerms(c);
-    if (isAlwaysFalse(d) || containsStatusCheck(d)) return;
+    if (isAlwaysFalse(d) || isAlwaysTrue(d) || containsStatusCheck(d)) return;
     const expr = d.toExpression();
     if (seenNonStatus.has(expr)) return;
     seenNonStatus.add(expr);
@@ -7720,7 +7734,7 @@ function filterUnsubsumedStatusBranches(
   };
   for (const c of rawInput) addNonStatus(c);
   for (const c of simplifiedInput) addNonStatus(c);
-  for (const c of collectAbsorptionNonStatus(simplifiedInput)) {
+  for (const c of collectAbsorptionNonStatus(sourceBranches)) {
     addNonStatus(c);
   }
   if (extraAbsorptionNonStatus) {
@@ -7743,7 +7757,7 @@ function filterUnsubsumedStatusBranches(
 
   const nonStatusKept: Condition[] = [];
   const statusConds: Condition[] = [];
-  for (const c of simplifiedInput) {
+  for (const c of sourceBranches) {
     if (!containsStatusCheck(c)) {
       if (!isAlwaysFalse(c)) nonStatusKept.push(c);
       continue;
