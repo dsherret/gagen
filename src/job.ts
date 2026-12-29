@@ -4918,11 +4918,6 @@ function isPreservedEdgeAcyclicallyAbsorbed(
     }
     return false;
   };
-  const noBlockedDirectSeed: DirectSeedConfig = {
-    sharedRoots: rootExcluded,
-    keepFrom: from,
-    skipDirectBranch: (_step, branch) => hasBlockedTargetStepSource(branch),
-  };
   let noBlockedExcludedCache: Set<Step<string>> | undefined;
   const getNoBlockedExcluded = (
     sender: Step<string>,
@@ -4949,6 +4944,24 @@ function isPreservedEdgeAcyclicallyAbsorbed(
   let simLiveCache: Map<Step<string>, Set<Step<string>>> | undefined;
   let noFromRawLiveCache: Map<Step<string>, Set<Step<string>>> | undefined;
   let noFromSimLiveCache: Map<Step<string>, Set<Step<string>>> | undefined;
+  const getSimLive = (s: Step<string>): Set<Step<string>> => {
+    simLiveCache ??= new Map();
+    let live = simLiveCache.get(s);
+    if (!live) {
+      live = sim.liveSourcesOf(s);
+      simLiveCache.set(s, live);
+    }
+    return live;
+  };
+  const getNoFromRawLive = (s: Step<string>): Set<Step<string>> => {
+    noFromRawLiveCache ??= new Map();
+    let live = noFromRawLiveCache.get(s);
+    if (!live) {
+      live = noFromRawResult.sim.liveSourcesOf(s);
+      noFromRawLiveCache.set(s, live);
+    }
+    return live;
+  };
   const isRealEdge = (u: Step<string>, v: Step<string>): boolean => {
     if (
       simFiredCondEdges.get(u)?.has(v) ||
@@ -4956,20 +4969,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
     ) {
       return true;
     }
-    simLiveCache ??= new Map();
-    let uSimLive = simLiveCache.get(u);
-    if (!uSimLive) {
-      uSimLive = sim.liveSourcesOf(u);
-      simLiveCache.set(u, uSimLive);
-    }
-    if (uSimLive.has(v)) return true;
-    noFromRawLiveCache ??= new Map();
-    let uRawLive = noFromRawLiveCache.get(u);
-    if (!uRawLive) {
-      uRawLive = noFromRawResult.sim.liveSourcesOf(u);
-      noFromRawLiveCache.set(u, uRawLive);
-    }
-    if (uRawLive.has(v)) return true;
+    if (getSimLive(u).has(v)) return true;
+    if (getNoFromRawLive(u).has(v)) return true;
     noFromSimLiveCache ??= new Map();
     let uNoFromLive = noFromSimLiveCache.get(u);
     if (!uNoFromLive) {
@@ -4978,9 +4979,206 @@ function isPreservedEdgeAcyclicallyAbsorbed(
     }
     return uNoFromLive.has(v);
   };
-  const runNoBlockedSim = (
+  // lazy forward-reachability graph avoiding `from` combining live `fwdAdj`
+  // edges for entered in-scope steps, finalized `graph.deps` for processed
+  // steps outside `scope`, and structural `deps`/`config.if` edges for
+  // un-entered or pruned steps so multi-hop cyclic direct/edge branches
+  // (including across passes after a dead or processed step leaves `scope`)
+  // cannot bypass `directSeed` filtering
+  const cyclicOutEdgesCache = new Map<Step<string>, Set<Step<string>>>();
+  const collectStepRefTargets = (
+    rawItem: StepLike,
+    out: Set<Step<string>>,
+    seen: Set<StepLike>,
+  ) => {
+    const item = normalizeStepLike(rawItem);
+    if (seen.has(item)) return;
+    seen.add(item);
+    if (item instanceof StepRef) {
+      if (
+        isDeadCondition(item.condition) ||
+        (item.step.children.length === 0 &&
+          (item.step === from || isDeadStepRef(item, forcedDropped)))
+      ) {
+        return;
+      }
+      if (item.condition != null) {
+        for (const cs of toCondition(item.condition).sources) {
+          if (!isStepSource(cs)) continue;
+          addSourceOutTargets(cs, out, seen);
+        }
+      }
+      if (item.step.children.length > 0) {
+        for (const child of item.step.children) {
+          collectStepRefTargets(child, out, seen);
+        }
+      } else {
+        out.add(item.step);
+      }
+      for (const dep of item.dependencies) {
+        collectStepRefTargets(dep, out, seen);
+      }
+      return;
+    }
+    if (item.children.length > 0) {
+      for (const child of item.children) {
+        collectStepRefTargets(child, out, seen);
+      }
+    } else if (
+      item !== from &&
+      !forcedDropped?.has(item) &&
+      !isDeadCondition(item.config.if)
+    ) {
+      out.add(item);
+    }
+  };
+  const addSourceOutTargets = (
+    source: StepSource,
+    out: Set<Step<string>>,
+    seen: Set<StepLike> = new Set(),
+  ) => {
+    if (seen.has(source)) return;
+    seen.add(source);
+    if (isDeadStepSource(source, forcedDropped)) return;
+    const target = stepOfSource(source);
+    if (target === from || forcedDropped?.has(target)) return;
+    out.add(target);
+    if (source instanceof StepRef) {
+      if (source.condition != null) {
+        for (const cs of toCondition(source.condition).sources) {
+          if (!isStepSource(cs)) continue;
+          addSourceOutTargets(cs, out, seen);
+        }
+      }
+      for (const dep of source.dependencies) {
+        collectStepRefTargets(dep, out, seen);
+      }
+    }
+  };
+  const addConfigIfTargets = (
+    u: Step<string>,
+    out: Set<Step<string>>,
+  ) => {
+    if (u.config.if == null || isDeadCondition(u.config.if)) return;
+    const cfgCond = simplifyOrConditions([toCondition(u.config.if)]);
+    if (cfgCond == null || isDeadCondition(cfgCond)) return;
+    for (const s of cfgCond.sources) {
+      if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
+      addSourceOutTargets(s, out);
+    }
+  };
+  const getCyclicOutEdges = (u: Step<string>): ReadonlySet<Step<string>> => {
+    let edges = cyclicOutEdgesCache.get(u);
+    if (edges) return edges;
+    edges = new Set<Step<string>>();
+    if (scope.has(u)) {
+      const fwd = fwdAdj.get(u);
+      if (fwd) {
+        for (const v of fwd) {
+          if (v !== from && !forcedDropped?.has(v)) edges.add(v);
+        }
+      }
+      const simEntry = sim.simEntries.get(u);
+      const isUnentered = !simEntry ||
+        (!simEntry.hasUnconditionalContext && simEntry.contexts.length === 0);
+      if (isUnentered) {
+        const gEntry = graph.get(u);
+        if (gEntry) {
+          for (const v of gEntry.deps) {
+            if (v !== from && !forcedDropped?.has(v)) edges.add(v);
+          }
+        }
+        addConfigIfTargets(u, edges);
+      } else {
+        for (const v of simEntry.deps) {
+          if (v !== from && !scope.has(v) && !forcedDropped?.has(v)) {
+            edges.add(v);
+          }
+        }
+        for (const v of getSimLive(u)) {
+          if (v !== from && !scope.has(v) && !forcedDropped?.has(v)) {
+            edges.add(v);
+          }
+        }
+      }
+    } else {
+      const gEntry = graph.get(u);
+      if (gEntry) {
+        for (const v of gEntry.deps) {
+          if (v !== from && !forcedDropped?.has(v)) edges.add(v);
+        }
+      } else {
+        addConfigIfTargets(u, edges);
+      }
+    }
+    cyclicOutEdgesCache.set(u, edges);
+    return edges;
+  };
+  const cyclicReachCache = new Map<Step<string>, Set<Step<string>>>();
+  const getCyclicReachFrom = (
+    start: Step<string>,
+  ): ReadonlySet<Step<string>> => {
+    let reach = cyclicReachCache.get(start);
+    if (reach) return reach;
+    reach = new Set<Step<string>>([start]);
+    const queue: Step<string>[] = [start];
+    for (let i = 0; i < queue.length; i++) {
+      for (const next of getCyclicOutEdges(queue[i])) {
+        if (reach.has(next)) continue;
+        reach.add(next);
+        queue.push(next);
+      }
+    }
+    cyclicReachCache.set(start, reach);
+    return reach;
+  };
+  const shouldSkipCyclicBranch = (
+    step: Step<string>,
+    branch: Condition,
+  ): boolean => {
+    for (const s of branch.sources) {
+      if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
+      const target = stepOfSource(s);
+      if (target === from || forcedDropped?.has(target)) continue;
+      if (getCyclicReachFrom(target).has(step)) return true;
+      if (s instanceof StepRef) {
+        const refStarts = new Set<Step<string>>();
+        addSourceOutTargets(s, refStarts);
+        for (const rs of refStarts) {
+          if (rs !== target && getCyclicReachFrom(rs).has(step)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const shouldSkipCyclicOrDeadBlockedBranch = (
+    step: Step<string>,
+    branch: Condition,
+  ): boolean => {
+    if (shouldSkipCyclicBranch(step, branch)) return true;
+    let stepLive: Set<Step<string>> | undefined;
+    for (const s of branch.sources) {
+      if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) continue;
+      const target = stepOfSource(s);
+      if (target !== from && blockedTargets.has(target)) {
+        stepLive ??= getNoFromRawLive(step);
+        if (!stepLive.has(target)) return true;
+      }
+    }
+    return false;
+  };
+  const noBlockedDirectSeed: DirectSeedConfig = {
+    sharedRoots: rootExcluded,
+    keepFrom: from,
+    skipDirectBranch: (step, branch) =>
+      hasBlockedTargetStepSource(branch) ||
+      shouldSkipCyclicBranch(step, branch),
+  };
+  const runRealEdgesCleanSim = (
     excluded: ReadonlySet<Step<string>>,
     initialPins?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+    preserveCycleContexts = false,
+    directSeed?: DirectSeedConfig,
   ): {
     sim: DependsOnSim;
     firedCondEdges: Map<Step<string>, Map<Step<string>, FiredSimTarget>>;
@@ -4995,12 +5193,12 @@ function isPreservedEdgeAcyclicallyAbsorbed(
         excluded,
         forcedDropped,
         pinMap,
-        false,
-        noBlockedDirectSeed,
+        preserveCycleContexts,
+        directSeed,
       );
       // pin condition-source edges that never fired or went live in sim,
-      // noFromRawResult, or noFromSim so stripping a blockedTarget cannot
-      // un-absorb a Phase-1-dead edge into a phantom Phase-2 widener
+      // noFromRawResult, or noFromSim so excluding steps or restricting roots
+      // cannot un-absorb a Phase-1-dead edge into a phantom Phase-2 widener
       const phantom: StepEdge[] = [];
       for (const [u, uByTo] of res.firedCondEdges) {
         for (const v of uByTo.keys()) {
@@ -5016,6 +5214,10 @@ function isPreservedEdgeAcyclicallyAbsorbed(
       for (const edge of phantom) addPin(pinMap, edge);
     }
   };
+  const runNoBlockedSim = (
+    excluded: ReadonlySet<Step<string>>,
+    initialPins?: ReadonlyMap<Step<string>, ReadonlySet<Step<string>>>,
+  ) => runRealEdgesCleanSim(excluded, initialPins, false, noBlockedDirectSeed);
   let noBlockedRawCache:
     | {
       excluded: ReadonlySet<Step<string>>;
@@ -5088,14 +5290,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
     const runWithPins = (edges: readonly StepEdge[]) =>
       excludesBlocked
         ? runNoBlockedSim(simExcluded, withEdges(edges))
-        : runDeadEdgeCleanSim(
-          scope,
-          graph,
-          propagatedToNode,
-          simExcluded,
-          forcedDropped,
-          withEdges(edges),
-        );
+        : runRealEdgesCleanSim(simExcluded, withEdges(edges));
     const allRan = runWithPins(candidates);
     if (senderCoversInSim(allRan.sim, sender, need)) {
       return { ...allRan, excludesBlocked, excludedSteps: simExcluded };
@@ -5338,12 +5533,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
       sameStepSet(entry.roots, roots)
     );
     if (cached) return cached.sim;
-    const { sim: rootSim } = runDeadEdgeCleanSim(
-      scope,
-      graph,
-      propagatedToNode,
+    const { sim: rootSim } = runRealEdgesCleanSim(
       rootExcluded,
-      forcedDropped,
       excludedCondEdges,
       false,
       {
@@ -5351,6 +5542,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
         keepFrom: from,
         onlyRoots: roots,
         keepFromExtraContexts,
+        skipDirectBranch: shouldSkipCyclicBranch,
       },
     );
     onlyRootsSimCache.push({ roots, sim: rootSim });
@@ -5511,31 +5703,14 @@ function isPreservedEdgeAcyclicallyAbsorbed(
               collectRootsOf(w, sharedRoots);
             }
           }
-          const { sim: directSim } = runDeadEdgeCleanSim(
-            scope,
-            graph,
-            propagatedToNode,
+          const { sim: directSim } = runRealEdgesCleanSim(
             testExcluded,
-            forcedDropped,
             excludedCondEdges,
             false,
             {
               sharedRoots,
               keepFrom: from,
-              skipDirectBranch: (step, branch) => {
-                let stepLive: Set<Step<string>> | undefined;
-                for (const s of branch.sources) {
-                  if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) {
-                    continue;
-                  }
-                  const target = stepOfSource(s);
-                  if (target !== from && blockedTargets.has(target)) {
-                    stepLive ??= noFromRawResult.sim.liveSourcesOf(step);
-                    if (!stepLive.has(target)) return true;
-                  }
-                }
-                return false;
-              },
+              skipDirectBranch: shouldSkipCyclicOrDeadBlockedBranch,
             },
           );
           return directSim.liveSourcesOf(from).has(to);
@@ -5692,12 +5867,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
           avoidCycle = computeAvoidFor(stopNodes);
         }
 
-        const { sim: noCycleSim } = runDeadEdgeCleanSim(
-          scope,
-          graph,
-          propagatedToNode,
+        const { sim: noCycleSim } = runRealEdgesCleanSim(
           avoidCycle,
-          forcedDropped,
           excludedCondEdges,
         );
 
@@ -5836,18 +6007,15 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                 if (r !== from) blockedNonFromRoots.add(r);
               }
             }
-            const { sim: baselineSim } = runDeadEdgeCleanSim(
-              scope,
-              graph,
-              propagatedToNode,
+            const { sim: baselineSim } = runRealEdgesCleanSim(
               testExcluded,
-              forcedDropped,
               excludedCondEdges,
               true,
               {
                 sharedRoots: blockedNonFromRoots,
                 keepFrom: from,
                 skipFromDirectToExprs: verifiedExternalToExprs,
+                skipDirectBranch: shouldSkipCyclicBranch,
                 preserveSeedStepSources: true,
                 recordKeepFromStepBranches: true,
               },
@@ -5873,12 +6041,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
               // check with all of `avoidCycle` excluded so no cycle member in
               // `avoidCycle \ reachesFromAvoidingSender` can absorb a remaining
               // root's `from -> to`
-              const { sim: simAllAvoid } = runDeadEdgeCleanSim(
-                scope,
-                graph,
-                propagatedToNode,
+              const { sim: simAllAvoid } = runRealEdgesCleanSim(
                 avoidCycle,
-                forcedDropped,
                 excludedCondEdges,
                 false,
                 {
@@ -5886,6 +6050,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                   blockedRootSets,
                   keepFrom: from,
                   skipFromDirectToExprs: verifiedExternalToExprs,
+                  skipDirectBranch: shouldSkipCyclicBranch,
                 },
               );
               if (simAllAvoid.liveSourcesOf(from).has(to)) return false;
@@ -5894,12 +6059,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
               // active and step sources preserved, so an independent injector
               // above `sender` is still detected without being absorbed by
               // cycle members
-              const { sim: simKeepInjectors } = runDeadEdgeCleanSim(
-                scope,
-                graph,
-                propagatedToNode,
+              const { sim: simKeepInjectors } = runRealEdgesCleanSim(
                 testExcluded,
-                forcedDropped,
                 excludedCondEdges,
                 true,
                 {
@@ -5915,12 +6076,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
             const rootsFireToWithoutAbsorbers = (
               roots: ReadonlySet<Step<string>>,
             ): boolean => {
-              const { sim: rawRootSim } = runDeadEdgeCleanSim(
-                scope,
-                graph,
-                propagatedToNode,
+              const { sim: rawRootSim } = runRealEdgesCleanSim(
                 testExcluded,
-                forcedDropped,
                 excludedCondEdges,
                 false,
                 {
@@ -5928,6 +6085,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                   keepFrom: from,
                   onlyRoots: roots,
                   keepFromExtraContexts,
+                  skipDirectBranch: shouldSkipCyclicBranch,
                 },
               );
               return rawRootSim.liveSourcesOf(from).has(to);
@@ -6058,12 +6216,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                 }
                 let allowedWithNoCycleEntry: GraphEntry | undefined;
                 const getAllowedWithNoCycleEntry = (): GraphEntry => {
-                  const { sim: noCycleBlockedSim } = runDeadEdgeCleanSim(
-                    scope,
-                    graph,
-                    propagatedToNode,
+                  const { sim: noCycleBlockedSim } = runRealEdgesCleanSim(
                     avoidCycle,
-                    forcedDropped,
                     excludedCondEdges,
                     false,
                     {
@@ -6071,6 +6225,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                       blockedRootSets: blockedSets,
                       keepFrom: from,
                       skipFromDirectToExprs: verifiedExternalToExprs,
+                      skipDirectBranch: shouldSkipCyclicBranch,
                     },
                   );
                   const noCycleEntry = noCycleBlockedSim.simEntries.get(from);
@@ -6117,12 +6272,8 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                   };
                 };
                 for (const excl of [rootExcluded, remExcludedNoSpoiler]) {
-                  const { sim: remSim } = runDeadEdgeCleanSim(
-                    scope,
-                    graph,
-                    propagatedToNode,
+                  const { sim: remSim } = runRealEdgesCleanSim(
                     excl,
-                    forcedDropped,
                     excludedCondEdges,
                     false,
                     {
@@ -6132,6 +6283,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
                       restrictStepsOnlyRoots: keptAbsorberRoots,
                       keepFrom: from,
                       skipFromDirectToExprs: verifiedExternalToExprs,
+                      skipDirectBranch: shouldSkipCyclicBranch,
                       recordKeepFromStepBranches: true,
                     },
                   );
@@ -8644,6 +8796,10 @@ interface DependsOnSim {
     target: Step<string>,
     sender?: Step<string>,
   ) => boolean;
+  filterDirectSeedBranches: (
+    target: Step<string>,
+    cond: Condition,
+  ) => Condition | undefined;
   applyBranch: (
     target: Step<string>,
     cond: Condition,
@@ -8748,8 +8904,10 @@ function runFullSccRounds(
         !excludedSteps?.has(target) &&
         !sim.isRestrictedTransferBlocked(target, sender)
       ) {
+        const allowedCond = sim.filterDirectSeedBranches(target, cond);
+        if (allowedCond == null) continue;
         const refDepCtx = combineAndConditions(
-          propagatableCondition(cond),
+          propagatableCondition(allowedCond),
           propagatableConfigIf(target),
         );
         for (const dep of ref.dependencies) {
@@ -8835,13 +8993,19 @@ function registerSimDepTree(
       if (isDeadStepRef(item, forcedDropped)) return [];
       const target = item.step;
       if (sim.isRestrictedTransferBlocked(target, parent)) return [];
+      const allowedCtx = nextCtx != null && scope.has(target)
+        ? sim.filterDirectSeedBranches(target, toCondition(nextCtx))
+        : nextCtx;
+      if (nextCtx != null && scope.has(target) && allowedCtx == null) {
+        return [];
+      }
       if (scope.has(target)) {
         if (sim.addSimEdge(parent, target, nextRel)) changed = true;
         if (
-          nextCtx != null &&
+          allowedCtx != null &&
           sim.applyBranch(
             target,
-            toCondition(nextCtx),
+            toCondition(allowedCtx),
             parent,
             parentNeed,
             nextRel,
@@ -8851,9 +9015,9 @@ function registerSimDepTree(
         }
       }
       if (!excludedSteps?.has(target)) {
-        const subCtx = nextCtx != null
+        const subCtx = allowedCtx != null
           ? combineAndConditions(
-            propagatableCondition(nextCtx),
+            propagatableCondition(allowedCtx),
             propagatableConfigIf(target),
           )
           : undefined;
@@ -8873,11 +9037,21 @@ function registerSimDepTree(
     }
     if (forcedDropped?.has(item) || isDeadCondition(item.config.if)) return [];
     if (sim.isRestrictedTransferBlocked(item, parent)) return [];
+    const allowedCtx = ctx != null && scope.has(item)
+      ? sim.filterDirectSeedBranches(item, toCondition(ctx))
+      : ctx;
+    if (ctx != null && scope.has(item) && allowedCtx == null) return [];
     if (scope.has(item)) {
       if (sim.addSimEdge(parent, item, relCond)) changed = true;
       if (
-        ctx != null &&
-        sim.applyBranch(item, toCondition(ctx), parent, parentNeed, relCond)
+        allowedCtx != null &&
+        sim.applyBranch(
+          item,
+          toCondition(allowedCtx),
+          parent,
+          parentNeed,
+          relCond,
+        )
       ) {
         changed = true;
       }
@@ -9523,6 +9697,20 @@ function createDependsOnSim(
         !directSeed.restrictStepsOnlyRoots.has(sender),
     );
 
+  const filterDirectSeedBranches = (
+    target: Step<string>,
+    cond: Condition,
+  ): Condition | undefined => {
+    if (!directSeed?.skipDirectBranch || target === directSeed.keepFrom) {
+      return cond;
+    }
+    const kept = splitPropagatedOrBranches(cond).filter(
+      (b) => !directSeed.skipDirectBranch!(target, b),
+    );
+    if (kept.length === 0) return undefined;
+    return kept.length === 1 ? kept[0] : simplifyOrConditions(kept);
+  };
+
   const addSimEdge = (
     owner: Step<string>,
     dep: Step<string>,
@@ -9530,7 +9718,10 @@ function createDependsOnSim(
   ): boolean => {
     if (!scope.has(owner) || !scope.has(dep)) return false;
     if (isRestrictedTransferBlocked(dep, owner)) return false;
-    const entry = ensureSimEntry(owner);
+    // never fabricate an empty `simEntries` record on an un-entered owner
+    // (empty `contexts` evaluates as unconditional in `effectiveConditionOf`)
+    const entry = simEntries.get(owner);
+    if (!entry) return false;
     addPin(activatedRefDeps, { from: owner, to: dep });
     const hadDep = entry.deps.has(dep);
     const prevConds = entry.depEdgeConditions.get(dep);
@@ -9583,25 +9774,31 @@ function createDependsOnSim(
   ): boolean => {
     if (!scope.has(target) || isDeadCondition(cond)) return false;
     if (isRestrictedTransferBlocked(target, sender)) return false;
-    const entry = ensureSimEntry(target);
     const blockGlobalUncondStatus = Boolean(
       directSeed && graph.get(target)?.hasUnconditionalContext,
     );
+    const skipBranch = directSeed?.skipDirectBranch &&
+        target !== directSeed.keepFrom
+      ? directSeed.skipDirectBranch
+      : undefined;
+    const branches = splitPropagatedOrBranches(cond);
     if (
       directSeed?.recordKeepFromStepBranches &&
       target === directSeed.keepFrom
     ) {
-      for (const branch of splitPropagatedOrBranches(cond)) {
+      for (const branch of branches) {
         if (blockGlobalUncondStatus && containsStatusCheck(branch)) continue;
         recordKeepFromBranch(branch, sender);
       }
     }
-    if (entry.hasUnconditionalContext) {
+    const existing = simEntries.get(target);
+    if (existing?.hasUnconditionalContext) {
       if (
         directSeed?.preserveSeedStepSources &&
         !directSeedPhase1Uncond.has(target)
       ) {
-        for (const branch of splitPropagatedOrBranches(cond)) {
+        for (const branch of branches) {
+          if (skipBranch?.(target, branch)) continue;
           if (!hasLiveStepSource(branch, forcedDropped)) continue;
           if (preventCycleContextAbsorption) {
             recordPreservedContext(
@@ -9618,6 +9815,17 @@ function createDependsOnSim(
       return false;
     }
 
+    // filter before `ensureSimEntry` so skipping or blocking every branch never
+    // leaves an un-entered step with empty `contexts` (which evaluates as
+    // unconditional in `effectiveConditionOf`)
+    const allowedBranches = branches.filter(
+      (b) =>
+        !(blockGlobalUncondStatus && containsStatusCheck(b)) &&
+        !skipBranch?.(target, b),
+    );
+    if (allowedBranches.length === 0) return false;
+    const entry = existing ?? ensureSimEntry(target);
+
     let seen = seenBranches.get(target);
     if (!seen) {
       seen = new Map();
@@ -9625,8 +9833,7 @@ function createDependsOnSim(
     }
     let added = false;
     let targetExtra = allPropagated.get(target);
-    for (const branch of splitPropagatedOrBranches(cond)) {
-      if (blockGlobalUncondStatus && containsStatusCheck(branch)) continue;
+    for (const branch of allowedBranches) {
       const expr = branch.toExpression();
       const prev = seen.get(expr);
       const next = prev ? mergeDuplicateSources(prev, branch) : branch;
@@ -9910,6 +10117,7 @@ function createDependsOnSim(
     liveStepSourcesWithContext,
     liveSourcesOf,
     isRestrictedTransferBlocked,
+    filterDirectSeedBranches,
     applyBranch,
     addSimEdge,
     drainDependsOn,

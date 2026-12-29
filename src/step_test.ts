@@ -20385,3 +20385,356 @@ Deno.test("StepRef.dependencies does not teleport propagatedDirect past unproces
     }
   }
 });
+
+Deno.test("sub-simulations in isPreservedEdgeAcyclicallyAbsorbed pin phantom edges and skip cyclic blocked-target direct branches", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+
+  // 1. acyclic: Phase-1-dead `q -> c` (absorbed by `a1 -> q` under `x`) must
+  //    not spuriously un-absorb in `testBoundaryGroup`, `runOnlyRootsSim`, or
+  //    `simKeepInjectors` when `a1` is excluded/blocked
+  {
+    const a1 = step({
+      id: "ph1_a1",
+      name: "PH1_A1",
+      run: "a1",
+      outputs: ["a1"],
+    });
+    const b = step({
+      id: "ph1_b",
+      name: "PH1_B",
+      if: a1.outputs.a1.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({ id: "ph1_d", name: "PH1_D", run: "d", outputs: ["d"] });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const c = step({
+      id: "ph1_c",
+      name: "PH1_C",
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+      outputs: ["c"],
+    });
+    const e1 = step({
+      id: "ph1_e1",
+      name: "PH1_E1",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const q = step({ id: "ph1_q", name: "PH1_Q", run: "q" });
+    const items: StepLike[] = [
+      step.if(x).dependsOn(c, e1, q)(a1),
+      step.if(x.and(c.outputs.c.equals("1"))).dependsOn(
+        step.if(y)(c),
+        step.if(y)(e1),
+      )(q),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: PH1_B\n"), false);
+      assertEquals(out.includes("steps.ph1_b.outputs.b"), false);
+      assertEquals(
+        out.indexOf("- name: PH1_D\n") < out.indexOf("- name: PH1_C\n") &&
+          out.indexOf("- name: PH1_D\n") < out.indexOf("- name: PH1_E1\n") &&
+          out.indexOf("- name: PH1_C\n") < out.indexOf("- name: PH1_Q\n") &&
+          out.indexOf("- name: PH1_E1\n") < out.indexOf("- name: PH1_Q\n") &&
+          out.indexOf("- name: PH1_Q\n") < out.indexOf("- name: PH1_A1\n"),
+        true,
+      );
+    }
+  }
+
+  // 2. cyclic: in `runOnlyRootsSim({r})`, excluding `b ∈ blockedTargets` must
+  //    not un-absorb Phase-1-dead `q -> e` into a phantom absorbing arm nor seed
+  //    a `b`-guarded direct branch onto `e2` (absorbed or live cycle `b -> e2 -> b`)
+  {
+    const d = step({ id: "ph2_d", name: "PH2_D", run: "d", outputs: ["d"] });
+    const a2 = step({
+      id: "ph2_a2",
+      name: "PH2_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const b = step({
+      id: "ph2_b",
+      name: "PH2_B",
+      if: a2.outputs.a2.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const c = step({
+      id: "ph2_c",
+      name: "PH2_C",
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: "ph2_e",
+      name: "PH2_E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+      outputs: ["e"],
+    });
+    const e2 = step({
+      id: "ph2_e2",
+      name: "PH2_E2",
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const q = step({ id: "ph2_q", name: "PH2_Q", run: "q" });
+    const r = step({ id: "ph2_r", name: "PH2_R", run: "r" });
+    const m = step({ id: "ph2_m", name: "PH2_M", run: "m", outputs: ["m"] });
+    const mIfB = step({
+      id: "ph2_mb",
+      name: "PH2_MB",
+      if: b.outputs.b.equals("1"),
+      run: "mb",
+      outputs: ["m"],
+    });
+    const mIfMB = step({
+      id: "ph2_m2",
+      name: "PH2_M2",
+      if: mIfB.outputs.m.equals("1"),
+      run: "m2",
+      outputs: ["m"],
+    });
+    const mRefB = step.dependsOn(b)(m);
+    const m2 = step({
+      id: "ph2_m2c",
+      name: "PH2_M2C",
+      run: "m2c",
+      outputs: ["m2"],
+    });
+    const m2Ref = step.if(mRefB.outputs.m.equals("1"))(m2);
+    const rOut = step({
+      id: "ph2_ro",
+      name: "PH2_RO",
+      run: "ro",
+      outputs: ["r"],
+    });
+    const rIn = step({
+      id: "ph2_ri",
+      name: "PH2_RI",
+      run: "ri",
+      outputs: ["o"],
+    });
+    const bWithRIn = step({
+      id: "ph2_br",
+      name: "PH2_BR",
+      if: a2.outputs.a2.equals("1").and(rIn.outputs.o.equals("1")),
+      run: "br",
+      outputs: ["b"],
+    });
+    const dRefBr = step.if(bWithRIn.outputs.b.equals("1"))(d);
+    const cBr = step({
+      id: "ph2_cbr",
+      name: "PH2_CBR",
+      if: dRefBr.outputs.d.equals("1"),
+      run: "cbr",
+    });
+    const rInRef = step.dependsOn(
+      a2.dependsOn(cBr),
+      step.if(bWithRIn.outputs.b.equals("1"))(e2),
+    )(rIn);
+    const pIn = step({
+      id: "ph2_p",
+      name: "PH2_P",
+      if: x.and(rInRef.outputs.o.equals("1")),
+      run: "p",
+    });
+    for (
+      const bad of [
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(q, e2),
+            step.if(e.outputs.e.equals("1"))(q),
+          )(r),
+        ],
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(e2),
+            step.if(b.outputs.b.equals("1"))(e2),
+          )(r),
+        ],
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            step.if(y)(b.dependsOn(e2)),
+            step.if(b.outputs.b.equals("1"))(e2),
+          )(r),
+        ],
+        // 2-hop cyclic direct branch `b -> m -> e2 -> m`
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(m.dependsOn(e2)),
+            step.if(m.outputs.m.equals("1"))(e2),
+          )(r),
+        ],
+        // un-entered/pruned intermediate `b -> e2 -> mIfB -> b`
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(e2),
+            step.if(mIfB.outputs.m.equals("1"))(e2),
+          )(r),
+        ],
+        // 2-hop un-entered chain `b -> e2 -> mIfMB -> mIfB -> b`
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(e2),
+            step.if(mIfMB.outputs.m.equals("1"))(e2),
+          )(r),
+        ],
+        // StepRef dependency cycle on un-entered `mRefB`
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(e2),
+            step.if(mRefB.outputs.m.equals("1"))(e2),
+          )(r),
+        ],
+        // nested StepRef dependency cycle inside `m2Ref.condition`
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(e2),
+            step.if(m2Ref.outputs.m2.equals("1"))(e2),
+          )(r),
+        ],
+        // processed root cycle `rOut -> b -> e2 -> rOut`
+        [
+          step.if(x).dependsOn(
+            a2.dependsOn(c),
+            b.dependsOn(e2),
+            step.if(rOut.outputs.r.equals("1"))(e2),
+          )(rOut),
+        ],
+        // in-SCC `rInRef` forwarding cyclic `bWithRIn`-guarded `dependsOn` edge
+        [
+          step.if(x).dependsOn(bWithRIn.dependsOn(e2))(pIn),
+        ],
+      ]
+    ) {
+      assertThrows(
+        () => stepsYaml(bad),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. acyclic counterpart: `eAfter` stays in `scope` via Phase-1-absorbed
+  //    `a2 -> eAfter` while outside `b`'s forward reachability, both alone and
+  //    when an independent root `r2` widens `eAfter`
+  {
+    const d = step({ id: "ph3_d", name: "PH3_D", run: "d", outputs: ["d"] });
+    const a2 = step({
+      id: "ph3_a2",
+      name: "PH3_A2",
+      run: "a2",
+      outputs: ["a2"],
+    });
+    const e1 = step({
+      id: "ph3_e1",
+      name: "PH3_E1",
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+      outputs: ["e1"],
+    });
+    const b = step({
+      id: "ph3_b",
+      name: "PH3_B",
+      if: a2.outputs.a2.equals("1").and(e1.outputs.e1.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(b.outputs.b.equals("1"))(d);
+    const c = step({
+      id: "ph3_c",
+      name: "PH3_C",
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const eAfter = step({
+      id: "ph3_ea",
+      name: "PH3_EA",
+      if: d.outputs.d.equals("1"),
+      run: "ea",
+      outputs: ["ea"],
+    });
+    const r1 = step({ id: "ph3_r1", name: "PH3_R1", run: "r1" });
+    const r2 = step({ id: "ph3_r2", name: "PH3_R2", run: "r2" });
+    const mDead = step({
+      id: "ph3_md",
+      name: "PH3_MD",
+      run: "md",
+      outputs: ["m"],
+    });
+    const mDeadRef = step.dependsOn(step.if(conditions.isFalse())(eAfter))(
+      mDead,
+    );
+    const r1Item = step.if(x).dependsOn(
+      a2.dependsOn(c),
+      step.if(eAfter.outputs.ea.equals("1"))(a2),
+      step.if(k.not())(e1),
+      step.if(k.and(b.outputs.b.equals("1")))(eAfter),
+    )(r1);
+    const r2Item = step.if(x.and(k)).dependsOn(eAfter)(r2);
+
+    // dead StepRef dependency targeting `eAfter` does not mark `mDeadRef` cyclic
+    const outDeadDep = stepsYaml([
+      step.if(x).dependsOn(
+        a2.dependsOn(c),
+        step.if(eAfter.outputs.ea.equals("1"))(a2),
+        step.if(k.not())(e1),
+        step.if(k.and(mDeadRef.outputs.m.equals("1")))(eAfter),
+      )(r1),
+    ]);
+    assertEquals(outDeadDep.includes("- name: PH3_B\n"), false);
+    assertEquals(outDeadDep.includes("- name: PH3_MD\n"), true);
+    assertEquals(outDeadDep.includes("- name: PH3_EA\n"), true);
+
+    const outAlone = stepsYaml([r1Item]);
+    assertEquals(outAlone.includes("- name: PH3_B\n"), true);
+    assertEquals(outAlone.includes("- name: PH3_EA\n"), true);
+    assertEquals(
+      outAlone.indexOf("- name: PH3_D\n") <
+          outAlone.indexOf("- name: PH3_C\n") &&
+        outAlone.indexOf("- name: PH3_C\n") <
+          outAlone.indexOf("- name: PH3_A2\n") &&
+        outAlone.indexOf("- name: PH3_A2\n") <
+          outAlone.indexOf("- name: PH3_B\n") &&
+        outAlone.indexOf("- name: PH3_E1\n") <
+          outAlone.indexOf("- name: PH3_B\n") &&
+        outAlone.indexOf("- name: PH3_B\n") <
+          outAlone.indexOf("- name: PH3_EA\n") &&
+        outAlone.indexOf("- name: PH3_EA\n") <
+          outAlone.indexOf("- name: PH3_R1\n"),
+      true,
+    );
+
+    for (const list of [[r1Item, r2Item], [r2Item, r1Item]]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("- name: PH3_B\n"), false);
+      assertEquals(out.includes("steps.ph3_b.outputs.b"), false);
+      assertEquals(out.includes("- name: PH3_EA\n"), true);
+      assertEquals(
+        out.indexOf("- name: PH3_D\n") < out.indexOf("- name: PH3_C\n") &&
+          out.indexOf("- name: PH3_C\n") < out.indexOf("- name: PH3_A2\n") &&
+          out.indexOf("- name: PH3_D\n") < out.indexOf("- name: PH3_E1\n") &&
+          out.indexOf("- name: PH3_D\n") < out.indexOf("- name: PH3_EA\n") &&
+          out.indexOf("- name: PH3_EA\n") < out.indexOf("- name: PH3_R1\n") &&
+          out.indexOf("- name: PH3_EA\n") < out.indexOf("- name: PH3_R2\n"),
+        true,
+      );
+    }
+  }
+});
