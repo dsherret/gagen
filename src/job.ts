@@ -1,10 +1,12 @@
 import * as internal from "./internal.ts";
 import {
+  ComparisonCondition,
   Condition,
   conditions,
   containsStatusCheck,
   type ExpressionSource,
   ExpressionValue,
+  FunctionCallCondition,
   hasAnyWrapperOnlySources,
   hasWrapperOnlySources,
   isAlwaysFalse,
@@ -15,6 +17,7 @@ import {
   mergeMatchingSubtreeSources,
   orConditions,
   propertyAccess,
+  RawCondition,
   wrapperSourcesOf,
 } from "./expression.ts";
 import {
@@ -7342,9 +7345,11 @@ function causalStopNodes(
       forwarded: Condition[];
       predProps: Condition[];
       forwardFromPred: (props: readonly Condition[]) => Condition[];
-      expr: string;
+      key: string;
     }[] = [];
     const allForwarded: Condition[] = [];
+    const groupSourceIds = new Map<ExpressionSource, number>();
+    const groupUniqueCounter = { next: 0 };
 
     const postAbsorption = cfgAbsorption ?? extraAbsorptionNonStatus;
     let cfgStatusBranches: Condition[] | undefined;
@@ -7504,7 +7509,11 @@ function causalStopNodes(
             forwarded,
             predProps,
             forwardFromPred,
-            expr: merged.toExpression(),
+            key: forwardedGroupKey(
+              forwarded,
+              groupSourceIds,
+              groupUniqueCounter,
+            ),
           });
           allForwarded.push(...forwarded);
         }
@@ -7527,22 +7536,21 @@ function causalStopNodes(
           cfgAbsorption,
         )
       ) {
-        // group identical forwarded expressions, then include expanded
-        // `curSelfPhase1` branches as optional item-less units in the
-        // hitting-set search so overlapping contributors (and self-overlaps)
-        // do not drop each other while irrelevant or subsumed contributors
-        // remain excluded
+        // group contributors only when their raw `forwarded` sets match in
+        // structure and sources (never by post-simplification expression, which
+        // can collapse subsumed complementary branches onto explicit `always()`),
+        // then include expanded `curSelfPhase1` branches as optional item-less
+        // units in the hitting-set search
         const groups: {
-          expr: string;
           forwarded: Condition[];
           items: typeof contributing;
         }[] = [];
-        const groupByExpr = new Map<string, (typeof groups)[number]>();
+        const groupByKey = new Map<string, (typeof groups)[number]>();
         for (const item of contributing) {
-          let g = groupByExpr.get(item.expr);
+          let g = groupByKey.get(item.key);
           if (!g) {
-            g = { expr: item.expr, forwarded: item.forwarded, items: [] };
-            groupByExpr.set(item.expr, g);
+            g = { forwarded: item.forwarded, items: [] };
+            groupByKey.set(item.key, g);
             groups.push(g);
           }
           g.items.push(item);
@@ -7832,10 +7840,38 @@ function causalStopNodes(
                     .filter((b) => !isDeadCondition(b))
                   : [];
 
-              const requireDirectStatus = itemPredHasStatus &&
+              let branchPool: readonly Condition[];
+              let requireDirectStatus = false;
+              if (
+                itemPredHasStatus &&
                 predBranches.length > 0 &&
-                propsCoversWithDirectStatus(predBranches);
-              // when `predBranches` only covers part of `status` via direct
+                propsCoversWithDirectStatus(predBranches)
+              ) {
+                branchPool = predBranches;
+                requireDirectStatus = true;
+              } else if (
+                itemPredHasStatus &&
+                item.predProps.length > 0 &&
+                propsCoversWithDirectStatus(item.predProps)
+              ) {
+                branchPool = item.predProps;
+                requireDirectStatus = true;
+              } else {
+                const predBranchesFwd = predBranches.length > 0
+                  ? item.forwardFromPred(predBranches)
+                  : [];
+                branchPool = predBranchesFwd.length > 0 &&
+                    coversWithConfig(
+                      [...others, ...predBranchesFwd],
+                      curNeed,
+                      curCfg,
+                      extraAbsorptionNonStatus,
+                      cfgAbsorption,
+                    )
+                  ? predBranches
+                  : item.predProps;
+              }
+              // when `branchPool` only covers part of `status` via direct
               // status (and borrows `others`'s unsubsumed status on a sibling
               // non-status slice), track the directly covered slices so subsets
               // cannot drop `item`'s own direct status on those slices
@@ -7847,12 +7883,12 @@ function causalStopNodes(
               if (
                 !requireDirectStatus &&
                 itemPredHasStatus &&
-                predBranches.length > 0
+                branchPool.length > 0
               ) {
                 const { status } = getSplitUncovered();
                 if (status.length > 0) {
                   const predDirect = directStatusFrom(
-                    item.forwardFromPred(predBranches),
+                    item.forwardFromPred(branchPool),
                   );
                   if (predDirect && predDirect.rawDirectStatus.length > 0) {
                     predDirectHasUnsubsumed =
@@ -8309,24 +8345,32 @@ function causalStopNodes(
               // prune `predProps` directly through `forwardFromPred` so
               // edge-added status checks never leak into `pred`'s need, and
               // enumerate all minimal branch covers independently of order
-              if (predBranches.length > 0 && candidateCovers(predBranches)) {
-                const minBranchCovers = predBranches.length === 1
+              if (branchPool.length > 0 && candidateCovers(branchPool)) {
+                const minBranchCovers = branchPool.length === 1
                   ? [[0]]
                   : enumerateMinimalCovers(
-                    predBranches.length,
-                    (idxs) => candidateCovers(idxs.map((j) => predBranches[j])),
+                    branchPool.length,
+                    (idxs) => candidateCovers(idxs.map((j) => branchPool[j])),
                   );
                 for (const idxs of minBranchCovers) {
                   const essential = idxs.length === 1
-                    ? predBranches[idxs[0]]
-                    : simplifyOrConditions(idxs.map((j) => predBranches[j]));
+                    ? branchPool[idxs[0]]
+                    : simplifyOrConditions(idxs.map((j) => branchPool[j]));
                   const nextNeed =
                     essential != null && !isDeadCondition(essential)
                       ? narrowToUncovered(essential)
                       : curNeed;
                   enqueue(item.pred, nextNeed);
                 }
-              } else {
+              } else if (
+                coversWithConfig(
+                  [...others, ...item.forwarded],
+                  curNeed,
+                  curCfg,
+                  extraAbsorptionNonStatus,
+                  cfgAbsorption,
+                )
+              ) {
                 const nextNeed =
                   mergedPred != null && !isDeadCondition(mergedPred)
                     ? mergedPred
@@ -8906,6 +8950,53 @@ function collectStatusBranchLiterals(conds: readonly Condition[]): Condition[] {
     }
   }
   return literals;
+}
+
+function forwardedGroupKey(
+  forwarded: readonly Condition[],
+  sourceIds: Map<ExpressionSource, number>,
+  uniqueCounter: { next: number },
+): string {
+  // wrapper-only sources alter absorption and complement behavior depending on
+  // exact tree placement, so keep wrapper-bearing contributors in distinct groups
+  if (forwarded.some(hasAnyWrapperOnlySources)) {
+    return `\x02${uniqueCounter.next++}`;
+  }
+  const getSourceId = (src: ExpressionSource): number => {
+    let id = sourceIds.get(src);
+    if (id === undefined) {
+      id = sourceIds.size;
+      sourceIds.set(src, id);
+    }
+    return id;
+  };
+  const condKey = (c: Condition): string => {
+    const srcKey = c.sources.size === 0 ? "" : [...c.sources]
+      .map(getSourceId)
+      .sort((a, b) => a - b)
+      .join(",");
+    const orTerms = c[internal.flattenOr]();
+    if (orTerms.length > 1) {
+      return `(|${srcKey}:[${orTerms.map(condKey).join(",")}])`;
+    }
+    const andTerms = c[internal.flattenAnd]();
+    if (andTerms.length > 1) {
+      return `(&${srcKey}:[${andTerms.map(condKey).join(",")}])`;
+    }
+    if (c instanceof RawCondition) {
+      return `R${srcKey}:${JSON.stringify(c.toExpression())}`;
+    }
+    if (c instanceof ComparisonCondition) {
+      return `C${srcKey}:${JSON.stringify(c.toExpression())}`;
+    }
+    if (c instanceof FunctionCallCondition) {
+      return `F${srcKey}:${JSON.stringify(c.toExpression())}`;
+    }
+    // remaining wrapper-free `Condition` subclass is `NotCondition`, whose
+    // `not()` returns `inner` directly
+    return `(!${srcKey}:${condKey(c.not())})`;
+  };
+  return [...new Set(forwarded.map(condKey))].join("\0");
 }
 
 function hasNonStatusDisjunct(cond: Condition): boolean {
