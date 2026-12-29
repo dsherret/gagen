@@ -14977,3 +14977,657 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
     }
   }
 });
+
+Deno.test("shared external and in-scope diamond roots absorb preserved edges without hiding genuine cycles", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const pCond = expr("matrix.p").equals("1");
+  const u1 = expr("matrix.u1").equals("1");
+  const u2 = expr("matrix.u2").equals("1");
+  const failure = conditions.status.failure();
+
+  const a = step({ id: "esr_a", name: "ESR_A", run: "a", outputs: ["a"] });
+  const a2 = step({ id: "esr_a2", name: "ESR_A2", run: "a2", outputs: ["a2"] });
+  const a3 = step({ id: "esr_a3", name: "ESR_A3", run: "a3", outputs: ["a3"] });
+  const b = step({
+    id: "esr_b",
+    name: "ESR_B",
+    if: a.outputs.a.equals("1").and(a2.outputs.a2.equals("1")),
+    run: "b",
+    outputs: ["b"],
+  });
+  const b3 = step({
+    id: "esr_b3",
+    name: "ESR_B3",
+    if: a.outputs.a.equals("1")
+      .and(a2.outputs.a2.equals("1"))
+      .and(a3.outputs.a3.equals("1")),
+    run: "b3",
+    outputs: ["b"],
+  });
+  const d = step({ id: "esr_d", name: "ESR_D", run: "d", outputs: ["d"] });
+  const e = step({
+    id: "esr_e",
+    name: "ESR_E",
+    if: d.outputs.d.equals("1"),
+    run: "e",
+  });
+  const e2 = step({
+    id: "esr_e2",
+    name: "ESR_E2",
+    if: d.outputs.d.equals("1"),
+    run: "e2",
+  });
+  const r = step({ id: "esr_r", name: "ESR_R", run: "r" });
+  const r2 = step({ id: "esr_r2", name: "ESR_R2", run: "r2" });
+  const r3 = step({ id: "esr_r3", name: "ESR_R3", run: "r3" });
+  const r4 = step({ id: "esr_r4", name: "ESR_R4", run: "r4" });
+  const dRef = step.if(b.outputs.b.equals("1"))(d);
+  const c2 = step({
+    id: "esr_c2",
+    name: "ESR_C2",
+    if: dRef.outputs.d.equals("1"),
+    run: "c2",
+  });
+  const dRef3 = step.if(b3.outputs.b.equals("1"))(d);
+  const c3 = step({
+    id: "esr_c3",
+    name: "ESR_C3",
+    if: dRef3.outputs.d.equals("1"),
+    run: "c3",
+  });
+  const dRefSplit = step.if(x.and(b3.outputs.b.equals("1")))(d);
+  const cSplit = step({
+    id: "esr_cs",
+    name: "ESR_CS",
+    if: dRefSplit.outputs.d.equals("1"),
+    run: "cs",
+  });
+  const dRefConj = step.if(
+    pCond.and(failure).and(b3.outputs.b.equals("1")),
+  )(d);
+  const rIn = step({
+    id: "esr_rin",
+    name: "ESR_RIN",
+    run: "rin",
+    outputs: ["r"],
+  });
+  const bIn = step({
+    id: "esr_bin",
+    name: "ESR_BIN",
+    if: rIn.outputs.r.equals("1")
+      .and(a.outputs.a.equals("1"))
+      .and(a2.outputs.a2.equals("1")),
+    run: "bin",
+    outputs: ["b"],
+  });
+  const rOut = step({
+    id: "esr_rout",
+    name: "ESR_ROUT",
+    run: "rout",
+    outputs: ["r"],
+  });
+  const qWiden = step({
+    id: "esr_qw",
+    name: "ESR_QW",
+    if: x.and(rOut.outputs.r.equals("1")),
+    run: "qw",
+  });
+
+  // acyclic shared-root diamonds:
+  // 1. unconditional and conditional external root `r` sharing `a2` + `a -> e`
+  // 2. Phase-2 `StepRef.if` `c2` under `a2`
+  // 3. in-scope shared root `rIn` whose sibling arm `a` is hit directly by `bIn`
+  // 4. external `qWiden -> rOut` widening into both arms
+  // 5. two external diamonds sharing `a2 -> c3` under distinct conditions `x` and `y`
+  // 6. split multi-root external diamond (`x && k` + `x && !k`), including with
+  //    a bare Phase-1 `a2` listing that does not attach `cSplit`
+  // 7. direct external diamond on `d` paired with an in-scope shared-root
+  //    diamond (`skipFromDirectToExprs`)
+  // 8. conjunctive multi-root status resurrection (`necessary.length >= 2`)
+  const acyclicCases: { items: StepLike[]; dropped: string; bId: string }[] = [
+    {
+      items: [
+        step.dependsOn(
+          a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+          a.dependsOn(e),
+        )(r),
+      ],
+      dropped: "ESR_B",
+      bId: "esr_b",
+    },
+    {
+      items: [
+        step.if(x).dependsOn(
+          a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+          a.dependsOn(e),
+        )(r),
+      ],
+      dropped: "ESR_B",
+      bId: "esr_b",
+    },
+    {
+      items: [
+        step.if(x).dependsOn(a2.dependsOn(c2), a.dependsOn(e))(r),
+      ],
+      dropped: "ESR_B",
+      bId: "esr_b",
+    },
+    {
+      items: [
+        step.dependsOn(
+          a2.dependsOn(step.if(bIn.outputs.b.equals("1"))(d)),
+          a.dependsOn(e),
+        )(rIn),
+      ],
+      dropped: "ESR_BIN",
+      bId: "esr_bin",
+    },
+    {
+      items: [
+        qWiden,
+        step.if(y).dependsOn(
+          a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+          a.dependsOn(e),
+        )(rOut),
+      ],
+      dropped: "ESR_B",
+      bId: "esr_b",
+    },
+    {
+      items: [
+        step.if(x).dependsOn(a2.dependsOn(c3), a.dependsOn(e))(r),
+        step.if(y).dependsOn(a2.dependsOn(c3), a3.dependsOn(e2))(r2),
+      ],
+      dropped: "ESR_B3",
+      bId: "esr_b3",
+    },
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit), a.dependsOn(e))(r),
+        step.if(x.and(k.not())).dependsOn(
+          a2.dependsOn(cSplit),
+          a3.dependsOn(e2),
+        )(r2),
+      ],
+      dropped: "ESR_B3",
+      bId: "esr_b3",
+    },
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit), a.dependsOn(e))(r),
+        step.if(x.and(k.not())).dependsOn(
+          a2.dependsOn(cSplit),
+          a3.dependsOn(e2),
+        )(r2),
+        step.if(x.and(k)).dependsOn(a2)(r3),
+      ],
+      dropped: "ESR_B3",
+      bId: "esr_b3",
+    },
+    {
+      items: [
+        step.if(x).dependsOn(
+          a2.dependsOn(step.if(b3.outputs.b.equals("1"))(d)),
+          a.dependsOn(e),
+        )(r),
+        step.if(y).dependsOn(
+          step.if(b3.outputs.b.equals("1"))(d),
+          a3.dependsOn(e2),
+        )(r2),
+      ],
+      dropped: "ESR_B3",
+      bId: "esr_b3",
+    },
+    {
+      items: [
+        step.if(pCond)(a2),
+        step.if(u1.and(failure))(a2),
+        step.if(u2.and(failure))(a2),
+        step.if(pCond.and(failure).and(dRefConj.outputs.d.equals("1")))(a2),
+        step.dependsOn(
+          step.if(u1)(a2),
+          step.if(pCond.and(k).and(failure))(a.dependsOn(e)),
+        )(r),
+        step.dependsOn(
+          step.if(u2)(a2),
+          step.if(pCond.and(k.not()).and(failure))(a3.dependsOn(e2)),
+        )(r2),
+      ],
+      dropped: "ESR_B3",
+      bId: "esr_b3",
+    },
+  ];
+  for (const { items, dropped, bId } of acyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${dropped}\n`), false);
+      assertEquals(out.includes(`steps.${bId}.outputs.b`), false);
+      assertEquals(
+        out.indexOf("- name: ESR_D\n") < out.indexOf("- name: ESR_E\n") &&
+          out.indexOf("- name: ESR_E\n") < out.indexOf("- name: ESR_A\n"),
+        true,
+      );
+    }
+  }
+
+  // cyclic counterparts that must continue throwing:
+  // independent external roots, shared root paired with an independent injector
+  // on `a2` or `c2`, mismatched conditions under the same root, absorbing arm
+  // hidden behind `blockedTargets` (`b`), split diamond plus an unabsorbed
+  // third root or Phase-2 widening (`q3`), separate `a2 -> c2` vs `a2 + a -> e`
+  // roots, cycle member `w` absorbing `rBad` through `sender` (`a2Ref`),
+  // disjunctive multi-root `allPropRoots` / `allRoots` bundling `rAbsorb`, and
+  // conjunctive resurrection missing one absorbing arm
+  const a2RefD = step.dependsOn(d)(a2);
+  const wSpoiler = step({
+    id: "esr_w",
+    name: "ESR_W",
+    if: a2RefD.outputs.a2.equals("1"),
+    run: "w",
+    outputs: ["w"],
+  });
+  const bW = step({
+    id: "esr_bw",
+    name: "ESR_BW",
+    if: a.outputs.a.equals("1")
+      .and(a2.outputs.a2.equals("1"))
+      .and(wSpoiler.outputs.w.equals("1")),
+    run: "bw",
+    outputs: ["b"],
+  });
+  const qBorrow = step({
+    id: "esr_qb3",
+    name: "ESR_QB3",
+    if: x.and(k).and(a2.outputs.a2.equals("1")),
+    run: "qb3",
+  });
+  const cX = step({
+    id: "esr_cx",
+    name: "ESR_CX",
+    if: x.and(dRef.outputs.d.equals("1")),
+    run: "cx",
+  });
+  const cX3 = step({
+    id: "esr_cx3",
+    name: "ESR_CX3",
+    if: x.and(dRef3.outputs.d.equals("1")),
+    run: "cx3",
+  });
+  const a2RefX = step.dependsOn(step.if(x.and(b.outputs.b.equals("1")))(d))(a2);
+  const pMid = step({
+    id: "esr_pm",
+    name: "ESR_PM",
+    if: a2RefX.outputs.a2.equals("1"),
+    run: "pm",
+  });
+  const z = expr("matrix.z").equals("1");
+  const wInj1 = step({
+    id: "esr_wi1",
+    name: "ESR_WI1",
+    run: "wi1",
+    outputs: ["w1"],
+  });
+  const wInj2 = step({
+    id: "esr_wi2",
+    name: "ESR_WI2",
+    run: "wi2",
+    outputs: ["w2"],
+  });
+  const bW2 = step({
+    id: "esr_bw2",
+    name: "ESR_BW2",
+    if: a.outputs.a.equals("1")
+      .and(a2.outputs.a2.equals("1"))
+      .and(wSpoiler.outputs.w.equals("1"))
+      .and(wInj1.outputs.w1.equals("1"))
+      .and(wInj2.outputs.w2.equals("1"))
+      .and(rIn.outputs.r.equals("1")),
+    run: "bw2",
+    outputs: ["b"],
+  });
+  const qInj1 = step({
+    id: "esr_qi1",
+    name: "ESR_QI1",
+    if: x.and(k).and(wInj1.outputs.w1.equals("1")),
+    run: "qi1",
+  });
+  const qInj2 = step({
+    id: "esr_qi2",
+    name: "ESR_QI2",
+    if: x.and(k.not()).and(wInj2.outputs.w2.equals("1")),
+    run: "qi2",
+  });
+  const uAbs = step({
+    id: "esr_ua",
+    name: "ESR_UA",
+    run: "ua",
+    outputs: ["u"],
+  });
+  const b4 = step({
+    id: "esr_b4",
+    name: "ESR_B4",
+    if: a.outputs.a.equals("1")
+      .and(a2.outputs.a2.equals("1"))
+      .and(a3.outputs.a3.equals("1"))
+      .and(uAbs.outputs.u.equals("1")),
+    run: "b4",
+    outputs: ["b"],
+  });
+  const cSplit4 = step({
+    id: "esr_cs4",
+    name: "ESR_CS4",
+    if: step.if(x.and(b4.outputs.b.equals("1")))(d).outputs.d.equals("1"),
+    run: "cs4",
+  });
+  const cY3 = step({
+    id: "esr_cy3",
+    name: "ESR_CY3",
+    if: y.and(dRef3.outputs.d.equals("1")),
+    run: "cy3",
+  });
+  const qWiden1 = step({
+    id: "esr_qw1",
+    name: "ESR_QW1",
+    if: x.and(k).and(rOut.outputs.r.equals("1")),
+    run: "qw1",
+  });
+  const qWiden2 = step({
+    id: "esr_qw2",
+    name: "ESR_QW2",
+    if: x.and(k.not()).and(rOut.outputs.r.equals("1")),
+    run: "qw2",
+  });
+  const qAbsZ = step({
+    id: "esr_qaz",
+    name: "ESR_QAZ",
+    if: z.and(rOut.outputs.r.equals("1")),
+    run: "qaz",
+  });
+  const a2RefConj = step.dependsOn(
+    step.if(pCond.and(failure).and(b.outputs.b.equals("1")))(d),
+  )(a2);
+  const pConj = step({ id: "esr_pc", name: "ESR_PC", run: "pc" });
+  const uDual = step({
+    id: "esr_ud",
+    name: "ESR_UD",
+    run: "ud",
+    outputs: ["ud"],
+  });
+  const bU = step({
+    id: "esr_bu",
+    name: "ESR_BU",
+    if: a.outputs.a.equals("1")
+      .and(a2.outputs.a2.equals("1"))
+      .and(uDual.outputs.ud.equals("1")),
+    run: "bu",
+    outputs: ["b"],
+  });
+  const a2RefU = step.dependsOn(step.if(bU.outputs.b.equals("1"))(d))(a2);
+  const aRefE = step.dependsOn(e)(a);
+  const uAbs2 = step({
+    id: "esr_ua2",
+    name: "ESR_UA2",
+    if: x.and(k.not().or(aRefE.outputs.a.equals("1"))),
+    run: "ua2",
+    outputs: ["u"],
+  });
+  const b4b = step({
+    id: "esr_b4b",
+    name: "ESR_B4B",
+    if: a.outputs.a.equals("1")
+      .and(a2.outputs.a2.equals("1"))
+      .and(a3.outputs.a3.equals("1"))
+      .and(uAbs2.outputs.u.equals("1")),
+    run: "b4b",
+    outputs: ["b"],
+  });
+  const cSplit4b = step({
+    id: "esr_cs4b",
+    name: "ESR_CS4B",
+    if: step.if(x.and(b4b.outputs.b.equals("1")))(d).outputs.d.equals("1"),
+    run: "cs4b",
+  });
+  const cyclicCases: StepLike[][] = [
+    [
+      step.if(x).dependsOn(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)))(
+        r2,
+      ),
+      step.if(x).dependsOn(a.dependsOn(e))(r),
+    ],
+    [
+      step.if(x).dependsOn(
+        a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+        a.dependsOn(e),
+      )(r),
+      step.if(x).dependsOn(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)))(
+        r2,
+      ),
+    ],
+    [
+      step.if(x).dependsOn(a2.dependsOn(c2), a.dependsOn(e))(r),
+      step.if(x)(c2),
+    ],
+    [
+      step.dependsOn(
+        step.if(x)(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d))),
+        step.if(y)(a.dependsOn(e)),
+      )(r),
+    ],
+    [
+      step.if(x).dependsOn(
+        a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+        a.dependsOn(e),
+      )(r),
+      step.dependsOn(
+        step.if(x)(a2.dependsOn(step.if(b.outputs.b.equals("1"))(d))),
+        step.if(y)(a.dependsOn(e)),
+      )(r2),
+    ],
+    [
+      step.dependsOn(
+        a2.dependsOn(step.if(b.outputs.b.equals("1"))(d)),
+        b.dependsOn(a.dependsOn(e)),
+      )(r),
+    ],
+    [
+      step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit), a.dependsOn(e))(r),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit),
+        a3.dependsOn(e2),
+      )(r2),
+      step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit))(r3),
+    ],
+    [
+      step.if(x).dependsOn(a2.dependsOn(c2))(r),
+      step.if(x).dependsOn(a2, a.dependsOn(e))(r2),
+    ],
+    [
+      step.if(x).dependsOn(a2.dependsOn(step.if(bW.outputs.b.equals("1"))(d)))(
+        r,
+      ),
+      step.if(x).dependsOn(wSpoiler)(r2),
+      step.if(x).dependsOn(a2, a.dependsOn(e))(r3),
+    ],
+    [
+      qInj1,
+      qInj2,
+      step.if(y)(d),
+      step.if(y).dependsOn(
+        a2.dependsOn(step.if(bW2.outputs.b.equals("1"))(d)),
+      )(wInj1),
+      step.if(y).dependsOn(a2)(wInj2),
+      step.if(x).dependsOn(wSpoiler)(r2),
+      step.if(x).dependsOn(
+        a2.dependsOn(step.if(bW2.outputs.b.equals("1"))(d)),
+        a.dependsOn(e),
+      )(rIn),
+    ],
+    [
+      step.if(x).dependsOn(a2, a.dependsOn(e))(r),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit),
+        a3.dependsOn(e2),
+      )(r2),
+      qBorrow,
+    ],
+    [
+      step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit), a.dependsOn(e))(r),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit),
+        a3.dependsOn(e2),
+      )(r2),
+      qBorrow,
+    ],
+    [
+      step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit), a.dependsOn(e))(r),
+      step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit), a.dependsOn(e))(r4),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit),
+        a3.dependsOn(e2),
+      )(r2),
+      qBorrow,
+    ],
+    [
+      step.if(x).dependsOn(a2, a.dependsOn(e))(r4),
+      step.if(x.and(k)).dependsOn(a2.dependsOn(cSplit), a.dependsOn(e))(r),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit),
+        a3.dependsOn(e2),
+      )(r2),
+      qBorrow,
+    ],
+    [
+      step.if(x).dependsOn(a2, a.dependsOn(e))(r),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit4),
+        a3.dependsOn(e2),
+      )(r2),
+      step.dependsOn(step.if(x)(a2), step.if(x.and(k))(a.dependsOn(e)))(uAbs),
+      qBorrow,
+    ],
+    [
+      qWiden,
+      step.if(x.not()).dependsOn(a2)(rOut),
+      step.if(x.not()).dependsOn(a2.dependsOn(cX))(r2),
+      step.dependsOn(step.if(x.not())(rOut), step.if(x)(a.dependsOn(e)))(r3),
+    ],
+    [
+      qWiden,
+      step.if(x.not()).dependsOn(pMid)(rOut),
+      step.dependsOn(step.if(x.not())(pMid), step.if(x)(a.dependsOn(e)))(r3),
+    ],
+    [
+      qWiden,
+      step.if(x.not()).dependsOn(a2)(rOut),
+      step.dependsOn(
+        step.if(x.not())(a2.dependsOn(cX3)),
+        step.if(x.and(k.not()))(a3.dependsOn(e2)),
+      )(r2),
+      step.dependsOn(
+        step.if(x.not())(rOut),
+        step.if(x.and(k))(a.dependsOn(e)),
+      )(r3),
+    ],
+    [
+      qWiden,
+      step.dependsOn(step.if(x)(a.dependsOn(e)))(qAbsZ),
+      step.if(y).dependsOn(
+        a2.dependsOn(cY3),
+        step.if(y)(a3.dependsOn(e2)),
+      )(rOut),
+      step.if(x.not()).dependsOn(a2.dependsOn(cX3))(r2),
+    ],
+    [
+      qWiden1,
+      qWiden2,
+      step.dependsOn(step.if(x)(a.dependsOn(e)))(qAbsZ),
+      step.if(y).dependsOn(
+        a2.dependsOn(cY3),
+        step.if(y)(a3.dependsOn(e2)),
+      )(rOut),
+      step.if(x.not()).dependsOn(a2.dependsOn(cX3))(r2),
+    ],
+    [
+      step.if(pCond)(pConj),
+      step.if(u1.and(failure))(pConj),
+      step.if(u2.and(failure))(pConj),
+      step.if(pCond.and(failure).and(a2RefConj.outputs.a2.equals("1")))(pConj),
+      step.if(u1).dependsOn(pConj)(r),
+      step.if(u2).dependsOn(pConj)(r2),
+      step.dependsOn(
+        step.if(y)(pConj),
+        step.if(pCond.and(failure))(a.dependsOn(e)),
+      )(r3),
+      step.dependsOn(
+        step.if(z)(pConj),
+        step.if(pCond.and(failure))(a.dependsOn(e)),
+      )(r4),
+    ],
+    [
+      step.if(pCond)(pConj),
+      step.if(u1.and(failure))(pConj),
+      step.if(u2.and(failure))(pConj),
+      step.if(pCond.and(failure).and(a2RefConj.outputs.a2.equals("1")))(pConj),
+      step.dependsOn(
+        step.if(u1)(pConj),
+        step.if(pCond.and(failure))(a.dependsOn(e)),
+      )(r),
+      step.if(u1).dependsOn(pConj)(r2),
+      step.if(u2).dependsOn(pConj)(r3),
+      step.dependsOn(
+        step.if(u2)(pConj),
+        step.if(pCond.and(failure))(a.dependsOn(e)),
+      )(r4),
+    ],
+    [
+      step.if(x).dependsOn(a2, a.dependsOn(e))(r),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit),
+        a3.dependsOn(e2),
+      )(r2),
+      step.dependsOn(step.if(y)(a.dependsOn(e)))(qBorrow),
+      step.if(x.and(k)).dependsOn(a.dependsOn(e))(r3),
+    ],
+    [
+      step.if(x).dependsOn(
+        a2.dependsOn(step.if(bU.outputs.b.equals("1"))(d)),
+        a.dependsOn(e),
+      )(r),
+      step.if(x.and(a2RefU.outputs.a2.equals("1"))).dependsOn(
+        step.if(y)(a.dependsOn(e)),
+      )(uDual),
+    ],
+    [
+      step.if(x).dependsOn(a2, a.dependsOn(e))(r),
+      step.if(x.and(k.not())).dependsOn(
+        a2.dependsOn(cSplit4b),
+        a3.dependsOn(e2),
+      )(r2),
+      step.dependsOn(step.if(x)(a2))(uAbs2),
+      qBorrow,
+    ],
+    [
+      step.if(pCond)(a2),
+      step.if(u1.and(failure))(a2),
+      step.if(u2.and(failure))(a2),
+      step.if(pCond.and(failure).and(dRefConj.outputs.d.equals("1")))(a2),
+      step.dependsOn(
+        step.if(u1)(a2),
+        step.if(pCond.and(k).and(failure))(a.dependsOn(e)),
+      )(r),
+      step.dependsOn(step.if(u2)(a2))(r2),
+    ],
+  ];
+  for (const items of cyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});

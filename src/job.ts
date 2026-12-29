@@ -128,6 +128,8 @@ interface DirectContext {
   roots: ReadonlySet<Step<string>>;
   /** True when blocked from widening `contexts` by an unconditional step, kept only for same-root `onlyRoots` forwarding. */
   unwidened?: boolean;
+  /** True when minimal-subset root enumeration hit its cap, so `roots` may omit an unsafe conjunctive subset. */
+  ambiguous?: boolean;
 }
 
 interface DepEdgeRootEntry {
@@ -259,14 +261,28 @@ function applyContextCondition(
     if (entry.directContexts) {
       const kept: DirectContext[] = [];
       for (const dc of entry.directContexts) {
-        pushDirectContextForEntry(kept, dc.cond, dc.roots, true);
+        pushDirectContextForEntry(
+          kept,
+          dc.cond,
+          dc.roots,
+          true,
+          false,
+          Boolean(dc.ambiguous),
+        );
       }
       entry.directContexts = kept;
     }
     if (entry.propagatedDirect) {
       const kept: DirectContext[] = [];
       for (const dc of entry.propagatedDirect) {
-        pushDirectContextForEntry(kept, dc.cond, dc.roots, true, true);
+        pushDirectContextForEntry(
+          kept,
+          dc.cond,
+          dc.roots,
+          true,
+          true,
+          Boolean(dc.ambiguous),
+        );
       }
       entry.propagatedDirect = kept;
     }
@@ -324,11 +340,23 @@ function sameStepSet(
   return true;
 }
 
+function isStepSetSubset(
+  sub: ReadonlySet<Step<string>>,
+  sup: ReadonlySet<Step<string>>,
+): boolean {
+  if (sub.size > sup.size) return false;
+  for (const s of sub) {
+    if (!sup.has(s)) return false;
+  }
+  return true;
+}
+
 function pushDirectContext(
   list: DirectContext[],
   context: ConditionLike | undefined,
   roots: ReadonlySet<Step<string>>,
   unwidened = false,
+  ambiguous = false,
 ): void {
   if (roots.size === 0) return;
   let normalized: Condition | undefined;
@@ -342,6 +370,7 @@ function pushDirectContext(
     if (!sameStepSet(existing.roots, roots)) continue;
     if (existing.cond == null && normalized == null) {
       if (!unwidened) existing.unwidened = undefined;
+      if (ambiguous) existing.ambiguous = true;
       return;
     }
     if (
@@ -354,14 +383,14 @@ function pushDirectContext(
         normalized,
       );
       if (!unwidened) existing.unwidened = undefined;
+      if (ambiguous) existing.ambiguous = true;
       return;
     }
   }
-  list.push(
-    unwidened
-      ? { cond: normalized, roots: new Set(roots), unwidened: true }
-      : { cond: normalized, roots: new Set(roots) },
-  );
+  const dc: DirectContext = { cond: normalized, roots: new Set(roots) };
+  if (unwidened) dc.unwidened = true;
+  if (ambiguous) dc.ambiguous = true;
+  list.push(dc);
 }
 
 function pushDirectContextForEntry(
@@ -370,10 +399,11 @@ function pushDirectContextForEntry(
   roots: ReadonlySet<Step<string>>,
   dropStatusChecks: boolean,
   unwidened = false,
+  ambiguous = false,
 ): void {
   if (roots.size === 0) return;
   if (context == null) {
-    pushDirectContext(list, undefined, roots, unwidened);
+    pushDirectContext(list, undefined, roots, unwidened, ambiguous);
     return;
   }
   const cond = toCondition(context);
@@ -383,18 +413,19 @@ function pushDirectContextForEntry(
   if (dropStatusChecks && containsStatusCheck(cond)) {
     for (const branch of splitPropagatedOrBranches(cond)) {
       if (!containsStatusCheck(branch) && !isAlwaysFalse(branch)) {
-        pushDirectContext(list, branch, roots, unwidened);
+        pushDirectContext(list, branch, roots, unwidened, ambiguous);
       }
     }
     return;
   }
-  pushDirectContext(list, cond, roots, unwidened);
+  pushDirectContext(list, cond, roots, unwidened, ambiguous);
 }
 
 function applyDirectContext(
   entry: GraphEntry,
   context: ConditionLike | undefined,
   roots: ReadonlySet<Step<string>>,
+  ambiguous = false,
 ): void {
   if (roots.size === 0) return;
   entry.directContexts ??= [];
@@ -403,6 +434,8 @@ function applyDirectContext(
     context,
     roots,
     Boolean(entry.hasUnconditionalContext),
+    false,
+    ambiguous,
   );
 }
 
@@ -411,6 +444,7 @@ function recordInitialDepDelivery(
   dep: Step<string>,
   context: ConditionLike | undefined,
   roots: ReadonlySet<Step<string>> | undefined,
+  ambiguous = false,
 ): void {
   if (!roots || roots.size === 0) return;
   if (context != null && isAlwaysFalse(toCondition(context))) return;
@@ -420,7 +454,7 @@ function recordInitialDepDelivery(
     list = [];
     ownerEntry.initialDepDeliveries.set(dep, list);
   }
-  pushDirectContext(list, context, roots);
+  pushDirectContext(list, context, roots, false, ambiguous);
 }
 
 function recordPhase1StepDepContexts(
@@ -2284,6 +2318,7 @@ function runConditionSourceDeps(
     context: ConditionLike | undefined,
     roots: ReadonlySet<Step<string>>,
     unwidened = false,
+    ambiguous = false,
   ) => {
     if (roots.size === 0) return;
     const targetEntry = graph.get(target);
@@ -2296,6 +2331,7 @@ function runConditionSourceDeps(
       roots,
       isUncond,
       unwidened || isUncond,
+      ambiguous,
     );
   };
 
@@ -2332,38 +2368,63 @@ function runConditionSourceDeps(
     entry: GraphEntry,
   ): {
     allRoots: Set<Step<string>>;
-    singles: { entry: GraphEntry; roots: ReadonlySet<Step<string>> }[];
+    allAmbiguous: boolean;
+    singles: {
+      entry: GraphEntry;
+      roots: ReadonlySet<Step<string>>;
+      ambiguous: boolean;
+    }[];
   } => {
     const allRoots = new Set<Step<string>>();
+    let allAmbiguous = false;
     const dcs = entry.directContexts;
     if (dcs) {
       for (const dc of dcs) {
+        if (dc.ambiguous) allAmbiguous = true;
         for (const r of dc.roots) allRoots.add(r);
       }
     }
     if (allRoots.size === 0) allRoots.add(step);
-    const singles: { entry: GraphEntry; roots: ReadonlySet<Step<string>> }[] =
-      [];
+    const singles: {
+      entry: GraphEntry;
+      roots: ReadonlySet<Step<string>>;
+      ambiguous: boolean;
+    }[] = [];
     if (dcs && allRoots.size > 1) {
-      for (const root of allRoots) {
-        const subDcs = dcs.filter((dc) =>
-          dc.roots.size === 1 && dc.roots.has(root)
+      const seenGroups: ReadonlySet<Step<string>>[] = [];
+      const addGroup = (roots: ReadonlySet<Step<string>>) => {
+        if (roots.size === 0 || roots.size >= allRoots.size) return;
+        if (seenGroups.some((g) => sameStepSet(g, roots))) return;
+        const subDcs = dcs.filter((other) =>
+          isStepSetSubset(other.roots, roots)
         );
-        if (subDcs.length === 0) continue;
-        const hasUncond = subDcs.some((dc) => dc.cond == null);
+        if (subDcs.length === 0) return;
+        seenGroups.push(roots);
+        const hasUncond = subDcs.some((other) => other.cond == null);
         singles.push({
           entry: {
             deps: entry.deps,
             depEdgeConditions: entry.depEdgeConditions,
             afterDeps: entry.afterDeps,
-            contexts: hasUncond ? [] : subDcs.map((dc) => dc.cond!),
+            contexts: hasUncond ? [] : subDcs.map((other) => other.cond!),
             hasUnconditionalContext: hasUncond,
           },
-          roots: new Set([root]),
+          roots: new Set(roots),
+          ambiguous: subDcs.some((other) => other.ambiguous),
         });
+      };
+      for (const dc of dcs) {
+        addGroup(dc.roots);
+      }
+      if (allRoots.size > 2) {
+        for (const omit of allRoots) {
+          const without = new Set(allRoots);
+          without.delete(omit);
+          addGroup(without);
+        }
       }
     }
-    return { allRoots, singles };
+    return { allRoots, allAmbiguous, singles };
   };
 
   const applyToTarget = (
@@ -2371,14 +2432,15 @@ function runConditionSourceDeps(
     cond: Condition,
     roots: ReadonlySet<Step<string>>,
     skipDirect = false,
+    ambiguous = false,
   ) => {
     if (isDeadCondition(cond)) return;
     const targetEntry = ensureEntry(graph, target);
     const branches = splitPropagatedOrBranches(cond);
     if (!skipDirect) {
       for (const branch of branches) {
-        applyDirectContext(targetEntry, branch, roots);
-        recordPropagatedDirect(target, branch, roots);
+        applyDirectContext(targetEntry, branch, roots, ambiguous);
+        recordPropagatedDirect(target, branch, roots, false, ambiguous);
       }
     }
     if (targetEntry.hasUnconditionalContext) return;
@@ -2443,7 +2505,10 @@ function runConditionSourceDeps(
       const unguardedLiveSrcSet = new Set<Step<string>>();
 
       if (entry) {
-        const { allRoots, singles } = stepDirectRootGroups(step, entry);
+        const { allRoots, allAmbiguous, singles } = stepDirectRootGroups(
+          step,
+          entry,
+        );
         const effective = effectiveConditionOf(step, entry);
         if (
           effective != null &&
@@ -2465,6 +2530,188 @@ function runConditionSourceDeps(
             if (!adj) {
               adj = new Set<Step<string>>();
               processedAdj.set(step, adj);
+            }
+            const truncatedSources = new Set<StepSource>();
+            if (entry.directContexts && allRoots.size > 2) {
+              // budgeted hitting-set enumeration of minimal conjunctive root
+              // subsets per live source; marks `allRoots` ambiguous if the cap
+              // is hit before all minimal subsets are enumerated
+              const dcs = entry.directContexts;
+              const entryForRoots = (
+                roots: ReadonlySet<Step<string>>,
+              ): GraphEntry | undefined => {
+                const subDcs = dcs.filter((other) =>
+                  isStepSetSubset(other.roots, roots)
+                );
+                if (subDcs.length === 0) return undefined;
+                const hasUncond = subDcs.some((other) => other.cond == null);
+                return {
+                  deps: entry.deps,
+                  depEdgeConditions: entry.depEdgeConditions,
+                  afterDeps: entry.afterDeps,
+                  contexts: hasUncond ? [] : subDcs.map((other) => other.cond!),
+                  hasUnconditionalContext: hasUncond,
+                };
+              };
+              const MAX_MIN_SUBSETS = 32;
+              const MAX_BRANCHES = 256;
+              for (const source of liveSources) {
+                const hasLive = (roots: ReadonlySet<Step<string>>): boolean => {
+                  const subEntry = entryForRoots(roots);
+                  if (!subEntry) return false;
+                  const subEff = effectiveConditionOf(step, subEntry);
+                  return Boolean(
+                    subEff &&
+                      !isAlwaysFalse(subEff) &&
+                      !isAlwaysTrue(subEff) &&
+                      subEff.sources.has(source),
+                  );
+                };
+                const findMinimal = (
+                  allowed: ReadonlySet<Step<string>>,
+                ): Set<Step<string>> | undefined => {
+                  const candidate = new Set<Step<string>>(allowed);
+                  if (!hasLive(candidate)) {
+                    // strip roots supplying an unabsorbed non-source status
+                    // check so removing their absorber does not hide a live
+                    // strict subset inside `allowed`
+                    for (let pass = 0; pass < allowed.size; pass++) {
+                      const subEntry = entryForRoots(candidate);
+                      if (!subEntry) return undefined;
+                      const subEff = effectiveConditionOf(step, subEntry);
+                      if (
+                        subEff == null ||
+                        isAlwaysFalse(subEff) ||
+                        isAlwaysTrue(subEff)
+                      ) {
+                        return undefined;
+                      }
+                      const statusBranchExprs = new Set<string>();
+                      for (const b of splitPropagatedOrBranches(subEff)) {
+                        if (containsStatusCheck(b) && !b.sources.has(source)) {
+                          statusBranchExprs.add(b.toExpression());
+                        }
+                      }
+                      if (statusBranchExprs.size === 0) return undefined;
+                      const sourceRoots = new Set<Step<string>>();
+                      const suppressorRoots = new Set<Step<string>>();
+                      for (const dc of dcs) {
+                        if (
+                          dc.cond == null ||
+                          !isStepSetSubset(dc.roots, candidate)
+                        ) {
+                          continue;
+                        }
+                        const cond = toCondition(dc.cond);
+                        if (cond.sources.has(source)) {
+                          for (const r of dc.roots) sourceRoots.add(r);
+                          continue;
+                        }
+                        if (
+                          splitPropagatedOrBranches(cond).some((b) =>
+                            statusBranchExprs.has(b.toExpression())
+                          )
+                        ) {
+                          for (const r of dc.roots) suppressorRoots.add(r);
+                        }
+                      }
+                      let droppedAny = false;
+                      for (const r of suppressorRoots) {
+                        if (!sourceRoots.has(r) && candidate.delete(r)) {
+                          droppedAny = true;
+                        }
+                      }
+                      if (!droppedAny) return undefined;
+                      if (hasLive(candidate)) break;
+                    }
+                    if (!hasLive(candidate)) return undefined;
+                  }
+                  let shrunk = true;
+                  while (shrunk) {
+                    shrunk = false;
+                    for (const r of [...candidate]) {
+                      if (candidate.size <= 1) break;
+                      candidate.delete(r);
+                      if (hasLive(candidate)) {
+                        shrunk = true;
+                      } else {
+                        candidate.add(r);
+                      }
+                    }
+                  }
+                  return candidate;
+                };
+                const found: Set<Step<string>>[] = [];
+                const seenForb: Set<Step<string>>[] = [new Set()];
+                const deadForb: Set<Step<string>>[] = [];
+                const queue: Set<Step<string>>[] = [seenForb[0]];
+                let truncated = false;
+                for (let qi = 0; qi < queue.length; qi++) {
+                  const forb = queue[qi];
+                  const allowed = new Set<Step<string>>();
+                  for (const r of allRoots) {
+                    if (!forb.has(r)) allowed.add(r);
+                  }
+                  const minSet = findMinimal(allowed);
+                  if (!minSet) {
+                    const hasNonSourceStatus = dcs.some(
+                      (dc) =>
+                        dc.cond != null &&
+                        isStepSetSubset(dc.roots, allowed) &&
+                        !toCondition(dc.cond).sources.has(source) &&
+                        containsStatusCheck(toCondition(dc.cond)),
+                    );
+                    if (!hasNonSourceStatus) deadForb.push(forb);
+                    continue;
+                  }
+                  if (!found.some((f) => sameStepSet(f, minSet))) {
+                    if (found.length >= MAX_MIN_SUBSETS) {
+                      truncated = true;
+                      break;
+                    }
+                    found.push(minSet);
+                  }
+                  for (const r of minSet) {
+                    const nextForb = new Set<Step<string>>(forb);
+                    nextForb.add(r);
+                    if (
+                      seenForb.some((sf) => sameStepSet(sf, nextForb)) ||
+                      deadForb.some((df) => isStepSetSubset(df, nextForb))
+                    ) {
+                      continue;
+                    }
+                    if (seenForb.length >= MAX_BRANCHES) {
+                      truncated = true;
+                      break;
+                    }
+                    seenForb.push(nextForb);
+                    queue.push(nextForb);
+                  }
+                  if (truncated) break;
+                }
+                if (truncated) truncatedSources.add(source);
+                for (const minSet of found) {
+                  if (
+                    minSet.size > 0 &&
+                    minSet.size < allRoots.size &&
+                    !singles.some((s) => sameStepSet(s.roots, minSet))
+                  ) {
+                    const minEntry = entryForRoots(minSet);
+                    if (minEntry) {
+                      const minAmbiguous = dcs.some(
+                        (other) =>
+                          other.ambiguous &&
+                          isStepSetSubset(other.roots, minSet),
+                      );
+                      singles.push({
+                        entry: minEntry,
+                        roots: minSet,
+                        ambiguous: minAmbiguous,
+                      });
+                    }
+                  }
+                }
+              }
             }
             const handledStep = new Set<Step<string>>();
             const skippedStep = new Set<Step<string>>();
@@ -2506,7 +2753,8 @@ function runConditionSourceDeps(
               if (!(source instanceof StepRef) || source.condition == null) {
                 unguardedLiveSrcSet.add(srcStep);
               }
-              applyToTarget(srcStep, targetCtx, allRoots);
+              const isAmbiguous = allAmbiguous || truncatedSources.has(source);
+              applyToTarget(srcStep, targetCtx, allRoots, false, isAmbiguous);
 
               if (source instanceof StepRef) {
                 const srcEntry = graph.get(srcStep)!;
@@ -2528,7 +2776,13 @@ function runConditionSourceDeps(
                           toCondition(ctx),
                         )
                       ) {
-                        recordPropagatedDirect(leaf, branch, allRoots);
+                        recordPropagatedDirect(
+                          leaf,
+                          branch,
+                          allRoots,
+                          false,
+                          isAmbiguous,
+                        );
                       }
                     }
                     if (!processed.has(leaf)) {
@@ -2606,8 +2860,19 @@ function runConditionSourceDeps(
                   : subDepCtx;
                 if (isDeadCondition(subTargetCtx)) continue;
                 for (const branch of splitPropagatedOrBranches(subTargetCtx)) {
-                  applyDirectContext(srcEntry, branch, sub.roots);
-                  recordPropagatedDirect(srcStep, branch, sub.roots);
+                  applyDirectContext(
+                    srcEntry,
+                    branch,
+                    sub.roots,
+                    sub.ambiguous,
+                  );
+                  recordPropagatedDirect(
+                    srcStep,
+                    branch,
+                    sub.roots,
+                    false,
+                    sub.ambiguous,
+                  );
                 }
                 if (
                   source instanceof StepRef && source.dependencies.length > 0
@@ -2639,6 +2904,7 @@ function runConditionSourceDeps(
                             ds,
                             combineAndConditions(subRefDepCtx, relativeCond),
                             sub.roots,
+                            sub.ambiguous,
                           );
                         }
                       }
@@ -2716,7 +2982,12 @@ function runConditionSourceDeps(
               const deliveries = entry.initialDepDeliveries.get(dep);
               if (!deliveries) continue;
               for (const dc of deliveries) {
-                applyDirectContext(depEntry, dc.cond, dc.roots);
+                applyDirectContext(
+                  depEntry,
+                  dc.cond,
+                  dc.roots,
+                  Boolean(dc.ambiguous),
+                );
               }
             }
           }
@@ -2735,6 +3006,7 @@ function runConditionSourceDeps(
               const forwardProp = (
                 srcCond: ConditionLike | undefined,
                 srcRoots: ReadonlySet<Step<string>>,
+                srcAmbiguous = false,
               ) => {
                 const baseCtx = srcCond == null
                   ? cfgIf
@@ -2748,21 +3020,38 @@ function runConditionSourceDeps(
                 ) => {
                   if (conds == null) {
                     if (!unwidenedOnly) {
-                      applyDirectContext(depEntry, baseCtx, roots);
+                      applyDirectContext(
+                        depEntry,
+                        baseCtx,
+                        roots,
+                        srcAmbiguous,
+                      );
                     }
-                    recordPropagatedDirect(dep, baseCtx, roots, unwidenedOnly);
+                    recordPropagatedDirect(
+                      dep,
+                      baseCtx,
+                      roots,
+                      unwidenedOnly,
+                      srcAmbiguous,
+                    );
                   } else {
                     for (const ec of conds) {
                       const childCtx = combineAndConditions(baseCtx, ec);
                       if (!isDeadCondition(childCtx)) {
                         if (!unwidenedOnly) {
-                          applyDirectContext(depEntry, childCtx, roots);
+                          applyDirectContext(
+                            depEntry,
+                            childCtx,
+                            roots,
+                            srcAmbiguous,
+                          );
                         }
                         recordPropagatedDirect(
                           dep,
                           childCtx,
                           roots,
                           unwidenedOnly,
+                          srcAmbiguous,
                         );
                       }
                     }
@@ -2791,39 +3080,188 @@ function runConditionSourceDeps(
                       applyWithConds(dep, depEntry, re.conds, combinedRoots);
                     }
                   } else if (!unwidenedOnly) {
+                    const combinedRoots = new Set<Step<string>>(srcRoots);
+                    for (const r of allRoots) combinedRoots.add(r);
                     applyWithConds(
                       dep,
                       depEntry,
                       entry.depEdgeConditions.get(dep),
-                      srcRoots,
+                      combinedRoots,
                     );
                   }
                 }
               };
-              const allPropRoots = unwidenedOnly
-                ? new Set<Step<string>>()
-                : new Set<Step<string>>(allRoots);
               const mergedPropConds: Condition[] = [];
+              const singleDcBranchExprs = new Set<string>();
               let hasUncondProp = false;
               for (const dc of group) {
-                for (const r of dc.roots) allPropRoots.add(r);
-                if (dc.cond == null) hasUncondProp = true;
-                else mergedPropConds.push(toCondition(dc.cond));
-              }
-              if (hasUncondProp) {
-                forwardProp(undefined, allPropRoots);
-              } else if (mergedPropConds.length > 0) {
-                const merged = simplifyOrConditions(mergedPropConds);
-                if (merged != null) {
-                  for (const b of splitPropagatedOrBranches(merged)) {
-                    forwardProp(b, allPropRoots);
+                if (dc.cond == null) {
+                  hasUncondProp = true;
+                } else {
+                  const cond = toCondition(dc.cond);
+                  mergedPropConds.push(cond);
+                  for (const b of splitPropagatedOrBranches(cond)) {
+                    singleDcBranchExprs.add(b.toExpression());
                   }
                 }
               }
-              if (allPropRoots.size > 1) {
-                for (const dc of group) {
-                  forwardProp(dc.cond, dc.roots);
+              const forwardMergedBranch = (b: Condition, bExpr: string) => {
+                const condDcs = group.filter((d) => d.cond != null);
+                const condItems = condDcs.map((d) => toCondition(d.cond!));
+                const hasBranch = (indices: readonly number[]): boolean => {
+                  if (indices.length === 0) return false;
+                  const m = simplifyOrConditions(
+                    indices.map((i) => condItems[i]),
+                  );
+                  return Boolean(
+                    m != null &&
+                      splitPropagatedOrBranches(m).some(
+                        (sub) => sub.toExpression() === bExpr,
+                      ),
+                  );
+                };
+                const findMinimalIdx = (
+                  allowed: readonly number[],
+                ): number[] | undefined => {
+                  const kept = [...allowed];
+                  if (!hasBranch(kept)) {
+                    if (!containsStatusCheck(b)) return undefined;
+                    for (let pass = 0; pass < allowed.length; pass++) {
+                      if (kept.length === 0) return undefined;
+                      const m = simplifyOrConditions(
+                        kept.map((i) => condItems[i]),
+                      );
+                      if (m == null) return undefined;
+                      const statusExprs = new Set<string>();
+                      for (const sub of splitPropagatedOrBranches(m)) {
+                        const subExpr = sub.toExpression();
+                        if (containsStatusCheck(sub) && subExpr !== bExpr) {
+                          statusExprs.add(subExpr);
+                        }
+                      }
+                      if (statusExprs.size === 0) return undefined;
+                      let droppedAny = false;
+                      for (let i = kept.length - 1; i >= 0; i--) {
+                        const c = condItems[kept[i]];
+                        if (
+                          splitPropagatedOrBranches(c).some((sub) =>
+                            statusExprs.has(sub.toExpression())
+                          )
+                        ) {
+                          kept.splice(i, 1);
+                          droppedAny = true;
+                        }
+                      }
+                      if (!droppedAny) return undefined;
+                      if (hasBranch(kept)) break;
+                    }
+                    if (!hasBranch(kept)) return undefined;
+                  }
+                  let shrunk = true;
+                  while (shrunk) {
+                    shrunk = false;
+                    for (let i = kept.length - 1; i >= 0; i--) {
+                      if (kept.length <= 1) break;
+                      const removed = kept[i];
+                      kept.splice(i, 1);
+                      if (hasBranch(kept)) {
+                        shrunk = true;
+                      } else {
+                        kept.splice(i, 0, removed);
+                      }
+                    }
+                  }
+                  return kept;
+                };
+                const sameNumSet = (
+                  a: readonly number[],
+                  bSet: readonly number[],
+                ) =>
+                  a.length === bSet.length &&
+                  a.every((v, idx) => v === bSet[idx]);
+                const isNumSub = (
+                  sub: readonly number[],
+                  sup: readonly number[],
+                ) =>
+                  sub.length <= sup.length &&
+                  sub.every((v) => sup.includes(v));
+                const MAX_MIN = 32;
+                const MAX_BR = 256;
+                const found: number[][] = [];
+                const seenForb: number[][] = [[]];
+                const deadForb: number[][] = [];
+                const queue: number[][] = [seenForb[0]];
+                let truncated = false;
+                for (let qi = 0; qi < queue.length; qi++) {
+                  const forb = queue[qi];
+                  const allowed: number[] = [];
+                  for (let i = 0; i < condDcs.length; i++) {
+                    if (!forb.includes(i)) allowed.push(i);
+                  }
+                  const minIdx = findMinimalIdx(allowed);
+                  if (!minIdx) {
+                    if (
+                      !allowed.some((i) => containsStatusCheck(condItems[i]))
+                    ) {
+                      deadForb.push(forb);
+                    }
+                    continue;
+                  }
+                  if (!found.some((f) => sameNumSet(f, minIdx))) {
+                    if (found.length >= MAX_MIN) {
+                      truncated = true;
+                      break;
+                    }
+                    found.push(minIdx);
+                  }
+                  for (const idx of minIdx) {
+                    const nextForb = [...forb, idx].sort((a, c) => a - c);
+                    if (
+                      seenForb.some((sf) => sameNumSet(sf, nextForb)) ||
+                      deadForb.some((df) => isNumSub(df, nextForb))
+                    ) {
+                      continue;
+                    }
+                    if (seenForb.length >= MAX_BR) {
+                      truncated = true;
+                      break;
+                    }
+                    seenForb.push(nextForb);
+                    queue.push(nextForb);
+                  }
+                  if (truncated) break;
                 }
+                for (const minIdx of found) {
+                  const roots = new Set<Step<string>>();
+                  let amb = false;
+                  for (const idx of minIdx) {
+                    const d = condDcs[idx];
+                    if (d.ambiguous) amb = true;
+                    for (const r of d.roots) roots.add(r);
+                  }
+                  forwardProp(b, roots, amb);
+                }
+                if (truncated) {
+                  const allCondRoots = new Set<Step<string>>();
+                  for (const d of condDcs) {
+                    for (const r of d.roots) allCondRoots.add(r);
+                  }
+                  forwardProp(b, allCondRoots, true);
+                }
+              };
+              if (!hasUncondProp && mergedPropConds.length > 0) {
+                const merged = simplifyOrConditions(mergedPropConds);
+                if (merged != null) {
+                  for (const b of splitPropagatedOrBranches(merged)) {
+                    const bExpr = b.toExpression();
+                    if (!singleDcBranchExprs.has(bExpr)) {
+                      forwardMergedBranch(b, bExpr);
+                    }
+                  }
+                }
+              }
+              for (const dc of group) {
+                forwardProp(dc.cond, dc.roots, Boolean(dc.ambiguous));
               }
             };
             if (isUncondOwner) {
@@ -4522,6 +4960,33 @@ function isPreservedEdgeAcyclicallyAbsorbed(
   if (extraExcludedSteps) {
     for (const s of extraExcludedSteps) rootExcluded.add(s);
   }
+  const onlyRootsSimCache: {
+    roots: ReadonlySet<Step<string>>;
+    sim: DependsOnSim;
+  }[] = [];
+  const runOnlyRootsSim = (roots: ReadonlySet<Step<string>>): DependsOnSim => {
+    const cached = onlyRootsSimCache.find((entry) =>
+      sameStepSet(entry.roots, roots)
+    );
+    if (cached) return cached.sim;
+    const { sim: rootSim } = runDeadEdgeCleanSim(
+      scope,
+      graph,
+      propagatedToNode,
+      rootExcluded,
+      forcedDropped,
+      excludedCondEdges,
+      false,
+      {
+        sharedRoots: new Set(),
+        keepFrom: from,
+        onlyRoots: roots,
+        keepFromExtraContexts,
+      },
+    );
+    onlyRootsSimCache.push({ roots, sim: rootSim });
+    return rootSim;
+  };
   const verifiedExternalRootTests: {
     expr: string;
     roots: ReadonlySet<Step<string>>;
@@ -4542,21 +5007,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
     ) {
       return false;
     }
-    const { sim: rootSim } = runDeadEdgeCleanSim(
-      scope,
-      graph,
-      propagatedToNode,
-      rootExcluded,
-      forcedDropped,
-      excludedCondEdges,
-      false,
-      {
-        sharedRoots: new Set(),
-        keepFrom: from,
-        onlyRoots: roots,
-        keepFromExtraContexts,
-      },
-    );
+    const rootSim = runOnlyRootsSim(roots);
     const live = keepsToLive(
       rootSim.simEntries.get(from),
       condToCheck,
@@ -4864,7 +5315,329 @@ function isPreservedEdgeAcyclicallyAbsorbed(
         );
 
         if (keepsToLive(noCycleSim.simEntries.get(from), cond, avoidCycle)) {
-          return false;
+          // fallback for diamonds whose shared ancestor root feeds both
+          // `stopNodes` and an absorbing arm inside `avoidCycle` (for example,
+          // an already-processed external root outside `scope` or a shared root
+          // whose sibling arm is hit directly by `blockedTargets`)
+          const isAbsorbedBySharedRoots = (): boolean => {
+            const candidateRootSets: ReadonlySet<Step<string>>[] = [];
+            const ambiguousRootSets: ReadonlySet<Step<string>>[] = [];
+            const addCandidateRoots = (
+              roots: ReadonlySet<Step<string>>,
+              ambiguous = false,
+            ) => {
+              if (roots.size === 0) return;
+              for (const r of roots) {
+                if (blockedTargets.has(r) || extraExcludedSteps?.has(r)) return;
+              }
+              if (
+                ambiguous &&
+                !ambiguousRootSets.some((existing) =>
+                  sameStepSet(existing, roots)
+                )
+              ) {
+                ambiguousRootSets.push(roots);
+              }
+              if (
+                candidateRootSets.some((existing) =>
+                  sameStepSet(existing, roots)
+                )
+              ) {
+                return;
+              }
+              candidateRootSets.push(roots);
+            };
+            for (const u of stopNodes) {
+              if (
+                u === from ||
+                blockedTargets.has(u) ||
+                extraExcludedSteps?.has(u)
+              ) {
+                continue;
+              }
+              const uEntry = graph.get(u);
+              if (!uEntry) continue;
+              if (uEntry.directContexts) {
+                for (const dc of uEntry.directContexts) {
+                  addCandidateRoots(dc.roots, Boolean(dc.ambiguous));
+                }
+              }
+              if (uEntry.propagatedDirect) {
+                for (const dc of uEntry.propagatedDirect) {
+                  addCandidateRoots(dc.roots, Boolean(dc.ambiguous));
+                }
+              }
+            }
+            if (candidateRootSets.length === 0) return false;
+
+            // keep nodes that can reach `sender` (avoiding blockedTargets and
+            // `from`) un-excluded in `simKeepInjectors` and un-restricted in
+            // `absorberArmSteps` so a Phase-2 injector carrying a weak
+            // absorbing arm is not silenced
+            const reachesSenderAvoid = new Set<Step<string>>(blockedTargets);
+            reachesSenderAvoid.add(from);
+            if (extraExcludedSteps) {
+              for (const s of extraExcludedSteps) reachesSenderAvoid.add(s);
+            }
+            const reachesSender = reachableAvoiding(
+              sender,
+              reachesSenderAvoid,
+              revAdj,
+            );
+            const testExcluded = new Set<Step<string>>([from]);
+            if (extraExcludedSteps) {
+              for (const s of extraExcludedSteps) testExcluded.add(s);
+            }
+            for (const w of blockedTargets) testExcluded.add(w);
+            for (const w of avoidCycle) {
+              if (reachesFromAvoidingSender.has(w) && !reachesSender.has(w)) {
+                testExcluded.add(w);
+              }
+            }
+            const rootsKillTo = (
+              blockedRootSets: readonly ReadonlySet<Step<string>>[],
+            ): boolean => {
+              // check with all of `avoidCycle` excluded so no cycle member in
+              // `avoidCycle \ reachesFromAvoidingSender` can absorb a remaining
+              // root's `from -> to`
+              const { sim: simAllAvoid } = runDeadEdgeCleanSim(
+                scope,
+                graph,
+                propagatedToNode,
+                avoidCycle,
+                forcedDropped,
+                excludedCondEdges,
+                false,
+                {
+                  sharedRoots: new Set(),
+                  blockedRootSets,
+                  keepFrom: from,
+                  skipFromDirectToExprs: verifiedExternalToExprs,
+                },
+              );
+              if (simAllAvoid.liveSourcesOf(from).has(to)) return false;
+
+              // also check with `avoidCycle \ reachesFromAvoidingSender` kept
+              // active and step sources preserved, so an independent injector
+              // above `sender` is still detected without being absorbed by
+              // cycle members
+              const { sim: simKeepInjectors } = runDeadEdgeCleanSim(
+                scope,
+                graph,
+                propagatedToNode,
+                testExcluded,
+                forcedDropped,
+                excludedCondEdges,
+                true,
+                {
+                  sharedRoots: new Set(),
+                  blockedRootSets,
+                  keepFrom: from,
+                  skipFromDirectToExprs: verifiedExternalToExprs,
+                  preserveSeedStepSources: true,
+                },
+              );
+              return !simKeepInjectors.liveSourcesOf(from).has(to);
+            };
+            const rootsFireToWithoutAbsorbers = (
+              roots: ReadonlySet<Step<string>>,
+            ): boolean => {
+              const { sim: rawRootSim } = runDeadEdgeCleanSim(
+                scope,
+                graph,
+                propagatedToNode,
+                testExcluded,
+                forcedDropped,
+                excludedCondEdges,
+                false,
+                {
+                  sharedRoots: new Set(),
+                  keepFrom: from,
+                  onlyRoots: roots,
+                  keepFromExtraContexts,
+                },
+              );
+              return rawRootSim.liveSourcesOf(from).has(to);
+            };
+
+            const fullyAbsorbing: ReadonlySet<Step<string>>[] = [];
+            const selfAbsorbingSplit: ReadonlySet<Step<string>>[] = [];
+            const unsafe: ReadonlySet<Step<string>>[] = [];
+            for (const roots of candidateRootSets) {
+              if (ambiguousRootSets.some((a) => sameStepSet(a, roots))) {
+                unsafe.push(roots);
+                continue;
+              }
+              const rootSim = runOnlyRootsSim(roots);
+              if (
+                !keepsToLive(rootSim.simEntries.get(from), cond, rootExcluded)
+              ) {
+                fullyAbsorbing.push(roots);
+              } else if (!rootSim.liveSourcesOf(from).has(to)) {
+                if (rootsFireToWithoutAbsorbers(roots)) {
+                  selfAbsorbingSplit.push(roots);
+                }
+              } else {
+                unsafe.push(roots);
+              }
+            }
+
+            // never allow a safe root set whose roots overlap an unsafe root
+            // set to silence that unsafe root set, nor a disjunctive multi-root
+            // superset containing a non-safe strict subset from
+            // `candidateRootSets`
+            const unsafeRoots = new Set<Step<string>>();
+            for (const uRoots of unsafe) {
+              for (const r of uRoots) unsafeRoots.add(r);
+            }
+            const hasUnsafeOverlap = (
+              roots: ReadonlySet<Step<string>>,
+            ): boolean => {
+              for (const r of roots) {
+                if (unsafeRoots.has(r)) return true;
+              }
+              return false;
+            };
+            const safeSets = [...fullyAbsorbing, ...selfAbsorbingSplit];
+            const hasNonSafeStrictSubset = (
+              roots: ReadonlySet<Step<string>>,
+            ): boolean => {
+              if (roots.size <= 1) return false;
+              for (const sub of candidateRootSets) {
+                if (
+                  sub.size < roots.size &&
+                  isStepSetSubset(sub, roots) &&
+                  !safeSets.some((s) => sameStepSet(s, sub))
+                ) {
+                  return true;
+                }
+              }
+              return false;
+            };
+            const unionOf = (
+              sets: readonly ReadonlySet<Step<string>>[],
+            ): Set<Step<string>> => {
+              const out = new Set<Step<string>>();
+              for (const s of sets) {
+                for (const r of s) out.add(r);
+              }
+              return out;
+            };
+
+            const cleanFull = fullyAbsorbing.filter(
+              (r) => !hasUnsafeOverlap(r) && !hasNonSafeStrictSubset(r),
+            );
+            if (cleanFull.length > 0 && rootsKillTo(cleanFull)) {
+              return true;
+            }
+
+            const cleanSplit = selfAbsorbingSplit.filter(
+              (r) => !hasUnsafeOverlap(r) && !hasNonSafeStrictSubset(r),
+            );
+            if (cleanSplit.length > 0) {
+              const accountedSets = [...cleanFull, ...cleanSplit];
+              // restrict `avoidCycle ∩ reachesFromAvoidingSender` strictly to
+              // the kept `cleanSplit` root(s) so neither unrelated external
+              // absorbers nor in-scope nodes feeding an absorbing arm can hide
+              // an unabsorbed injector borrowing a `cleanSplit` edge, while
+              // leaving borrowing injectors on `stopNodes` un-blocked
+              const absorberArmSteps = new Set<Step<string>>();
+              for (const w of avoidCycle) {
+                if (
+                  w !== from &&
+                  w !== sender &&
+                  !blockedTargets.has(w) &&
+                  reachesFromAvoidingSender.has(w) &&
+                  !reachesSender.has(w)
+                ) {
+                  absorberArmSteps.add(w);
+                }
+              }
+              const remExcludedNoSpoiler = new Set<Step<string>>(rootExcluded);
+              for (const w of avoidCycle) {
+                if (
+                  !reachesFromAvoidingSender.has(w) || reachesSender.has(w)
+                ) {
+                  remExcludedNoSpoiler.add(w);
+                }
+              }
+              const remainingSplitAbsorbs = (
+                blockedSets: readonly ReadonlySet<Step<string>>[],
+                keptAbsorberRoots: ReadonlySet<Step<string>>,
+              ): boolean => {
+                for (const excl of [rootExcluded, remExcludedNoSpoiler]) {
+                  const { sim: remSim } = runDeadEdgeCleanSim(
+                    scope,
+                    graph,
+                    propagatedToNode,
+                    excl,
+                    forcedDropped,
+                    excludedCondEdges,
+                    false,
+                    {
+                      sharedRoots: new Set(),
+                      blockedRootSets: blockedSets,
+                      restrictSteps: absorberArmSteps,
+                      restrictStepsOnlyRoots: keptAbsorberRoots,
+                      keepFrom: from,
+                      skipFromDirectToExprs: verifiedExternalToExprs,
+                    },
+                  );
+                  if (remSim.liveSourcesOf(from).has(to)) return false;
+                }
+                return true;
+              };
+              const otherAccountedFor = (
+                keep: ReadonlySet<Step<string>>,
+              ): ReadonlySet<Step<string>>[] =>
+                accountedSets.filter((s) => !isStepSetSubset(s, keep));
+
+              if (
+                cleanFull.length > 0 &&
+                rootsKillTo(accountedSets) &&
+                !runOnlyRootsSim(unionOf(cleanSplit)).liveSourcesOf(from).has(
+                  to,
+                ) &&
+                remainingSplitAbsorbs(cleanFull, unionOf(cleanSplit)) &&
+                cleanSplit.every((s) =>
+                  remainingSplitAbsorbs(otherAccountedFor(s), s)
+                )
+              ) {
+                return true;
+              }
+              if (
+                cleanFull.length === 0 &&
+                cleanSplit.length >= 2 &&
+                rootsKillTo(accountedSets) &&
+                !testExternalRootSet(unionOf(cleanSplit), cond) &&
+                cleanSplit.every((s) =>
+                  remainingSplitAbsorbs(otherAccountedFor(s), s)
+                )
+              ) {
+                return true;
+              }
+            }
+
+            // conjunctive multi-root necessity: every root set in `necessary`
+            // individually kills `from -> to` when removed, so all of them must
+            // execute whenever `from -> to` fires
+            const necessary = candidateRootSets.filter(
+              (r) =>
+                !hasUnsafeOverlap(r) &&
+                !hasNonSafeStrictSubset(r) &&
+                rootsKillTo([r]),
+            );
+            if (
+              necessary.length >= 2 &&
+              !testExternalRootSet(unionOf(necessary), cond)
+            ) {
+              return true;
+            }
+            return false;
+          };
+          if (!isAbsorbedBySharedRoots()) {
+            return false;
+          }
         }
       }
     }
@@ -4898,11 +5671,20 @@ function findMatchingCombination(
 
 interface DirectSeedConfig {
   sharedRoots: ReadonlySet<Step<string>>;
+  /** Multi-root sets to block via subset match (`blocked ⊆ dc.roots`) without silencing sibling sets sharing one root. */
+  blockedRootSets?: readonly ReadonlySet<Step<string>>[];
+  /** Steps whose seeding, incoming edges, and Phase-2 widening are restricted to `restrictStepsOnlyRoots`. */
+  restrictSteps?: ReadonlySet<Step<string>>;
+  restrictStepsOnlyRoots?: ReadonlySet<Step<string>>;
   keepFrom: Step<string>;
   /** Restricts seeded direct contexts and dependsOn edges to non-empty subsets of these roots. */
   onlyRoots?: ReadonlySet<Step<string>>;
   /** Additional non-cycle direct contexts retained on `keepFrom`. */
   keepFromExtraContexts?: readonly ConditionLike[];
+  /** Verified external `to`-branch expressions to omit when seeding `keepFrom`. */
+  skipFromDirectToExprs?: ReadonlySet<string>;
+  /** Preserves every step-source branch seeded in `directSeed` against later absorption. */
+  preserveSeedStepSources?: boolean;
 }
 
 function runDeadEdgeCleanSim(
@@ -6676,6 +7458,10 @@ interface DependsOnSim {
     step: Step<string>,
   ) => { source: StepSource; depContext: Condition }[];
   liveSourcesOf: (step: Step<string>) => Set<Step<string>>;
+  isRestrictedTransferBlocked: (
+    target: Step<string>,
+    sender?: Step<string>,
+  ) => boolean;
   applyBranch: (
     target: Step<string>,
     cond: Condition,
@@ -6773,8 +7559,13 @@ function runFullSccRounds(
         changed = true;
       }
     }
-    for (const { target, cond, ref } of toApply) {
-      if (ref && ref.dependencies.length > 0 && !excludedSteps?.has(target)) {
+    for (const { sender, target, cond, ref } of toApply) {
+      if (
+        ref &&
+        ref.dependencies.length > 0 &&
+        !excludedSteps?.has(target) &&
+        !sim.isRestrictedTransferBlocked(target, sender)
+      ) {
         const refDepCtx = combineAndConditions(
           propagatableCondition(cond),
           propagatableConfigIf(target),
@@ -6861,6 +7652,7 @@ function registerSimDepTree(
       }
       if (isDeadStepRef(item, forcedDropped)) return [];
       const target = item.step;
+      if (sim.isRestrictedTransferBlocked(target, parent)) return [];
       if (scope.has(target)) {
         if (sim.addSimEdge(parent, target, nextRel)) changed = true;
         if (
@@ -6898,6 +7690,7 @@ function registerSimDepTree(
       return contributed;
     }
     if (forcedDropped?.has(item) || isDeadCondition(item.config.if)) return [];
+    if (sim.isRestrictedTransferBlocked(item, parent)) return [];
     if (scope.has(item)) {
       if (sim.addSimEdge(parent, item, relCond)) changed = true;
       if (
@@ -6968,10 +7761,43 @@ function createDependsOnSim(
     Map<string, PreservedContextEntry>
   >();
 
+  const directSeedRootsAllowed = (
+    roots: ReadonlySet<Step<string>>,
+    cfg: DirectSeedConfig,
+    targetStep?: Step<string>,
+  ): boolean => {
+    if (cfg.onlyRoots) {
+      if (roots.size === 0) return false;
+      for (const r of roots) {
+        if (!cfg.onlyRoots.has(r)) return false;
+      }
+      return true;
+    }
+    if (
+      targetStep &&
+      cfg.restrictSteps?.has(targetStep) &&
+      cfg.restrictStepsOnlyRoots
+    ) {
+      if (roots.size === 0) return false;
+      for (const r of roots) {
+        if (!cfg.restrictStepsOnlyRoots.has(r)) return false;
+      }
+      return true;
+    }
+    for (const r of roots) {
+      if (cfg.sharedRoots.has(r)) return false;
+    }
+    if (cfg.blockedRootSets) {
+      for (const blocked of cfg.blockedRootSets) {
+        if (blocked.size > 0 && isStepSetSubset(blocked, roots)) return false;
+      }
+    }
+    return true;
+  };
+
   const filterDepEdges = (
     entry: GraphEntry,
-    sharedRoots: ReadonlySet<Step<string>>,
-    onlyRoots?: ReadonlySet<Step<string>>,
+    cfg: DirectSeedConfig,
   ): {
     deps: Set<Step<string>>;
     depEdgeConditions: Map<Step<string>, ConditionLike[] | null>;
@@ -6981,19 +7807,9 @@ function createDependsOnSim(
     for (const dep of entry.deps) {
       const rootEntries = entry.depEdgeEntries?.get(dep);
       if (rootEntries && rootEntries.length > 0) {
-        const kept = rootEntries.filter((re) => {
-          if (onlyRoots) {
-            if (re.roots.size === 0) return false;
-            for (const r of re.roots) {
-              if (!onlyRoots.has(r)) return false;
-            }
-            return true;
-          }
-          for (const r of re.roots) {
-            if (sharedRoots.has(r)) return false;
-          }
-          return true;
-        });
+        const kept = rootEntries.filter((re) =>
+          directSeedRootsAllowed(re.roots, cfg, dep)
+        );
         if (kept.length === 0) continue;
         deps.add(dep);
         if (kept.some((re) => re.conds === null)) {
@@ -7021,7 +7837,7 @@ function createDependsOnSim(
         }
         continue;
       }
-      if (onlyRoots) continue;
+      if (cfg.onlyRoots || cfg.restrictSteps?.has(dep)) continue;
       deps.add(dep);
       const conds = entry.depEdgeConditions.get(dep);
       if (conds !== undefined) {
@@ -7031,21 +7847,19 @@ function createDependsOnSim(
     return { deps, depEdgeConditions };
   };
 
+  const directSeedPhase1Uncond = new Set<Step<string>>();
+  const directSeedPhase1Contexts = new Map<Step<string>, ConditionLike[]>();
+  const seedPreservedStepBranches: {
+    step: Step<string>;
+    cond: Condition;
+  }[] = [];
+
   if (directSeed) {
     const onlyRoots = directSeed.onlyRoots;
-    const rootsAllowed = (roots: ReadonlySet<Step<string>>): boolean => {
-      if (onlyRoots) {
-        if (roots.size === 0) return false;
-        for (const r of roots) {
-          if (!onlyRoots.has(r)) return false;
-        }
-        return true;
-      }
-      for (const r of roots) {
-        if (directSeed.sharedRoots.has(r)) return false;
-      }
-      return true;
-    };
+    const rootsAllowed = (
+      roots: ReadonlySet<Step<string>>,
+      targetStep?: Step<string>,
+    ): boolean => directSeedRootsAllowed(roots, directSeed, targetStep);
     const addSeedContext = (
       step: Step<string>,
       cond: ConditionLike | undefined,
@@ -7068,7 +7882,7 @@ function createDependsOnSim(
       let simEntry = simEntries.get(step);
       if (!simEntry) {
         const { deps, depEdgeConditions } = base
-          ? filterDepEdges(base, directSeed.sharedRoots, onlyRoots)
+          ? filterDepEdges(base, directSeed)
           : {
             deps: new Set<Step<string>>(),
             depEdgeConditions: new Map<Step<string>, ConditionLike[] | null>(),
@@ -7080,6 +7894,15 @@ function createDependsOnSim(
           contexts: [],
         };
         simEntries.set(step, simEntry);
+      }
+      if (directSeed.preserveSeedStepSources && branchesToApply) {
+        for (const b of branchesToApply) {
+          for (const sub of splitPropagatedOrBranches(b)) {
+            if (hasLiveStepSource(sub, forcedDropped)) {
+              seedPreservedStepBranches.push({ step, cond: sub });
+            }
+          }
+        }
       }
       if (simEntry.hasUnconditionalContext) return true;
       if (cond == null) {
@@ -7104,7 +7927,19 @@ function createDependsOnSim(
       if (keepEntry?.directContexts) {
         for (const dc of keepEntry.directContexts) {
           if (rootsAllowed(dc.roots)) {
-            addSeedContext(directSeed.keepFrom, dc.cond);
+            if (directSeed.skipFromDirectToExprs && dc.cond != null) {
+              for (
+                const branch of splitPropagatedOrBranches(toCondition(dc.cond))
+              ) {
+                if (
+                  !directSeed.skipFromDirectToExprs.has(branch.toExpression())
+                ) {
+                  addSeedContext(directSeed.keepFrom, branch);
+                }
+              }
+            } else {
+              addSeedContext(directSeed.keepFrom, dc.cond);
+            }
           }
         }
       }
@@ -7141,9 +7976,21 @@ function createDependsOnSim(
       const entry = graph.get(step);
       if (!entry?.directContexts) continue;
       for (const dc of entry.directContexts) {
-        if (!rootsAllowed(dc.roots)) continue;
+        if (!rootsAllowed(dc.roots, step)) continue;
         if (addSeedContext(step, dc.cond)) {
           enqueueDelivery(step, dc.roots);
+        }
+      }
+    }
+    if (directSeed.preserveSeedStepSources) {
+      // snapshot each step's own directContexts before deliveryQueue replays
+      // in-scope dependsOn deliveries so cycle-member deliveries cannot absorb
+      // preserved step-source branches
+      for (const [step, entry] of simEntries) {
+        if (entry.hasUnconditionalContext) {
+          directSeedPhase1Uncond.add(step);
+        } else {
+          directSeedPhase1Contexts.set(step, [...entry.contexts]);
         }
       }
     }
@@ -7157,7 +8004,7 @@ function createDependsOnSim(
         if (!scope.has(dep)) continue;
         if (dep !== directSeed.keepFrom && excludedSteps?.has(dep)) continue;
         for (const dc of deliveries) {
-          if (!rootsAllowed(dc.roots)) continue;
+          if (!rootsAllowed(dc.roots, dep)) continue;
           if (
             !sameStepSet(ownerRoots, dc.roots) &&
             !(isSelfRoot && dc.roots.has(owner))
@@ -7182,8 +8029,15 @@ function createDependsOnSim(
       if (!propDcs) continue;
       const isGlobalUncond = Boolean(stepEntry?.hasUnconditionalContext);
       for (const dc of propDcs) {
-        if (dc.unwidened && !onlyRoots) continue;
-        if (!rootsAllowed(dc.roots)) continue;
+        if (
+          dc.unwidened &&
+          !onlyRoots &&
+          !(directSeed.restrictSteps?.has(step) &&
+            directSeed.restrictStepsOnlyRoots)
+        ) {
+          continue;
+        }
+        if (!rootsAllowed(dc.roots, step)) continue;
         if (dc.cond == null) {
           addSeedContext(step, undefined);
           allPropagated.delete(step);
@@ -7236,11 +8090,7 @@ function createDependsOnSim(
     if (!entry) {
       const base = directSeed ? graph.get(step) : undefined;
       if (base && directSeed) {
-        const { deps, depEdgeConditions } = filterDepEdges(
-          base,
-          directSeed.sharedRoots,
-          directSeed.onlyRoots,
-        );
+        const { deps, depEdgeConditions } = filterDepEdges(base, directSeed);
         entry = {
           deps,
           depEdgeConditions,
@@ -7313,7 +8163,13 @@ function createDependsOnSim(
       }
     }
     const preserved = preservedStepContexts.get(step);
-    if (preserved && !entry.hasUnconditionalContext) {
+    const bypassUncondPreserved = Boolean(
+      directSeed?.preserveSeedStepSources &&
+        !directSeedPhase1Uncond.has(step),
+    );
+    if (
+      preserved && (!entry.hasUnconditionalContext || bypassUncondPreserved)
+    ) {
       const baseCtxs = phase1Contexts.get(step);
       const excludedForStep = excludedPreserved?.get(step);
       for (const { cond } of preserved.values()) {
@@ -7357,12 +8213,25 @@ function createDependsOnSim(
     return result;
   };
 
+  const isRestrictedTransferBlocked = (
+    target: Step<string>,
+    sender?: Step<string>,
+  ): boolean =>
+    Boolean(
+      directSeed?.restrictSteps?.has(target) &&
+        directSeed.restrictStepsOnlyRoots &&
+        sender != null &&
+        !directSeed.restrictSteps.has(sender) &&
+        !directSeed.restrictStepsOnlyRoots.has(sender),
+    );
+
   const addSimEdge = (
     owner: Step<string>,
     dep: Step<string>,
     relativeCond?: ConditionLike,
   ): boolean => {
     if (!scope.has(owner) || !scope.has(dep)) return false;
+    if (isRestrictedTransferBlocked(dep, owner)) return false;
     const entry = ensureSimEntry(owner);
     addPin(activatedRefDeps, { from: owner, to: dep });
     const hadDep = entry.deps.has(dep);
@@ -7415,8 +8284,29 @@ function createDependsOnSim(
     edgeCond?: ConditionLike,
   ): boolean => {
     if (!scope.has(target) || isDeadCondition(cond)) return false;
+    if (isRestrictedTransferBlocked(target, sender)) return false;
     const entry = ensureSimEntry(target);
-    if (entry.hasUnconditionalContext) return false;
+    if (entry.hasUnconditionalContext) {
+      if (
+        directSeed?.preserveSeedStepSources &&
+        !directSeedPhase1Uncond.has(target)
+      ) {
+        for (const branch of splitPropagatedOrBranches(cond)) {
+          if (!hasLiveStepSource(branch, forcedDropped)) continue;
+          if (preventCycleContextAbsorption) {
+            recordPreservedContext(
+              target,
+              branch,
+              sender,
+              resolveBranchSenderNeed(branch, senderNeed, edgeCond),
+            );
+          } else {
+            seedPreservedStepBranches.push({ step: target, cond: branch });
+          }
+        }
+      }
+      return false;
+    }
 
     let seen = seenBranches.get(target);
     if (!seen) {
@@ -7441,6 +8331,12 @@ function createDependsOnSim(
             sender,
             resolveBranchSenderNeed(next, senderNeed, edgeCond),
           );
+        } else if (
+          directSeed?.preserveSeedStepSources &&
+          !preventCycleContextAbsorption &&
+          hasLiveStepSource(next, forcedDropped)
+        ) {
+          seedPreservedStepBranches.push({ step: target, cond: next });
         } else if (
           !directSeed &&
           !preventCycleContextAbsorption &&
@@ -7467,6 +8363,11 @@ function createDependsOnSim(
           resolveBranchSenderNeed(next, senderNeed, edgeCond),
         );
       } else if (
+        directSeed?.preserveSeedStepSources &&
+        hasLiveStepSource(next, forcedDropped)
+      ) {
+        seedPreservedStepBranches.push({ step: target, cond: next });
+      } else if (
         !directSeed &&
         sender &&
         sender !== target &&
@@ -7490,8 +8391,12 @@ function createDependsOnSim(
     return added;
   };
 
-  const applyUnconditional = (target: Step<string>): boolean => {
+  const applyUnconditional = (
+    target: Step<string>,
+    sender?: Step<string>,
+  ): boolean => {
     if (!scope.has(target)) return false;
+    if (isRestrictedTransferBlocked(target, sender)) return false;
     const entry = ensureSimEntry(target);
     if (entry.hasUnconditionalContext) return false;
     entry.hasUnconditionalContext = true;
@@ -7523,7 +8428,7 @@ function createDependsOnSim(
         const edgeConds = entry.depEdgeConditions.get(dep);
         if (edgeConds == null) {
           if (cfgIf == null) {
-            if (applyUnconditional(dep)) stepChanged = true;
+            if (applyUnconditional(dep, step)) stepChanged = true;
           } else {
             const cond = toCondition(cfgIf);
             if (applyBranch(dep, cond, step, cond)) stepChanged = true;
@@ -7653,28 +8558,39 @@ function createDependsOnSim(
       if (enabled) {
         preservedStepContexts.clear();
         phase1Contexts.clear();
-        for (const [step, entry] of simEntries) {
-          phase1Contexts.set(step, [...entry.contexts]);
-        }
-        // seed preserved contexts from Phase-1 conditional dependsOn edges
-        // (recorded during flattening or drained from external widening) so
-        // Phase-2 diamond widening checks them via causal-ancestor absorption
-        for (const [step, entry] of simEntries) {
-          if (entry.hasUnconditionalContext) continue;
-          const p1Deps = graph.get(step)?.phase1StepDepContexts;
-          if (!p1Deps) continue;
-          for (const p of p1Deps) {
-            if (excludedSteps?.has(p.sender)) continue;
-            if (isDeadCondition(p.sender.config.if)) continue;
-            if (!hasLiveStepSource(p.cond, forcedDropped)) continue;
-            recordPreservedContext(step, p.cond, p.sender, p.senderNeed);
+        if (directSeed?.preserveSeedStepSources) {
+          for (const [step, ctxs] of directSeedPhase1Contexts) {
+            phase1Contexts.set(step, [...ctxs]);
           }
-        }
-        for (const p of drainedPreserved) {
-          if (excludedSteps?.has(p.sender)) continue;
-          const targetEntry = simEntries.get(p.target);
-          if (!targetEntry || targetEntry.hasUnconditionalContext) continue;
-          recordPreservedContext(p.target, p.cond, p.sender, p.senderNeed);
+          for (const { step, cond } of seedPreservedStepBranches) {
+            if (!directSeedPhase1Uncond.has(step)) {
+              recordPreservedContext(step, cond);
+            }
+          }
+        } else {
+          for (const [step, entry] of simEntries) {
+            phase1Contexts.set(step, [...entry.contexts]);
+          }
+          // seed preserved contexts from Phase-1 conditional dependsOn edges
+          // (recorded during flattening or drained from external widening) so
+          // Phase-2 diamond widening checks them via causal-ancestor absorption
+          for (const [step, entry] of simEntries) {
+            if (entry.hasUnconditionalContext) continue;
+            const p1Deps = graph.get(step)?.phase1StepDepContexts;
+            if (!p1Deps) continue;
+            for (const p of p1Deps) {
+              if (excludedSteps?.has(p.sender)) continue;
+              if (isDeadCondition(p.sender.config.if)) continue;
+              if (!hasLiveStepSource(p.cond, forcedDropped)) continue;
+              recordPreservedContext(step, p.cond, p.sender, p.senderNeed);
+            }
+          }
+          for (const p of drainedPreserved) {
+            if (excludedSteps?.has(p.sender)) continue;
+            const targetEntry = simEntries.get(p.target);
+            if (!targetEntry || targetEntry.hasUnconditionalContext) continue;
+            recordPreservedContext(p.target, p.cond, p.sender, p.senderNeed);
+          }
         }
       }
     },
@@ -7685,6 +8601,7 @@ function createDependsOnSim(
       excludedPreserved?.get(step)?.has(target) ?? false,
     liveStepSourcesWithContext,
     liveSourcesOf,
+    isRestrictedTransferBlocked,
     applyBranch,
     addSimEdge,
     drainDependsOn,
@@ -7745,10 +8662,14 @@ function cloneGraph(
       for (const [dep, list] of entry.initialDepDeliveries) {
         initialDepDeliveries.set(
           dep,
-          list.map((dc) => ({
-            cond: dc.cond,
-            roots: new Set(dc.roots),
-          })),
+          list.map((dc) => {
+            const cloned: DirectContext = {
+              cond: dc.cond,
+              roots: new Set(dc.roots),
+            };
+            if (dc.ambiguous) cloned.ambiguous = true;
+            return cloned;
+          }),
         );
       }
     }
@@ -7761,17 +8682,25 @@ function cloneGraph(
       contexts: [...entry.contexts],
       hasUnconditionalContext: entry.hasUnconditionalContext,
       directContexts: entry.directContexts
-        ? entry.directContexts.map((dc) => ({
-          cond: dc.cond,
-          roots: new Set(dc.roots),
-        }))
+        ? entry.directContexts.map((dc) => {
+          const cloned: DirectContext = {
+            cond: dc.cond,
+            roots: new Set(dc.roots),
+          };
+          if (dc.ambiguous) cloned.ambiguous = true;
+          return cloned;
+        })
         : undefined,
       propagatedDirect: entry.propagatedDirect
-        ? entry.propagatedDirect.map((dc) =>
-          dc.unwidened
-            ? { cond: dc.cond, roots: new Set(dc.roots), unwidened: true }
-            : { cond: dc.cond, roots: new Set(dc.roots) }
-        )
+        ? entry.propagatedDirect.map((dc) => {
+          const cloned: DirectContext = {
+            cond: dc.cond,
+            roots: new Set(dc.roots),
+          };
+          if (dc.unwidened) cloned.unwidened = true;
+          if (dc.ambiguous) cloned.ambiguous = true;
+          return cloned;
+        })
         : undefined,
       phase1StepDepContexts: entry.phase1StepDepContexts
         ? entry.phase1StepDepContexts.map((p) => ({ ...p }))
