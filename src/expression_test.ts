@@ -18,6 +18,7 @@ import {
   join,
   literal,
   mergeDuplicateSources,
+  mergeMatchingDisjunctiveChildSources,
   RawCondition,
   sourcesFrom,
   toJSON,
@@ -2416,4 +2417,30 @@ Deno.test("deduplicatedLogical drops narrower restored status-check compounds an
     .and(typedKeep.or(failure).or(dropped));
   assertEquals(mergedAnd.sources.has(sKeep), true);
   assertEquals(mergedAnd.sources.has(sDrop), false);
+});
+
+Deno.test("mergeMatchingDisjunctiveChildSources indexes multi-donor arrays in a single pass regardless of order", () => {
+  const sChk: ExpressionSource = { id: "chk" };
+  const sWrap: ExpressionSource = { id: "wrap" };
+  const x = expr("matrix.x").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const untypedChk = expr("steps.chk.outputs.ok").equals("true");
+  const typedChk = new ExpressionValue("steps.chk.outputs.ok", sChk).equals(
+    "true",
+  );
+  const rawOr = new RawCondition(untypedChk.or(p).toExpression(), new Set());
+  const wrappedOr = untypedChk.or(p)[internal.withSources](new Set([sWrap]));
+  const target = x.and(rawOr.or(w));
+
+  for (
+    const donors of [
+      [typedChk, wrappedOr],
+      [wrappedOr, typedChk],
+    ]
+  ) {
+    const merged = mergeMatchingDisjunctiveChildSources(target, donors);
+    assertEquals(merged.sources.has(sChk), true);
+    assertEquals(merged.sources.has(sWrap), true);
+  }
 });

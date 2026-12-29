@@ -1161,7 +1161,7 @@ export function mergeDuplicateSources(
  */
 export function mergeMatchingAndChildSources(
   target: Condition,
-  donor: Condition,
+  donor: Condition | readonly Condition[],
 ): Condition {
   return mergeMatchingChildSources(target, donor, "&&");
 }
@@ -1175,13 +1175,16 @@ export function mergeMatchingAndChildSources(
  */
 export function mergeMatchingDisjunctiveChildSources(
   target: Condition,
-  donor: Condition,
+  donor: Condition | readonly Condition[],
 ): Condition {
   const donorByExpr = new Map<string, Condition>();
-  for (const dc of donor[internal.flattenAnd]()) {
-    const expr = dc.toExpression();
-    const prev = donorByExpr.get(expr);
-    donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
+  const donorList = donor instanceof Condition ? [donor] : donor;
+  for (const item of donorList) {
+    for (const dc of item[internal.flattenAnd]()) {
+      const expr = dc.toExpression();
+      const prev = donorByExpr.get(expr);
+      donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
+    }
   }
   const mergeNode = (node: Condition): Condition => {
     const exact = donorByExpr.get(node.toExpression());
@@ -1212,17 +1215,20 @@ export function mergeMatchingDisjunctiveChildSources(
 
 function mergeMatchingChildSources(
   target: Condition,
-  donor: Condition,
+  donor: Condition | readonly Condition[],
   op: "&&" | "||",
 ): Condition {
-  const donorChildren = op === "&&"
-    ? donor[internal.flattenAnd]()
-    : donor[internal.flattenOr]();
+  const donorList = donor instanceof Condition ? [donor] : donor;
   const donorByExpr = new Map<string, Condition>();
-  for (const dc of donorChildren) {
-    const expr = dc.toExpression();
-    const prev = donorByExpr.get(expr);
-    donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
+  for (const item of donorList) {
+    const donorChildren = op === "&&"
+      ? item[internal.flattenAnd]()
+      : item[internal.flattenOr]();
+    for (const dc of donorChildren) {
+      const expr = dc.toExpression();
+      const prev = donorByExpr.get(expr);
+      donorByExpr.set(expr, prev ? mergeDuplicateSources(prev, dc) : dc);
+    }
   }
   const targetChildren = op === "&&"
     ? target[internal.flattenAnd]()
