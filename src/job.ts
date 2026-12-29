@@ -5,6 +5,7 @@ import {
   containsStatusCheck,
   type ExpressionSource,
   ExpressionValue,
+  hasAnyWrapperOnlySources,
   hasWrapperOnlySources,
   isAlwaysFalse,
   isAlwaysTrue,
@@ -6472,10 +6473,14 @@ function collectAbsorptionNonStatus(
         diffTerm = term;
       }
     }
-    if (diffTerm === undefined) return;
+    if (diffTerm === undefined || hasAnyWrapperOnlySources(diffTerm)) return;
     let compExpr: string | undefined;
     for (const [expr, term] of large) {
-      if (!small.has(expr) && areComplements(diffTerm, term)) {
+      if (
+        !small.has(expr) &&
+        !hasAnyWrapperOnlySources(term) &&
+        areComplements(diffTerm, term)
+      ) {
         compExpr = expr;
         break;
       }
@@ -6722,16 +6727,31 @@ function coversCondition(
       }
     }
     const isSubsumedByNonStatus = (cond: Condition): boolean => {
+      if (hasWrapperOnlySources(cond, "&&")) return false;
       const budget = { remaining: MAX_OR_COVER_STEPS };
       const check = (children: readonly Condition[]): boolean => {
         const terms = new Set(children.map((c) => c.toExpression()));
-        if (nonStatusTerms.some((uTerms) => isSubsetOf(uTerms, terms))) {
+        if (
+          nonStatusTerms.some(
+            (uTerms) =>
+              isSubsetOf(uTerms, terms) &&
+              !children.some(
+                (c) =>
+                  !uTerms.has(c.toExpression()) && hasAnyWrapperOnlySources(c),
+              ),
+          )
+        ) {
           return true;
         }
         for (const idx of orderedDisjunctIndices(children, nonStatusAtomSet)) {
+          const disjunct = children[idx];
+          const disjunctBranches = disjunct[internal.flattenOr]();
+          if (hasWrapperOnlySources(disjunct, "||")) continue;
+          if (disjunctBranches.some((o) => hasWrapperOnlySources(o, "&&"))) {
+            continue;
+          }
           if (budget.remaining <= 0) break;
           budget.remaining--;
-          const disjunctBranches = children[idx][internal.flattenOr]();
           const rest = children.filter((_, k) => k !== idx);
           let allSubCovered = true;
           for (const sub of disjunctBranches) {
@@ -10356,10 +10376,13 @@ function tryComplementMerge(
 
   if (commonCount === 0) return "tautology";
 
-  // wrapper-only sources cannot be attributed between the cancelled complement
-  // and the surviving common terms, so skip merging to avoid losing or leaking them
+  // wrapper-only sources on the outer conjunction or on the cancelled
+  // complementary terms cannot be attributed safely, so skip merging
   if (
-    hasWrapperOnlySources(a, "&&") || hasWrapperOnlySources(b, "&&")
+    hasWrapperOnlySources(a, "&&") ||
+    hasWrapperOnlySources(b, "&&") ||
+    hasAnyWrapperOnlySources(aOnly[0]) ||
+    hasAnyWrapperOnlySources(bOnly[0])
   ) {
     return undefined;
   }
@@ -10449,6 +10472,14 @@ function runAbsorptionPass(
     terms,
   }));
 
+  const dropsNestedWrapper = (
+    donor: Condition,
+    coverTerms: ReadonlySet<string>,
+  ): boolean =>
+    donor[internal.flattenAnd]().some(
+      (c) => !coverTerms.has(c.toExpression()) && hasAnyWrapperOnlySources(c),
+    );
+
   const absorbed = new Set<number>();
   for (let i = 0; i < termSets.length; i++) {
     if (absorbed.has(i)) continue;
@@ -10465,9 +10496,42 @@ function runAbsorptionPass(
       if (
         termSets[i].terms.size < termSets[j].terms.size &&
         isSubsetOf(termSets[i].terms, termSets[j].terms) &&
-        !hasWrapperOnlySources(termSets[j].condition, "&&")
+        !hasWrapperOnlySources(termSets[j].condition, "&&") &&
+        !dropsNestedWrapper(termSets[j].condition, termSets[i].terms)
       ) {
         absorbed.add(j);
+      }
+    }
+  }
+  // keep a Phase A branch absorbed only while a surviving cover retains its
+  // nested wrapper-only children (transitive chains can absorb an intermediate
+  // cover before sources are merged)
+  let phaseAPruned = true;
+  while (phaseAPruned) {
+    phaseAPruned = false;
+    for (const j of absorbed) {
+      let hasSurvivingCover = false;
+      for (let i = 0; i < termSets.length; i++) {
+        if (i === j || absorbed.has(i)) continue;
+        if (
+          preserveStatusChecks &&
+          !containsStatusCheck(termSets[i].condition) &&
+          containsStatusCheck(termSets[j].condition)
+        ) {
+          continue;
+        }
+        if (
+          termSets[i].terms.size < termSets[j].terms.size &&
+          isSubsetOf(termSets[i].terms, termSets[j].terms) &&
+          !dropsNestedWrapper(termSets[j].condition, termSets[i].terms)
+        ) {
+          hasSurvivingCover = true;
+          break;
+        }
+      }
+      if (!hasSurvivingCover) {
+        absorbed.delete(j);
+        phaseAPruned = true;
       }
     }
   }
@@ -10635,12 +10699,13 @@ function runAbsorptionPass(
   let phaseCChanged = true;
   while (phaseCChanged) {
     phaseCChanged = false;
+    const newlyAbsorbed = new Set<number>();
     for (let i = 0; i < termSets.length; i++) {
-      if (absorbed.has(i)) continue;
+      if (absorbed.has(i) || newlyAbsorbed.has(i)) continue;
       const iCond = termSets[i].condition;
       const iHasStatusCheck = containsStatusCheck(iCond);
       for (let j = 0; j < termSets.length; j++) {
-        if (i === j || absorbed.has(j)) continue;
+        if (i === j || absorbed.has(j) || newlyAbsorbed.has(j)) continue;
         if (
           preserveStatusChecks &&
           !iHasStatusCheck &&
@@ -10648,16 +10713,56 @@ function runAbsorptionPass(
         ) {
           continue;
         }
-        if (hasWrapperOnlySources(termSets[j].condition, "&&")) continue;
+        if (
+          hasWrapperOnlySources(termSets[j].condition, "&&") ||
+          dropsNestedWrapper(termSets[j].condition, termSets[i].terms)
+        ) {
+          continue;
+        }
         if (
           disjunctiveImplies(iCond, termSets[j].terms, {
             remaining: MAX_OR_COVER_STEPS,
           })
         ) {
-          absorbed.add(j);
-          phaseCChanged = true;
+          newlyAbsorbed.add(j);
         }
       }
+    }
+    // prune transitive absorptions whose only wrapper-preserving cover was
+    // itself absorbed in the same sweep before committing into `absorbed`
+    let phaseCPruned = true;
+    while (phaseCPruned) {
+      phaseCPruned = false;
+      for (const j of newlyAbsorbed) {
+        let hasSurvivingCover = false;
+        for (let i = 0; i < termSets.length; i++) {
+          if (i === j || absorbed.has(i) || newlyAbsorbed.has(i)) continue;
+          if (
+            preserveStatusChecks &&
+            !containsStatusCheck(termSets[i].condition) &&
+            containsStatusCheck(termSets[j].condition)
+          ) {
+            continue;
+          }
+          if (
+            !dropsNestedWrapper(termSets[j].condition, termSets[i].terms) &&
+            disjunctiveImplies(termSets[i].condition, termSets[j].terms, {
+              remaining: MAX_OR_COVER_STEPS,
+            })
+          ) {
+            hasSurvivingCover = true;
+            break;
+          }
+        }
+        if (!hasSurvivingCover) {
+          newlyAbsorbed.delete(j);
+          phaseCPruned = true;
+        }
+      }
+    }
+    if (newlyAbsorbed.size > 0) {
+      for (const j of newlyAbsorbed) absorbed.add(j);
+      phaseCChanged = true;
     }
 
     const allGroups: {
@@ -10709,13 +10814,21 @@ function findOrCover(
   }
 
   const directCoverOf = (
+    children: readonly Condition[],
     terms: ReadonlySet<string>,
   ): { coverIndices: number[]; hasStatusCheck: boolean } => {
     const coverIndices: number[] = [];
     let hasStatusCheck = false;
     for (let i = 0; i < termSets.length; i++) {
       if (i === j || absorbed.has(i)) continue;
-      if (isSubsetOf(termSets[i].terms, terms)) {
+      if (
+        isSubsetOf(termSets[i].terms, terms) &&
+        !children.some(
+          (c) =>
+            !termSets[i].terms.has(c.toExpression()) &&
+            hasAnyWrapperOnlySources(c),
+        )
+      ) {
         coverIndices.push(i);
         if (containsStatusCheck(termSets[i].condition)) {
           hasStatusCheck = true;
@@ -10761,7 +10874,7 @@ function findOrCover(
           ...restChildren,
         ]);
         const nextTerms = new Set(nextChildren.map((c) => c.toExpression()));
-        const direct = directCoverOf(nextTerms);
+        const direct = directCoverOf(nextChildren, nextTerms);
         if (direct.coverIndices.length > 0) {
           cover.push({
             donors: nextChildren,
@@ -10948,7 +11061,12 @@ function extractCommonFactors(
         const tWrapper = wrapperSourcesOf(t, "&&");
         if (tChildren.every((c) => common.has(c.toExpression()))) {
           for (const s of tWrapper) commonWrapperSources.add(s);
-        } else if (tWrapper.size > 0) {
+        } else if (
+          tWrapper.size > 0 ||
+          tChildren.some(
+            (c) => !common.has(c.toExpression()) && hasAnyWrapperOnlySources(c),
+          )
+        ) {
           return undefined;
         }
       }
@@ -11057,6 +11175,15 @@ function extractCommonFactors(
         }
       }
     }
+  }
+
+  if (
+    (tautology.hit || isAlwaysTrue(orPart)) &&
+    remainders.some(hasAnyWrapperOnlySources)
+  ) {
+    // an unattributed wrapper source on a collapsed remainder may belong to an
+    // untyped expression surviving in `common`
+    return undefined;
   }
 
   // avoid synthesizing `always()` when a tautology among remainders collapsed

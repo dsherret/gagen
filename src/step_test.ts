@@ -17461,3 +17461,131 @@ Deno.test("simplifyFactoredGroups simplifies proper subsets sharing disjunctive 
     assertEquals(out.includes("steps.sfg8_cyc.outputs.v"), false);
   }
 });
+
+Deno.test("condition simplification preserves nested wrapper-only sources across absorption, complement merge, and factoring", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("2");
+  const d = expr("matrix.d").equals("4");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+
+  const chk = step({
+    id: "nws_chk",
+    name: "NWS_Chk",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const untypedChk = expr("steps.nws_chk.outputs.ok").equals("true");
+  const rawOrWithWrapper = new ExpressionValue(
+    b.or(untypedChk).toExpression(),
+    chk,
+  ).not();
+  const orWrapper = b.or(untypedChk).not().and(rawOrWithWrapper).not();
+  const andWithOrWrapper = orWrapper.and(untypedChk);
+  const notOrInner = b.or(untypedChk.and(d));
+  const notOrWrapper = notOrInner.not()[internal.withSources](new Set([chk]));
+  const untypedNot = untypedChk.and(d).not();
+  const wrappedNot = untypedNot.and(
+    new ExpressionValue(untypedChk.and(d).toExpression(), chk).not(),
+  );
+  const untypedOrD = b.or(untypedChk.and(d));
+  const orDWrapper = untypedOrD.not().and(
+    new ExpressionValue(untypedOrD.toExpression(), chk).not(),
+  ).not();
+  const t = step({ id: "nws_t", name: "NWS_T", run: "t" });
+
+  for (
+    const items of [
+      // 1. Phase A strict-subset absorption
+      [step.if(untypedChk)(t), step.if(andWithOrWrapper)(t)],
+      // 2. tryComplementMerge with nested || wrapper
+      [
+        step.if(andWithOrWrapper)(t),
+        step.if(untypedChk.and(b.or(untypedChk).not()))(t),
+      ],
+      // 3. tryComplementMerge with NotCondition wrapper over non-flattening disjunction
+      [
+        step.if(untypedChk.and(notOrWrapper))(t),
+        step.if(untypedChk.and(notOrInner))(t),
+      ],
+      // 4. Phase B findOrCover
+      [
+        step.if(untypedChk.and(a))(t),
+        step.if(untypedChk.and(b))(t),
+        step.if(untypedChk.and(a.or(b)).and(orWrapper))(t),
+      ],
+      // 5. Phase C disjunctive-child absorption
+      [
+        step.if(x.and(untypedChk.or(p)))(t),
+        step.if(x.and(orWrapper).and(untypedChk))(t),
+        step.if(w)(t),
+      ],
+      // 6. extractCommonFactors filtered.length === 0
+      [
+        step.if(x.and(untypedChk))(t),
+        step.if(x.and(untypedChk).and(orWrapper))(t),
+      ],
+      // 7. extractCommonFactors remainder tautology while common survives
+      [
+        step.if(untypedChk.and(k.and(p.not()).or(k.not())))(t),
+        step.if(untypedChk.and(k).and(p))(t),
+        step.if(untypedChk.and(orWrapper))(t),
+      ],
+      // 8. Phase A transitive chain with NotCondition wrapper
+      [
+        step.if(untypedNot.and(untypedChk))(t),
+        step.if(wrappedNot.and(untypedChk).and(y))(t),
+        step.if(untypedChk)(t),
+      ],
+      // 9. Phase A transitive chain with nested || wrapper
+      [
+        step.if(untypedOrD.and(untypedChk))(t),
+        step.if(orDWrapper.and(untypedChk).and(y))(t),
+        step.if(untypedChk)(t),
+      ],
+      // 10. Phase C transitive chain with NotCondition wrapper
+      [
+        step.if(untypedNot.and(untypedChk.or(q)).and(p))(t),
+        step.if(wrappedNot.and(untypedChk).and(p))(t),
+        step.if(untypedChk.or(q).and(p.or(r)))(t),
+      ],
+    ]
+  ) {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: NWS_Chk\n        id: nws_chk");
+      assertEquals(
+        out.indexOf("- name: NWS_Chk\n") < out.indexOf("- name: NWS_T\n"),
+        true,
+      );
+    }
+  }
+
+  // positive check: when a wrapper-bearing child matches the surviving cover,
+  // Phase A still absorbs a cyclic extra term and keeps the wrapper source
+  {
+    const wSrc = step({ id: "nws_wsrc", name: "NWS_WSrc", run: "w" });
+    const wrappedAb = a.or(b)[internal.withSources](new Set([wSrc]));
+    const c = step({ id: "nws_c", name: "NWS_C", run: "c", outputs: ["c"] });
+    const cyc = step({
+      id: "nws_cyc",
+      name: "NWS_Cyc",
+      if: c.outputs.c.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const out = stepsYaml([
+      step.if(wrappedAb)(c),
+      step.if(wrappedAb.and(cyc.outputs.v.equals("1")))(c),
+    ]);
+    assertStringIncludes(out, "- name: NWS_WSrc\n        id: nws_wsrc");
+    assertEquals(out.includes("- name: NWS_Cyc\n"), false);
+    assertEquals(out.includes("steps.nws_cyc.outputs.v"), false);
+  }
+});
