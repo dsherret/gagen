@@ -8338,6 +8338,69 @@ function causalStopNodes(
                   }
                 }
               }
+              const isDirectSliceViolated = (
+                fwd: readonly Condition[],
+                itemDirect: NonNullable<ReturnType<typeof directStatusFrom>>,
+                combined: { unsubsumed: Condition[]; raw: Condition[] },
+                slice: {
+                  needSlice: Condition;
+                  needSliceNonStatus: Condition | undefined;
+                },
+                checkPartialOverlap: boolean,
+              ): boolean => {
+                const { needSlice, needSliceNonStatus } = slice;
+                const overlapsSlice = (cond: Condition): boolean => {
+                  const overlap = deduplicateAndTerms(
+                    cond.and(needSliceNonStatus!),
+                  );
+                  return !isDeadCondition(overlap) &&
+                    !isContradictoryCondition(overlap);
+                };
+                if (
+                  needSliceNonStatus != null &&
+                  !coversWithConfig(
+                    fwd,
+                    needSliceNonStatus,
+                    curCfg,
+                    extraAbsorptionNonStatus,
+                    cfgAbsorption,
+                  ) &&
+                  !itemDirect.postNonStatus.some((d) => {
+                    if (!checkPartialOverlap) {
+                      return coversCondition([needSliceNonStatus], d);
+                    }
+                    const ns = extractNonStatusFromBranch(d) ?? d;
+                    return overlapsSlice(ns);
+                  }) &&
+                  (!checkPartialOverlap ||
+                    !itemDirect.rawDirectStatus.some((s) => {
+                      const ns = stripStatusForSlice(s);
+                      if (ns == null) return true;
+                      if (isDeadCondition(ns) || isContradictoryCondition(ns)) {
+                        return false;
+                      }
+                      return overlapsSlice(ns);
+                    }))
+                ) {
+                  return false;
+                }
+                if (
+                  combined.unsubsumed.length > 0 &&
+                  coversCondition(
+                    combined.unsubsumed,
+                    needSlice,
+                    postAbsorption,
+                  )
+                ) {
+                  return false;
+                }
+                return !coversCondition(
+                  combined.raw,
+                  needSlice,
+                  postAbsorption,
+                  [],
+                );
+              };
               const candidateCovers = (
                 props: readonly Condition[],
               ): boolean => {
@@ -8362,41 +8425,14 @@ function causalStopNodes(
                   if (!itemDirect) return false;
                   if (propsHasLivePredStatus(props, itemDirect)) return true;
                   const combined = buildCombinedDirect(itemDirect);
-                  for (
-                    const { needSlice, needSliceNonStatus }
-                      of relevantDirectSlices
-                  ) {
+                  for (const slice of relevantDirectSlices) {
                     if (
-                      needSliceNonStatus != null &&
-                      !coversWithConfig(
+                      isDirectSliceViolated(
                         fwd,
-                        needSliceNonStatus,
-                        curCfg,
-                        extraAbsorptionNonStatus,
-                        cfgAbsorption,
-                      ) &&
-                      !itemDirect.postNonStatus.some((d) =>
-                        coversCondition([needSliceNonStatus], d)
-                      )
-                    ) {
-                      continue;
-                    }
-                    if (
-                      combined.unsubsumed.length > 0 &&
-                      coversCondition(
-                        combined.unsubsumed,
-                        needSlice,
-                        postAbsorption,
-                      )
-                    ) {
-                      continue;
-                    }
-                    if (
-                      !coversCondition(
-                        combined.raw,
-                        needSlice,
-                        postAbsorption,
-                        [],
+                        itemDirect,
+                        combined,
+                        slice,
+                        false,
                       )
                     ) {
                       return false;
@@ -8753,12 +8789,100 @@ function causalStopNodes(
               // edge-added status checks never leak into `pred`'s need, and
               // enumerate all minimal branch covers independently of order
               if (branchPool.length > 0 && candidateCovers(branchPool)) {
-                const minBranchCovers = branchPool.length === 1
+                let minBranchCovers = branchPool.length === 1
                   ? [[0]]
                   : enumerateMinimalCovers(
                     branchPool.length,
                     (idxs) => candidateCovers(idxs.map((j) => branchPool[j])),
                   );
+                // `candidateCovers` can be non-monotonic when an excluded
+                // status branch's slice is hit by an unrelated non-status
+                // branch in `allowed`; supplement with monotonic
+                // `coversWithConfig` minimal covers that satisfy
+                // `candidateCovers` so valid covers are not hidden
+                if (
+                  !requireDirectStatus &&
+                  relevantDirectSlices.length > 0 &&
+                  branchPool.length > 1
+                ) {
+                  const baseCovers = enumerateMinimalCovers(
+                    branchPool.length,
+                    (idxs) => {
+                      const fwd = item.forwardFromPred(
+                        idxs.map((j) => branchPool[j]),
+                      );
+                      return fwd.length > 0 &&
+                        coversWithConfig(
+                          [...others, ...fwd],
+                          curNeed,
+                          curCfg,
+                          extraAbsorptionNonStatus,
+                          cfgAbsorption,
+                        );
+                    },
+                  );
+                  for (const bc of baseCovers) {
+                    if (
+                      !minBranchCovers.some((c) => sameNumberArray(c, bc)) &&
+                      candidateCovers(bc.map((j) => branchPool[j]))
+                    ) {
+                      minBranchCovers.push(bc);
+                    }
+                  }
+                  if (minBranchCovers.length > 1) {
+                    minBranchCovers = minBranchCovers.filter((c, ci) =>
+                      !minBranchCovers.some((other, oi) =>
+                        oi !== ci &&
+                        other.length < c.length &&
+                        other.every((idx) => c.includes(idx))
+                      )
+                    );
+                  }
+                }
+                // drop covers that omit a partially overlapping direct-status
+                // slice when another minimal cover strictly dominates them
+                // (violates a strict subset of partially overlapping slices)
+                if (
+                  !requireDirectStatus &&
+                  relevantDirectSlices.length > 0 &&
+                  minBranchCovers.length > 1
+                ) {
+                  const violatedByCover = minBranchCovers.map((idxs) => {
+                    const violated = new Set<number>();
+                    const props = idxs.map((j) => branchPool[j]);
+                    const fwd = item.forwardFromPred(props);
+                    const itemDirect = directStatusFrom(fwd);
+                    if (
+                      !itemDirect || propsHasLivePredStatus(props, itemDirect)
+                    ) {
+                      return violated;
+                    }
+                    const combined = buildCombinedDirect(itemDirect);
+                    for (let si = 0; si < relevantDirectSlices.length; si++) {
+                      if (
+                        isDirectSliceViolated(
+                          fwd,
+                          itemDirect,
+                          combined,
+                          relevantDirectSlices[si],
+                          true,
+                        )
+                      ) {
+                        violated.add(si);
+                      }
+                    }
+                    return violated;
+                  });
+                  minBranchCovers = minBranchCovers.filter((_, ci) => {
+                    const curViolated = violatedByCover[ci];
+                    if (curViolated.size === 0) return true;
+                    return !violatedByCover.some((otherViolated, oi) =>
+                      oi !== ci &&
+                      otherViolated.size < curViolated.size &&
+                      [...otherViolated].every((si) => curViolated.has(si))
+                    );
+                  });
+                }
                 for (const idxs of minBranchCovers) {
                   const essential = idxs.length === 1
                     ? branchPool[idxs[0]]

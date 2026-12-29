@@ -29358,3 +29358,423 @@ Deno.test("restrictNeedToForwarded resolves depth-3+ split-status diamonds and p
     }
   }
 });
+
+Deno.test("causalStopNodes prefers direct-status branch covers over partially overlapping status-borrowing covers", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. partial-overlap cyclic probes: non-status spoiler `gp` (`x && a` or
+  //    `x && a && b`) partially overlaps `p1`'s `x && z && b && cancelled()`
+  //    on `x && a && z && b` without covering or being covered by `x && z && b`.
+  //    Covers preserving `p1`'s direct-status slice (`{p1, p2}`) strictly
+  //    dominate `{gp}` / `{gp, p2}`, including when `p1` is subsumed on `m1`
+  //    (`with_p4`) or an unrelated subsumed `q && cancelled()` is present
+  for (
+    const variant of [
+      "orig",
+      "shared_p2",
+      "with_p4",
+      "with_irrel",
+    ] as const
+  ) {
+    const prefix = `cc_partial_ov_${variant}_cyc`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const p3 = step({
+      id: `${prefix}_p3`,
+      name: `${prefix}_P3`,
+      run: "p3",
+      outputs: ["o"],
+    });
+    const p4 = step({
+      id: `${prefix}_p4`,
+      name: `${prefix}_P4`,
+      run: "p4",
+      outputs: ["o"],
+    });
+    const hasP4 = variant === "with_p4" || variant === "with_irrel";
+    const bIf = gp.outputs.gp.equals("1")
+      .and(p1.outputs.o.equals("1"))
+      .and(p2.outputs.o.equals("1"))
+      .and(p3.outputs.o.equals("1"));
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: hasP4 ? bIf.and(p4.outputs.o.equals("1")) : bIf,
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, run: "n" });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const gpM1Cond = variant === "shared_p2" ? x.and(a).and(b) : x.and(a);
+    const items: StepLike[] = [
+      step.dependsOn(step.if(gpM1Cond)(m1), step.if(y)(e1))(gp),
+      step.if(x.and(z).and(b))(n),
+      step.if(x.and(cancelled))(e1),
+      step.if(gpM1Cond)(e2),
+      step.if(x.and(z).and(b))(e2),
+      step.if(x.and(z).and(b.not()))(e2),
+      step.if(x.and(cancelled)).dependsOn(c)(bStep),
+      step.if(x.and(z).and(b).and(cancelled)).dependsOn(m1.dependsOn(nRef))(p1),
+      step.if(x.and(z).and(b.not())).dependsOn(m1.dependsOn(nRef))(p2),
+      step.if(x.and(z.not().or(a.not()))).dependsOn(
+        m2.dependsOn(step.if(cancelled)(nRef)),
+      )(p3),
+      ...(variant === "with_p4"
+        ? [
+          step.if(x.and(z).and(b).and(a.not())).dependsOn(m1.dependsOn(nRef))(
+            p4,
+          ),
+        ]
+        : []),
+      ...(variant === "with_irrel"
+        ? [
+          step.if(x.and(q))(e2),
+          step.if(x.and(q))(n),
+          step.dependsOn(step.if(x.and(q).and(cancelled))(m1))(p4),
+        ]
+        : []),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 2. non-regression probe: an irrelevant status-bearing spoiler `gp`
+  //    (`x && p && cancelled()`, live on `m1` but subsumed on `n`) that cannot
+  //    replace `p1` (`x && z`) must not bloat `{p1}` into `{p1, gp}`
+  {
+    const prefix = "cc_partial_ov_irrel_live_pred_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, run: "n" });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(p).and(cancelled))(m1), step.if(y)(e1))(gp),
+      step.if(x.and(p))(n),
+      step.if(x.and(cancelled))(e1),
+      step.if(x.and(p))(e2),
+      step.if(x.and(z))(e2),
+      step.if(x.and(cancelled)).dependsOn(c)(bStep),
+      step.if(x.and(z)).dependsOn(m1.dependsOn(nRef))(p1),
+      step.if(x.and(z.not())).dependsOn(
+        m2.dependsOn(step.if(cancelled)(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. complementary-status partial-overlap cyclic probe: `gp` sends subsumed
+  //    `x && a && failure()` and `x && z && !failure()` to `m1` (so
+  //    `itemDirect.postNonStatus` is empty), while `{p1, p2}` supplies `p1`'s
+  //    direct-status slice `x && z && b && cancelled()` and dominates `{gp}`
+  {
+    const prefix = "cc_partial_ov_comp_status_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const p3 = step({
+      id: `${prefix}_p3`,
+      name: `${prefix}_P3`,
+      run: "p3",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1"))
+        .and(p3.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, run: "n" });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const items: StepLike[] = [
+      step.dependsOn(
+        step.if(x.and(a).and(failure))(m1),
+        step.if(x.and(z).and(failure.not()))(m1),
+        step.if(y)(e1),
+      )(gp),
+      step.if(x.and(z).and(b))(n),
+      step.if(x.and(a).and(z.not()))(n),
+      step.if(x.and(cancelled))(e1),
+      step.if(x.and(a))(e2),
+      step.if(x.and(z).and(b))(e2),
+      step.if(x.and(z).and(b.not()))(e2),
+      step.if(x.and(cancelled)).dependsOn(c)(bStep),
+      step.if(x.and(z).and(b).and(cancelled)).dependsOn(m1.dependsOn(nRef))(p1),
+      step.if(x.and(z).and(b.not())).dependsOn(m1.dependsOn(nRef))(p2),
+      step.if(x.and(z.not().or(a.not()))).dependsOn(
+        m2.dependsOn(step.if(cancelled)(nRef)),
+      )(p3),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 4. acyclic partial-overlap control: `bStep` delivers `x && cancelled()`
+  //    into `c`, `other` supplies competing non-status `x && a` on `m1` (plus
+  //    `e4`), `r2` owns `m2` (plus `e3`), and `gp` supplies `{z && b &&
+  //    cancelled(), z && !b}` on `m1` (plus `k && cancelled()` and `z && !b`
+  //    on `e1`). Pareto-dominance on `m1` drops `{other}` and keeps `{gp}` so
+  //    `gp -> e1` absorbs `bStep -> d` and orders `D < C < GP < B`
+  {
+    const prefix = "cc_partial_ov_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const e3 = step({
+      id: `${prefix}_e3`,
+      name: `${prefix}_E3`,
+      if: d.outputs.d.equals("1"),
+      run: "e3",
+    });
+    const e4 = step({
+      id: `${prefix}_e4`,
+      name: `${prefix}_E4`,
+      if: d.outputs.d.equals("1"),
+      run: "e4",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const other = step({
+      id: `${prefix}_o`,
+      name: `${prefix}_O`,
+      run: "o",
+      outputs: ["o"],
+    });
+    const r2 = step({ id: `${prefix}_r2`, name: `${prefix}_R2`, run: "r2" });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1").and(other.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, run: "n" });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m1 = step({ id: `${prefix}_m1`, name: `${prefix}_M1`, run: "m1" });
+    const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
+    const gpRef = gp.dependsOn(
+      step.if(z.and(b).and(cancelled))(m1.dependsOn(nRef)),
+      step.if(z.and(b.not()))(m1.dependsOn(nRef)),
+      step.if(k.and(cancelled))(e1),
+      step.if(z.and(b.not()))(e1),
+      step.if(y)(e2),
+    );
+    const items: StepLike[] = [
+      step.if(x)(gpRef),
+      step.if(x.and(a)).dependsOn(m1, e4)(other),
+      step.if(x.and(z.not().or(a.not()))).dependsOn(
+        m2.dependsOn(step.if(cancelled)(nRef)),
+        step.if(cancelled)(e3),
+      )(r2),
+      step.if(x.and(z).and(b))(n),
+      step.if(x.and(z).and(b))(e2),
+      step.if(x.and(k.not()).and(cancelled))(e2),
+      step.if(x.and(cancelled)).dependsOn(c)(bStep),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_C\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_GP\n`) &&
+          out.indexOf(`- name: ${prefix}_GP\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+});
