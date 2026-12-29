@@ -28011,3 +28011,406 @@ Deno.test("dependsOn edges preserve status-check guards alongside unguarded edge
     }
   }
 });
+
+Deno.test("mergeDepEdgeConds merges duplicate-expression sources regardless of unguarded edge order", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const r = expr("matrix.r").equals("1");
+  const failure = conditions.status.failure();
+
+  const perms3: [number, number, number][] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ];
+
+  // 1. multi-root `recordDepEdge` + `drainReady` Phase-2 widening: all 6 orders
+  //    of [wrapped, typedTwin, unguarded] preserve `sRef` (`DEP_S`) and `EX`
+  for (let pi = 0; pi < perms3.length; pi++) {
+    const prefix = `mdec_multi_${pi}`;
+    const extra = step({
+      id: `${prefix}_ex`,
+      name: `${prefix}_EX`,
+      run: "ex",
+      outputs: ["ok"],
+    });
+    const depOfS = step({
+      id: `${prefix}_dep_s`,
+      name: `${prefix}_DEP_S`,
+      run: "dep_s",
+    });
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      run: "s",
+      outputs: ["v"],
+    });
+    const sRef = step.if(r).dependsOn(depOfS)(s);
+    const untypedS = expr(`steps.${prefix}_s.outputs.v`).equals("1");
+    const rawWrapped = new ExpressionValue(
+      `steps.${prefix}_s.outputs.v == '1' || matrix.z == '1'`,
+      extra,
+    );
+    const typedTwin = sRef.outputs.v.equals("1").or(z);
+    const c = step({ id: `${prefix}_c`, name: `${prefix}_C`, run: "c" });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: `${prefix}_u`,
+      name: `${prefix}_U`,
+      if: aStep.outputs.a.equals("1"),
+      run: "u",
+    });
+    const trio: StepLike[] = [
+      step.if(x).dependsOn(step.if(untypedS.or(z)).if(rawWrapped)(c))(aStep),
+      step.if(q).dependsOn(step.if(typedTwin)(c))(aStep),
+      step.if(y).dependsOn(c)(aStep),
+    ];
+    const [i0, i1, i2] = perms3[pi];
+    const out = stepsYaml([
+      trio[i0],
+      trio[i1],
+      trio[i2],
+      step.if(q)(c),
+      step.if(w)(u),
+    ]);
+    assertStringIncludes(out, `- name: ${prefix}_DEP_S\n`);
+    assertStringIncludes(out, `- name: ${prefix}_EX\n`);
+    assertEquals(
+      out.indexOf(`- name: ${prefix}_DEP_S\n`) <
+          out.indexOf(`- name: ${prefix}_S\n`) &&
+        out.indexOf(`- name: ${prefix}_S\n`) <
+          out.indexOf(`- name: ${prefix}_C\n`) &&
+        out.indexOf(`- name: ${prefix}_C\n`) <
+          out.indexOf(`- name: ${prefix}_A\n`),
+      true,
+    );
+  }
+
+  // 2. same-root under `step.if(z)` (so `z && typedTwin` absorbs `sRef` during
+  //    flattening, leaving zero `sRef` in Phase-1 `c.contexts`): all 6 orders
+  //    of [wrapped, typedTwin, unguarded] still preserve `sRef` (`DEP_S`) when
+  //    widened in Phase 2
+  for (let pi = 0; pi < perms3.length; pi++) {
+    const prefix = `mdec_same_${pi}`;
+    const extra = step({
+      id: `${prefix}_ex`,
+      name: `${prefix}_EX`,
+      run: "ex",
+      outputs: ["ok"],
+    });
+    const depOfS = step({
+      id: `${prefix}_dep_s`,
+      name: `${prefix}_DEP_S`,
+      run: "dep_s",
+    });
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      run: "s",
+      outputs: ["v"],
+    });
+    const sRef = step.if(r).dependsOn(depOfS)(s);
+    const untypedS = expr(`steps.${prefix}_s.outputs.v`).equals("1");
+    const rawWrapped = new ExpressionValue(
+      `steps.${prefix}_s.outputs.v == '1' || matrix.z == '1'`,
+      extra,
+    );
+    const typedTwin = sRef.outputs.v.equals("1").or(z);
+    const c = step({ id: `${prefix}_c`, name: `${prefix}_C`, run: "c" });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: `${prefix}_u`,
+      name: `${prefix}_U`,
+      if: aStep.outputs.a.equals("1"),
+      run: "u",
+    });
+    const depTrio: StepLike[] = [
+      step.if(untypedS.or(z)).if(rawWrapped)(c),
+      step.if(typedTwin)(c),
+      c,
+    ];
+    const [i0, i1, i2] = perms3[pi];
+    const out = stepsYaml([
+      step.if(z).dependsOn(depTrio[i0], depTrio[i1], depTrio[i2])(aStep),
+      step.if(w)(u),
+    ]);
+    assertStringIncludes(out, `- name: ${prefix}_DEP_S\n`);
+    assertStringIncludes(out, `- name: ${prefix}_EX\n`);
+    assertEquals(
+      out.indexOf(`- name: ${prefix}_DEP_S\n`) <
+          out.indexOf(`- name: ${prefix}_S\n`) &&
+        out.indexOf(`- name: ${prefix}_S\n`) <
+          out.indexOf(`- name: ${prefix}_C\n`),
+      true,
+    );
+  }
+
+  // 3. two individually non-surviving twins (`RawCondition` + `LogicalCondition`)
+  //    whose merge attaches wrapper-only sources promote out of `shadowed` into
+  //    `live` in all 6 orders with an unguarded edge
+  for (let pi = 0; pi < perms3.length; pi++) {
+    const prefix = `mdec_promote_${pi}`;
+    const extra = step({
+      id: `${prefix}_ex`,
+      name: `${prefix}_EX`,
+      run: "ex",
+      outputs: ["ok"],
+    });
+    const depOfS = step({
+      id: `${prefix}_dep_s`,
+      name: `${prefix}_DEP_S`,
+      run: "dep_s",
+    });
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      run: "s",
+      outputs: ["v"],
+    });
+    const sRef = step.if(r).dependsOn(depOfS)(s);
+    const rawWrapped = new ExpressionValue(
+      `steps.${prefix}_s.outputs.v == '1' || matrix.z == '1'`,
+      extra,
+    );
+    const typedTwin = sRef.outputs.v.equals("1").or(z);
+    const c = step({ id: `${prefix}_c`, name: `${prefix}_C`, run: "c" });
+    const aStep = step({
+      id: `${prefix}_a`,
+      name: `${prefix}_A`,
+      run: "a",
+      outputs: ["a"],
+    });
+    const u = step({
+      id: `${prefix}_u`,
+      name: `${prefix}_U`,
+      if: aStep.outputs.a.equals("1"),
+      run: "u",
+    });
+    const trio: StepLike[] = [
+      step.if(x).dependsOn(step.if(rawWrapped)(c))(aStep),
+      step.if(q).dependsOn(step.if(typedTwin)(c))(aStep),
+      step.if(y).dependsOn(c)(aStep),
+    ];
+    const [i0, i1, i2] = perms3[pi];
+    const out = stepsYaml([
+      trio[i0],
+      trio[i1],
+      trio[i2],
+      step.if(x)(c),
+      step.if(q)(c),
+      step.if(w)(u),
+    ]);
+    assertStringIncludes(out, `- name: ${prefix}_DEP_S\n`);
+    assertStringIncludes(out, `- name: ${prefix}_EX\n`);
+    assertEquals(
+      out.indexOf(`- name: ${prefix}_DEP_S\n`) <
+          out.indexOf(`- name: ${prefix}_S\n`) &&
+        out.indexOf(`- name: ${prefix}_S\n`) <
+          out.indexOf(`- name: ${prefix}_C\n`),
+      true,
+    );
+  }
+
+  // 4. `canReachInSim.addExtraDep` & `incomingEdgeSources`: merging a shadowed
+  //    `typedTwin` (carrying `sSq`) with a `wrapped` twin across an unguarded
+  //    `sM -> sD` edge detects the cycle in both `[sD, p1Twin]` and `[p1Twin, sD]`
+  //    orders, including when flattening under `step.if(r)` absorbs `sSq` so it
+  //    exists only in `depEdgeConditions.shadowed`
+  for (const phase1Kind of ["wrapped", "typed_shadowed"] as const) {
+    for (const depOrder of ["null_first", "twin_first"] as const) {
+      for (const absorbPhase1 of [false, true]) {
+        const prefix = `mdec_extra_${phase1Kind}_${depOrder}_${
+          absorbPhase1 ? "abs" : "plain"
+        }`;
+        const extra = step({
+          id: `${prefix}_ex`,
+          name: `${prefix}_EX`,
+          run: "ex",
+          outputs: ["ok"],
+        });
+        const sSa = step({
+          id: `${prefix}_sa`,
+          name: `${prefix}_SA`,
+          run: "a",
+          outputs: ["a"],
+        });
+        const sSb = step({
+          id: `${prefix}_sb`,
+          name: `${prefix}_SB`,
+          run: "b",
+          outputs: ["b"],
+        });
+        const sSd = step({
+          id: `${prefix}_sd`,
+          name: `${prefix}_SD`,
+          run: "sd",
+          outputs: ["d"],
+        });
+        const sSq = step({
+          id: `${prefix}_sq`,
+          name: `${prefix}_SQ`,
+          run: "sq",
+          outputs: ["q"],
+        });
+        const sD = step({ id: `${prefix}_d`, name: `${prefix}_D`, run: "d" });
+        const sM = step({
+          id: `${prefix}_m`,
+          name: `${prefix}_M`,
+          run: "m",
+          outputs: ["m"],
+        });
+        const sR = step({
+          id: `${prefix}_r`,
+          name: `${prefix}_R`,
+          if: y.and(sM.outputs.m.equals("1")),
+          run: "r",
+          outputs: ["r"],
+        });
+        const untypedQ = expr(`steps.${prefix}_sq.outputs.q`).equals("1");
+        const rawWrapped = new ExpressionValue(
+          `steps.${prefix}_sq.outputs.q == '1' || matrix.r == '1'`,
+          extra,
+        );
+        const wrappedRef = step.if(untypedQ.or(r)).if(rawWrapped)(sD);
+        const typedRef = step.if(sSq.outputs.q.equals("1").or(r))(sD);
+        const p1Twin = phase1Kind === "wrapped" ? wrappedRef : typedRef;
+        const p2Twin = phase1Kind === "wrapped" ? typedRef : wrappedRef;
+        const mDeps: StepLike[] = depOrder === "null_first"
+          ? [sD, p1Twin]
+          : [p1Twin, sD];
+        const mGuard = absorbPhase1 ? r : z;
+        const sRefM = step.dependsOn(p2Twin)(sM);
+        const sRefSb = step.dependsOn(step.if(x)(sRefM), step.if(w)(sD))(sSb);
+        const items: StepLike[] = [
+          step.if(sRefSb.outputs.b.equals("1"))(sSa),
+          step.if(sSa.outputs.a.equals("1"))(sSq),
+          step.if(sR.outputs.r.equals("1"))(sSd),
+          step.if(mGuard).dependsOn(...mDeps)(sM),
+          step.if(x)(sD),
+          step.if(mGuard)(sD),
+          step.if(w.and(failure))(sD),
+          step.if(x.and(failure).and(sSd.outputs.d.equals("1")))(sD),
+        ];
+        for (const list of [items, [...items].reverse()]) {
+          assertThrows(
+            () => stepsYaml(list),
+            Error,
+            "Cycle detected in step ordering",
+          );
+        }
+      }
+    }
+  }
+
+  // 5. cross-root `shadowed` pairing in `drainReady` `propagatedDirect`
+  //    forwarding: `r1` (`live: [wrapped]`) and `r2` (`live: null, shadowed:
+  //    { typedTwin }` carrying `e`) pair when `aOut` drains before downstream
+  //    SCC `{d, b, aIn, c, e}`, delivering `w && merged` into `c.directContexts`
+  //    so `directSeed` widens `e -> d` and resolves acyclically
+  const k = expr("matrix.k").equals("1");
+  for (const order of ["r1_first", "r2_first"] as const) {
+    const prefix = `mdec_xroot_${order}`;
+    const extra = step({
+      id: `${prefix}_ex`,
+      name: `${prefix}_EX`,
+      run: "ex",
+      outputs: ["ok"],
+    });
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+      outputs: ["v"],
+    });
+    const aIn = step({
+      id: `${prefix}_ain`,
+      name: `${prefix}_AIN`,
+      run: "ain",
+      outputs: ["a"],
+    });
+    const aOut = step({
+      id: `${prefix}_aout`,
+      name: `${prefix}_AOUT`,
+      run: "aout",
+      outputs: ["a"],
+    });
+    const r1 = step({ id: `${prefix}_r1`, name: `${prefix}_R1`, run: "r1" });
+    const r2 = step({ id: `${prefix}_r2`, name: `${prefix}_R2`, run: "r2" });
+    const u = step({
+      id: `${prefix}_u`,
+      name: `${prefix}_U`,
+      if: aOut.outputs.a.equals("1"),
+      run: "u",
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: aIn.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const untypedE = expr(`steps.${prefix}_e.outputs.v`).equals("1");
+    const rawWrapped = new ExpressionValue(
+      `steps.${prefix}_e.outputs.v == '1' || matrix.z == '1'`,
+      extra,
+    );
+    const wrappedRef = step.if(untypedE.or(z)).if(rawWrapped)(c);
+    const typedRef = step.if(e.outputs.v.equals("1").or(z))(c);
+    const r1Item = step.if(x).dependsOn(aOut.dependsOn(wrappedRef))(r1);
+    const r2Item = step.if(z).dependsOn(aOut.dependsOn(c, typedRef))(r2);
+    const pair: StepLike[] = order === "r1_first"
+      ? [r1Item, r2Item]
+      : [r2Item, r1Item];
+    const items: StepLike[] = [
+      step.if(w)(u),
+      ...pair,
+      step.if(w).dependsOn(c)(b),
+      step.if(k).dependsOn(c)(aIn),
+      step.if(y).dependsOn(e)(aIn),
+      step.if(x.or(z).or(k))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_C\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+});
