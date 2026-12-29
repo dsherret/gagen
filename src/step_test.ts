@@ -27082,3 +27082,306 @@ Deno.test("causalStopNodes candidateCovers prevents contributing branch subsets 
     }
   }
 });
+
+Deno.test("causalStopNodes contributing groups by raw forwarded structure and guards fallback enqueue", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const bVar = expr("matrix.b").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const failure = conditions.status.failure();
+  const always = conditions.status.always();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. split complementary status edges (`[x && failure(), x && !failure()]`)
+  //    and multi-edge factored complementary status (`[x && (failure() || !failure()),
+  //    x && w]`) share simplified expression `always() && x` / `x && always()`
+  //    with explicit `always()`, yet cannot synthesize `always()` when `x` is
+  //    subsumed on `m`
+  for (const variant of ["split_edges", "factored_edge"] as const) {
+    for (const qeOnExplicit of [true, false]) {
+      for (const order of ["subsumed_first", "explicit_first"] as const) {
+        const prefix = `cg_${variant}_${qeOnExplicit ? "ok" : "cyc"}_${order}`;
+        const d = step({
+          id: `${prefix}_d`,
+          name: `${prefix}_D`,
+          run: "d",
+          outputs: ["d"],
+        });
+        const e = step({
+          id: `${prefix}_e`,
+          name: `${prefix}_E`,
+          if: d.outputs.d.equals("1"),
+          run: "e",
+        });
+        const q = step({ id: `${prefix}_q`, name: `${prefix}_Q`, run: "q" });
+        const p1 = step({
+          id: `${prefix}_p1`,
+          name: `${prefix}_P1`,
+          run: "p1",
+          outputs: ["p1"],
+        });
+        const p2 = step({
+          id: `${prefix}_p2`,
+          name: `${prefix}_P2`,
+          run: "p2",
+          outputs: ["p2"],
+        });
+        const p3 = step({
+          id: `${prefix}_p3`,
+          name: `${prefix}_P3`,
+          run: "p3",
+          outputs: ["p3"],
+        });
+        const pCov = step({
+          id: `${prefix}_pcov`,
+          name: `${prefix}_PCov`,
+          run: "pcov",
+          outputs: ["pc"],
+        });
+        const b = step({
+          id: `${prefix}_b`,
+          name: `${prefix}_B`,
+          if: p1.outputs.p1.equals("1")
+            .and(p2.outputs.p2.equals("1"))
+            .and(p3.outputs.p3.equals("1"))
+            .and(pCov.outputs.pc.equals("1")),
+          run: "b",
+          outputs: ["b"],
+        });
+        const c = step({
+          id: `${prefix}_c`,
+          name: `${prefix}_C`,
+          if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+          run: "c",
+        });
+        const m = step.dependsOn(step.if(x.or(y).and(cancelled))(c))(
+          step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" }),
+        );
+        const qe = step.if(z)(q.dependsOn(e));
+
+        const p1Deps: StepLike[] = variant === "split_edges"
+          ? [step.if(failure)(m), step.if(failure.not())(m)]
+          : [step.if(failure.or(failure.not()))(m), step.if(w)(m)];
+        const p1Item = step.if(x).dependsOn(
+          ...p1Deps,
+          ...(qeOnExplicit ? [] : [qe]),
+        )(p1);
+        const p2Cond = variant === "split_edges"
+          ? always.and(x)
+          : x.and(always);
+        const p2Item = step.if(p2Cond).dependsOn(
+          m,
+          ...(qeOnExplicit ? [qe] : []),
+        )(p2);
+
+        const pair: StepLike[] = order === "subsumed_first"
+          ? [p1Item, p2Item]
+          : [p2Item, p1Item];
+        const items: StepLike[] = [
+          step.if(x.or(y).and(cancelled)).dependsOn(m)(b),
+          step.if(x.or(y)).dependsOn(m)(pCov),
+          ...pair,
+          step.if(y.and(cancelled)).dependsOn(m)(p3),
+          step.if(x.or(y).and(cancelled))(e),
+        ];
+
+        for (const list of [items, [...items].reverse()]) {
+          if (qeOnExplicit) {
+            const out = stepsYaml(list);
+            assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+            assertEquals(
+              out.indexOf(`- name: ${prefix}_D\n`) <
+                  out.indexOf(`- name: ${prefix}_E\n`) &&
+                out.indexOf(`- name: ${prefix}_E\n`) <
+                  out.indexOf(`- name: ${prefix}_Q\n`) &&
+                out.indexOf(`- name: ${prefix}_Q\n`) <
+                  out.indexOf(`- name: ${prefix}_P2\n`) &&
+                out.indexOf(`- name: ${prefix}_P2\n`) <
+                  out.indexOf(`- name: ${prefix}_B\n`) &&
+                out.indexOf(`- name: ${prefix}_C\n`) <
+                  out.indexOf(`- name: ${prefix}_M\n`) &&
+                out.indexOf(`- name: ${prefix}_M\n`) <
+                  out.indexOf(`- name: ${prefix}_B\n`),
+              true,
+            );
+          } else {
+            assertThrows(
+              () => stepsYaml(list),
+              Error,
+              "Cycle detected in step ordering",
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // 2. `RawCondition("matrix.x == '1'")` vs `ComparisonCondition(expr("matrix.x").equals("1"))`
+  //    paired with `RawCondition("matrix.x != '1'")`: grouping must preserve leaf
+  //    condition class so `RawCondition` does not shadow `ComparisonCondition`
+  for (const order of ["raw_first", "cmp_first"] as const) {
+    const prefix = `cg_raw_vs_cmp_${order}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const q = step({ id: `${prefix}_q`, name: `${prefix}_Q`, run: "q" });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["p1"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["p2"],
+    });
+    const p3 = step({
+      id: `${prefix}_p3`,
+      name: `${prefix}_P3`,
+      run: "p3",
+      outputs: ["p3"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: p1.outputs.p1.equals("1")
+        .and(p2.outputs.p2.equals("1"))
+        .and(p3.outputs.p3.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const m = step.dependsOn(step.if(y)(c))(
+      step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" }),
+    );
+    const qe = step.if(z)(q.dependsOn(e));
+    const p1Item = step.if(y).dependsOn(step.if("matrix.x == '1'")(m))(p1);
+    const p2Item = step.if(y).dependsOn(step.if(x)(m), qe)(p2);
+    const pair: StepLike[] = order === "raw_first"
+      ? [p1Item, p2Item]
+      : [p2Item, p1Item];
+    const items: StepLike[] = [
+      step.if(y).dependsOn(m)(b),
+      ...pair,
+      step.if(y).dependsOn(step.if("matrix.x != '1'")(m))(p3),
+      step.if(y)(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_Q\n`) &&
+          out.indexOf(`- name: ${prefix}_Q\n`) <
+            out.indexOf(`- name: ${prefix}_P2\n`) &&
+          out.indexOf(`- name: ${prefix}_P2\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+
+  // 3. `x && (b || a)` vs `x && (a || b)` paired with `x && !(a || b)`:
+  //    grouping must preserve operand order so syntactic complement matching
+  //    against `!(a || b)` does not depend on contributor order
+  for (const order of ["swapped_first", "matching_first"] as const) {
+    const prefix = `cg_or_order_${order}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const q = step({ id: `${prefix}_q`, name: `${prefix}_Q`, run: "q" });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["p1"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["p2"],
+    });
+    const p3 = step({
+      id: `${prefix}_p3`,
+      name: `${prefix}_P3`,
+      run: "p3",
+      outputs: ["p3"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: p1.outputs.p1.equals("1")
+        .and(p2.outputs.p2.equals("1"))
+        .and(p3.outputs.p3.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(b.outputs.b.equals("1"))(d).outputs.d.equals("1"),
+      run: "c",
+    });
+    const m = step.dependsOn(step.if(x)(c))(
+      step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" }),
+    );
+    const qe = step.if(z)(q.dependsOn(e));
+    const p1Item = step.if(x.and(bVar.or(a))).dependsOn(m)(p1);
+    const p2Item = step.if(x.and(a.or(bVar))).dependsOn(m, qe)(p2);
+    const pair: StepLike[] = order === "swapped_first"
+      ? [p1Item, p2Item]
+      : [p2Item, p1Item];
+    const items: StepLike[] = [
+      step.if(x).dependsOn(m)(b),
+      ...pair,
+      step.if(x.and(a.or(bVar).not())).dependsOn(m)(p3),
+      step.if(x)(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E\n`) &&
+          out.indexOf(`- name: ${prefix}_E\n`) <
+            out.indexOf(`- name: ${prefix}_Q\n`) &&
+          out.indexOf(`- name: ${prefix}_Q\n`) <
+            out.indexOf(`- name: ${prefix}_P2\n`) &&
+          out.indexOf(`- name: ${prefix}_P2\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
+      );
+    }
+  }
+});
