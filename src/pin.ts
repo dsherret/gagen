@@ -709,17 +709,19 @@ function parseInlinePin(
 }
 
 /**
- * Gets the partial version a full version tag stands for, given the ref in
- * its pin comment (ex. `v6.0.1` with a `v6` comment stands for `v6`).
- * A partial version with itself as the comment (ex. `v6 # v6`) is one there
- * was no full version to narrow to, so it stands for itself.
+ * Gets the partial version a tag stands for, given the ref in its pin comment
+ * (ex. `v6.0.1` with a `v6` comment stands for `v6`). A partial version with
+ * itself as the comment (ex. `v6 # v6`) is one there was no full version to
+ * narrow to, so it stands for itself.
  *
  * When the tag is outside the comment's family, the tag was bumped without
- * its comment (ex. by Dependabot changing `v6.0.1 # v6` to `v7.0.0 # v6`).
- * Then it stands for the same precision of the new tag (`v7`), so the bump is
- * seen as a version change instead of being taken to still be `v6`. That
- * precision is unclear for a comment with a suffix (ex. `v6-beta`), so then
- * the tag is not taken to be a pin.
+ * its comment (ex. by Dependabot changing `v6.0.1 # v6` to `v7.0.0 # v6`, or
+ * `v6 # v6` to `v7 # v6`). A bumped full tag stands for the comment's
+ * precision of the new tag (`v7`), and a bumped partial tag with matching
+ * precision stands for itself (`v7`), so the bump is seen as a version change
+ * instead of being ignored or taken to still be `v6`. That precision is
+ * unclear for a suffixed ref (ex. `v6-beta`), so then the tag is not taken to
+ * be a pin.
  */
 function originalRefOfTag(tag: string, commentRef: string): string | undefined {
   if (tag === commentRef) {
@@ -727,14 +729,22 @@ function originalRefOfTag(tag: string, commentRef: string): string | undefined {
   }
   const tagVersion = parseVersionRef(tag);
   const commentVersion = parseVersionRef(commentRef);
-  if (tagVersion == null || !isFullVersion(tagVersion)) return undefined;
-  if (commentVersion == null || isFullVersion(commentVersion)) return undefined;
-  if (narrowsVersion(tagVersion, commentVersion)) return commentRef;
-  if (commentVersion.rest !== "") return undefined;
-  const { prefix } = commentVersion;
-  return isMajorOnly(commentVersion)
-    ? `${prefix}${tagVersion.major}`
-    : `${prefix}${tagVersion.major}.${tagVersion.minor}`;
+  if (tagVersion == null || commentVersion == null) return undefined;
+  if (isFullVersion(commentVersion)) return undefined;
+  if (isFullVersion(tagVersion)) {
+    if (narrowsVersion(tagVersion, commentVersion)) return commentRef;
+    if (commentVersion.rest !== "") return undefined;
+    const { prefix } = commentVersion;
+    return isMajorOnly(commentVersion)
+      ? `${prefix}${tagVersion.major}`
+      : `${prefix}${tagVersion.major}.${tagVersion.minor}`;
+  }
+  if (tagVersion.rest !== "" || commentVersion.rest !== "") return undefined;
+  const commentMajorOnly = isMajorOnly(commentVersion);
+  if (isMajorOnly(tagVersion) !== commentMajorOnly) return undefined;
+  const sameFamily = tagVersion.major === commentVersion.major &&
+    (commentMajorOnly || tagVersion.minor === commentVersion.minor);
+  return sameFamily ? undefined : tag;
 }
 
 /**
