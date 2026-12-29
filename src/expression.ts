@@ -1484,7 +1484,7 @@ function applyDonorSubtrees(
     }
     if (node instanceof LogicalCondition) {
       const missing = missingBaseSources(
-        node.sources,
+        wrapperSourcesOf(node, node.op),
         logicalOwnSources(node, exact),
       );
       const updated: LogicalCondition = missing.size > 0
@@ -1507,7 +1507,7 @@ function applyDonorSubtrees(
         const postExpr = rebuilt.toExpression();
         if (postExpr !== updated.toExpression()) {
           const postMissing = missingBaseSources(
-            rebuilt.sources,
+            wrapperSourcesOf(rebuilt, rebuilt.op),
             logicalOwnSources(rebuilt, donorByExpr.get(postExpr)),
           );
           if (postMissing.size > 0) {
@@ -1519,7 +1519,10 @@ function applyDonorSubtrees(
       return updated;
     }
     if (node instanceof NotCondition) {
-      const missing = missingBaseSources(node.sources, notOwnSources(exact));
+      const missing = missingBaseSources(
+        node.wrapperSources,
+        notOwnSources(exact),
+      );
       const updated: NotCondition = missing.size > 0
         ? node[internal.withSources](missing)
         : node;
@@ -1537,7 +1540,7 @@ function applyDonorSubtrees(
         const postExpr = rebuilt.toExpression();
         if (postExpr !== updated.toExpression()) {
           const postMissing = missingBaseSources(
-            rebuilt.sources,
+            rebuilt.wrapperSources,
             notOwnSources(donorByExpr.get(postExpr)),
           );
           if (postMissing.size > 0) {
