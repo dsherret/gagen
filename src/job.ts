@@ -7948,25 +7948,175 @@ function resolveBranchSenderNeed(
   edgeCond: ConditionLike | undefined,
 ): Condition {
   if (senderNeed == null) return branch;
-  const sBranches = splitPropagatedOrBranches(senderNeed);
-  if (sBranches.length <= 1) return senderNeed;
   const propBranchRaw = propagatableCondition(branch);
   if (propBranchRaw == null || isDeadCondition(propBranchRaw)) {
     return senderNeed;
   }
   const propBranch = toCondition(propBranchRaw);
-  const matched: Condition[] = [];
-  for (const sb of sBranches) {
-    const combined = edgeCond != null ? combineAndConditions(sb, edgeCond) : sb;
-    if (combined == null || isDeadCondition(combined)) continue;
+  if (senderNeed.toExpression() === propBranch.toExpression()) {
+    return senderNeed;
+  }
+  return narrowSenderNeed(senderNeed, propBranch, edgeCond);
+}
+
+function narrowSenderNeed(
+  cond: Condition,
+  propBranch: Condition,
+  edgeCond: ConditionLike | undefined,
+): Condition {
+  if (cond.toExpression() === propBranch.toExpression()) return cond;
+  const coversViaEdge = (
+    cand: Condition,
+    target: Condition,
+    extraEdge: ConditionLike | undefined,
+  ): boolean => {
+    const combined = extraEdge != null
+      ? combineAndConditions(cand, extraEdge)
+      : cand;
+    if (combined == null || isDeadCondition(combined)) return false;
     const propComb = propagatableCondition(combined);
-    if (propComb == null || isDeadCondition(propComb)) continue;
-    if (coversCondition([toCondition(propComb)], propBranch)) {
-      matched.push(sb);
+    if (propComb == null || isDeadCondition(propComb)) return false;
+    return coversCondition([toCondition(propComb)], target);
+  };
+
+  if (!hasWrapperOnlySources(cond, "||")) {
+    const orBranches = cond[internal.flattenOr]();
+    if (orBranches.length > 1) {
+      const matched: Condition[] = [];
+      const live: { sb: Condition; propComb: Condition }[] = [];
+      for (const sb of orBranches) {
+        const combined = edgeCond != null
+          ? combineAndConditions(sb, edgeCond)
+          : sb;
+        if (combined == null || isDeadCondition(combined)) continue;
+        const propCombRaw = propagatableCondition(combined);
+        if (propCombRaw == null || isDeadCondition(propCombRaw)) continue;
+        const propComb = toCondition(propCombRaw);
+        live.push({ sb, propComb });
+        if (coversCondition([propComb], propBranch)) {
+          matched.push(narrowSenderNeed(sb, propBranch, edgeCond));
+        }
+      }
+      if (matched.length > 0) {
+        return simplifyOrConditions(matched) ?? cond;
+      }
+      if (live.length > 0 && live.length <= 16) {
+        // drop disjuncts that are dead or strictly subsumed by a sibling once
+        // intersected with `edgeCond`, and narrow each surviving disjunct
+        // against its own propagated branch
+        const kept: Condition[] = [];
+        const keptProps: Condition[] = [];
+        for (let i = 0; i < live.length; i++) {
+          let strictlySubsumed = false;
+          for (let j = 0; j < live.length; j++) {
+            if (j === i) continue;
+            if (
+              coversCondition([live[j].propComb], live[i].propComb) &&
+              !coversCondition([live[i].propComb], live[j].propComb)
+            ) {
+              strictlySubsumed = true;
+              break;
+            }
+          }
+          if (strictlySubsumed) continue;
+          kept.push(narrowSenderNeed(live[i].sb, live[i].propComb, edgeCond));
+          keptProps.push(live[i].propComb);
+        }
+        if (kept.length > 0 && coversCondition(keptProps, propBranch)) {
+          return simplifyOrConditions(kept) ?? cond;
+        }
+      }
+      return cond;
     }
   }
-  return (matched.length > 0 ? simplifyOrConditions(matched) : undefined) ??
-    senderNeed;
+
+  if (!hasWrapperOnlySources(cond, "&&")) {
+    const andTerms = cond[internal.flattenAnd]();
+    if (andTerms.length > 1) {
+      const propAndTerms = propBranch[internal.flattenAnd]();
+      const propAndExprs = new Set(propAndTerms.map((c) => c.toExpression()));
+      const terms = [...andTerms];
+      let changed = false;
+      for (let i = 0; i < terms.length; i++) {
+        const term = terms[i];
+        if (hasWrapperOnlySources(term, "||")) continue;
+        const orTerms = term[internal.flattenOr]();
+        if (orTerms.length <= 1) continue;
+        // a disjunctive factor still present verbatim in `propBranch` can only
+        // narrow when `propBranch` directly implies one of its disjuncts (e.g.
+        // `B1 && B2` matching `B1 && B2` inside an unabsorbed OR)
+        if (
+          propAndExprs.has(term.toExpression()) &&
+          !orTerms.some((t) =>
+            t[internal.flattenAnd]().every((lit) =>
+              propAndExprs.has(lit.toExpression())
+            )
+          )
+        ) {
+          continue;
+        }
+        // test each disjunct against `propBranch` using only `edgeCond` (plus
+        // any non-OR status conjuncts from sibling factors) rather than
+        // re-conjoining sibling OR-factors, keeping multi-factor products fast;
+        // only strip status conjuncts from `target` when neither `term` nor
+        // `edgeCond` carries a status check
+        const termHasStatus = containsStatusCheck(term);
+        const edgeHasStatus = edgeCond != null &&
+          containsStatusCheck(toCondition(edgeCond));
+        const strippedTarget = !termHasStatus && !edgeHasStatus &&
+            containsStatusCheck(propBranch)
+          ? stripStatusConjuncts(propBranch)
+          : undefined;
+        const target = strippedTarget != null &&
+            !isDeadCondition(strippedTarget) &&
+            !isContradictoryCondition(strippedTarget)
+          ? strippedTarget
+          : propBranch;
+        let probeEdge = edgeCond;
+        if (termHasStatus) {
+          for (let j = 0; j < terms.length; j++) {
+            if (j === i) continue;
+            if (
+              containsStatusCheck(terms[j]) &&
+              terms[j][internal.flattenOr]().length === 1
+            ) {
+              probeEdge = probeEdge != null
+                ? combineAndConditions(probeEdge, terms[j])
+                : terms[j];
+            }
+          }
+        }
+        const matched: Condition[] = [];
+        for (const t of orTerms) {
+          if (coversViaEdge(t, target, probeEdge)) {
+            matched.push(narrowSenderNeed(t, target, probeEdge));
+          }
+        }
+        if (matched.length > 0) {
+          const narrowed = simplifyOrConditions(matched);
+          if (
+            narrowed != null &&
+            !isDeadCondition(narrowed) &&
+            narrowed.toExpression() !== term.toExpression()
+          ) {
+            terms[i] = narrowed;
+            changed = true;
+          }
+        }
+      }
+      if (!changed) return cond;
+      let conj = terms[0];
+      for (let i = 1; i < terms.length; i++) {
+        conj = conj.and(terms[i]);
+      }
+      const result = deduplicateAndTerms(conj);
+      return isDeadCondition(result) || isContradictoryCondition(result)
+        ? cond
+        : result;
+    }
+  }
+
+  return cond;
 }
 
 function coversCondition(

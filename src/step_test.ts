@@ -23210,3 +23210,293 @@ Deno.test("coversCondition applies common-factor reduction across over-cap branc
     }
   }
 });
+
+Deno.test("resolveBranchSenderNeed narrows factored ORs inside senderNeed", () => {
+  setup();
+  const aCond = expr("matrix.a").equals("1");
+  const bCond = expr("matrix.b").equals("1");
+  const b1Cond = expr("matrix.b1").equals("1");
+  const b2Cond = expr("matrix.b2").equals("1");
+  const cCond = expr("matrix.c").equals("1");
+  const c1Cond = expr("matrix.c1").equals("1");
+  const c2Cond = expr("matrix.c2").equals("1");
+  const dCond = expr("matrix.d").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const failure = conditions.status.failure();
+
+  // 6 disjunctive factors (64 > 32) overflow `expandOrBranches`
+  let big: Condition = expr("matrix.a0").equals("1").or(
+    expr("matrix.b0").equals("1"),
+  );
+  for (let i = 1; i < 6; i++) {
+    big = big.and(
+      expr(`matrix.a${i}`).equals("1").or(expr(`matrix.b${i}`).equals("1")),
+    );
+  }
+
+  const runCase = (
+    prefix: string,
+    opts: {
+      bToC: Condition;
+      r1ToC: Condition;
+      extraC?: Condition;
+      edgeGuard: Condition;
+      eCond: Condition;
+      unconditionalR1?: boolean;
+      expectCycle: boolean;
+    },
+  ) => {
+    const r1 = step({
+      id: `${prefix}_r1`,
+      name: `${prefix}_R1`,
+      run: "r1",
+      outputs: ["r"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: r1.outputs.r.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(opts.edgeGuard.and(b.outputs.b.equals("1")))(d)
+        .outputs.d.equals("1"),
+      run: "c",
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const items: StepLike[] = [
+      step.if(opts.bToC).dependsOn(c)(b),
+      ...(opts.unconditionalR1
+        ? [step.dependsOn(step.if(opts.r1ToC)(c), step.if(y)(e))(r1)]
+        : [
+          step.if(opts.r1ToC).dependsOn(step.if(opts.r1ToC)(c))(r1),
+          step.if(y).dependsOn(e)(r1),
+        ]),
+      ...(opts.extraC ? [step.if(opts.extraC)(c)] : []),
+      step.if(opts.eCond)(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      if (opts.expectCycle) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      } else {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_R1\n`) &&
+            out.indexOf(`- name: ${prefix}_R1\n`) <
+              out.indexOf(`- name: ${prefix}_B\n`),
+          true,
+        );
+      }
+    }
+  };
+
+  // 1. simple factored OR `A && (C || B)` narrowed to `A && B`
+  runCase("rbsn_factored_ok", {
+    bToC: aCond.and(cCond),
+    r1ToC: aCond.and(bCond),
+    edgeGuard: bCond,
+    eCond: aCond.and(bCond),
+    expectCycle: false,
+  });
+  runCase("rbsn_factored_cyc", {
+    bToC: aCond.and(bCond),
+    r1ToC: aCond.and(cCond),
+    edgeGuard: bCond,
+    eCond: aCond.and(bCond),
+    expectCycle: true,
+  });
+
+  // 2. over-cap factored OR `big && (C || B)` (>32 branches) narrowed to `big && B`
+  runCase("rbsn_big_ok", {
+    bToC: big.and(cCond),
+    r1ToC: big.and(bCond),
+    edgeGuard: bCond,
+    eCond: big.and(bCond),
+    unconditionalR1: true,
+    expectCycle: false,
+  });
+  runCase("rbsn_big_cyc", {
+    bToC: big.and(bCond),
+    r1ToC: big.and(cCond),
+    edgeGuard: bCond,
+    eCond: big.and(bCond),
+    unconditionalR1: true,
+    expectCycle: true,
+  });
+
+  // 3. multi-disjunct top-level OR with absorbed sibling
+  //    `(A && C) || (A && B) || D`
+  runCase("rbsn_top_or_ok", {
+    bToC: aCond.and(cCond),
+    r1ToC: aCond.and(bCond),
+    extraC: dCond,
+    edgeGuard: bCond,
+    eCond: aCond.and(bCond).or(dCond.and(bCond)),
+    expectCycle: false,
+  });
+  runCase("rbsn_top_or_cyc", {
+    bToC: aCond.and(bCond),
+    r1ToC: aCond.and(cCond),
+    extraC: dCond,
+    edgeGuard: bCond,
+    eCond: aCond.and(bCond).or(dCond.and(bCond)),
+    expectCycle: true,
+  });
+
+  // 4. genuinely nested factored OR inside top-level OR `(A && (C || B)) || D`
+  //    via intermediate step `m` whose effective condition is `A && (C || B)`
+  for (
+    const [prefix, bToM, r1ToM, expectCycle] of [
+      ["rbsn_nested_ok", aCond.and(cCond), aCond.and(bCond), false],
+      ["rbsn_nested_cyc", aCond.and(bCond), aCond.and(cCond), true],
+    ] as const
+  ) {
+    const r1 = step({
+      id: `${prefix}_r1`,
+      name: `${prefix}_R1`,
+      run: "r1",
+      outputs: ["r"],
+    });
+    const b = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: r1.outputs.r.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: step.if(bCond.and(b.outputs.b.equals("1")))(d)
+        .outputs.d.equals("1"),
+      run: "c",
+    });
+    const m = step.dependsOn(c)(
+      step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" }),
+    );
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const items: StepLike[] = [
+      step.if(bToM).dependsOn(m)(b),
+      step.if(r1ToM).dependsOn(step.if(r1ToM)(m))(r1),
+      step.if(dCond)(c),
+      step.if(y).dependsOn(e)(r1),
+      step.if(aCond.and(bCond).or(dCond.and(bCond)))(e),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      if (expectCycle) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      } else {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_R1\n`) &&
+            out.indexOf(`- name: ${prefix}_R1\n`) <
+              out.indexOf(`- name: ${prefix}_B\n`),
+          true,
+        );
+      }
+    }
+  }
+
+  // 5. unabsorbed multi-literal OR `A && ((C1 && B2) || (B1 && C2) ||
+  //    (B1 && B2))` and multi-factor `A && (C1 || B1) && (C2 || B2)`
+  runCase("rbsn_unabsorbed_or_ok", {
+    bToC: aCond.and(c1Cond).and(b2Cond).or(aCond.and(b1Cond).and(c2Cond)),
+    r1ToC: aCond.and(b1Cond).and(b2Cond),
+    edgeGuard: b1Cond.and(b2Cond),
+    eCond: aCond.and(b1Cond).and(b2Cond),
+    expectCycle: false,
+  });
+  runCase("rbsn_unabsorbed_or_cyc", {
+    bToC: aCond.and(b1Cond).and(b2Cond),
+    r1ToC: aCond.and(c1Cond).and(b2Cond),
+    edgeGuard: b1Cond.and(b2Cond),
+    eCond: aCond.and(b1Cond).and(b2Cond),
+    expectCycle: true,
+  });
+  runCase("rbsn_multi_factor_ok", {
+    bToC: aCond.and(c1Cond).and(c2Cond)
+      .or(aCond.and(c1Cond).and(b2Cond))
+      .or(aCond.and(b1Cond).and(c2Cond)),
+    r1ToC: aCond.and(b1Cond).and(b2Cond),
+    edgeGuard: b1Cond.and(b2Cond),
+    eCond: aCond.and(b1Cond).and(b2Cond),
+    expectCycle: false,
+  });
+  runCase("rbsn_multi_factor_cyc", {
+    bToC: aCond.and(b1Cond).and(b2Cond),
+    r1ToC: aCond.and(c1Cond).and(c2Cond)
+      .or(aCond.and(c1Cond).and(b2Cond))
+      .or(aCond.and(b1Cond).and(c2Cond)),
+    edgeGuard: b1Cond.and(b2Cond),
+    eCond: aCond.and(b1Cond).and(b2Cond),
+    expectCycle: true,
+  });
+
+  // 6. status-bearing `edgeGuard = B && failure()` with both non-status
+  //    factored `A && (C || B)` and status-bearing `A && (C || (B && failure()))`
+  runCase("rbsn_edge_status_ok", {
+    bToC: aCond.and(cCond),
+    r1ToC: aCond.and(bCond),
+    edgeGuard: bCond.and(failure),
+    eCond: aCond.and(bCond).and(failure),
+    expectCycle: false,
+  });
+  runCase("rbsn_edge_status_cyc", {
+    bToC: aCond.and(bCond),
+    r1ToC: aCond.and(cCond),
+    edgeGuard: bCond.and(failure),
+    eCond: aCond.and(bCond).and(failure),
+    expectCycle: true,
+  });
+  runCase("rbsn_status_ok", {
+    bToC: aCond.and(cCond),
+    r1ToC: aCond.and(bCond).and(failure),
+    edgeGuard: bCond.and(failure),
+    eCond: aCond.and(bCond).and(failure),
+    expectCycle: false,
+  });
+  runCase("rbsn_status_cyc", {
+    bToC: aCond.and(bCond).and(failure),
+    r1ToC: aCond.and(cCond),
+    edgeGuard: bCond.and(failure),
+    eCond: aCond.and(bCond).and(failure),
+    expectCycle: true,
+  });
+});
