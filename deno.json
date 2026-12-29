@@ -15,7 +15,7 @@
   },
   "fmt": {
     "exclude": [
-      ".github/workflows/*.yml"
+      ".github/workflows/*.generated.yml"
     ]
   },
   "exports": {
