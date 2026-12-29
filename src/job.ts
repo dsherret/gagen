@@ -7371,6 +7371,7 @@ function causalStopNodes(
       fwd: readonly Condition[];
       unsubsumedDirect: Condition[];
       rawDirectStatus: Condition[];
+      postNonStatus: Condition[];
     } | undefined => {
       if (fwd.length === 0) return undefined;
       const preStatus: Condition[] = [];
@@ -7397,6 +7398,21 @@ function causalStopNodes(
                 !hasNonStatusDisjunct(b),
             )
           : undefined;
+      }
+      const postNonStatus: Condition[] = [];
+      for (const d of preNonStatus) {
+        const combined = curCfg != null ? combineAndConditions(d, curCfg) : d;
+        if (combined == null || isDeadCondition(combined)) continue;
+        for (const b of splitDistributedStatusBranches(toCondition(combined))) {
+          const dedup = deduplicateAndTerms(b);
+          if (
+            !isDeadCondition(dedup) &&
+            !isContradictoryCondition(dedup) &&
+            hasNonStatusDisjunct(dedup)
+          ) {
+            postNonStatus.push(dedup);
+          }
+        }
       }
       const buildDirectFrom = (
         statusInputs: readonly Condition[],
@@ -7440,7 +7456,7 @@ function causalStopNodes(
         ).statusKept
         : postCandidates;
       const rawDirectStatus = buildDirectFrom(preStatus);
-      return { fwd, unsubsumedDirect, rawDirectStatus };
+      return { fwd, unsubsumedDirect, rawDirectStatus, postNonStatus };
     };
 
     for (const { pred, forwarded, predProps, forwardFromPred } of candidates) {
@@ -7654,26 +7670,113 @@ function causalStopNodes(
               }
               return othersDirect;
             };
+            let othersPostAlways: Condition[] | undefined;
+            const getOthersPostAlways = (): readonly Condition[] => {
+              if (!othersPostAlways) {
+                const od = getOthersDirect();
+                othersPostAlways = od
+                  ? od.postNonStatus.map((d) =>
+                    deduplicateAndTerms(d.and(conditions.status.always()))
+                  )
+                  : [];
+              }
+              return othersPostAlways;
+            };
+            const buildCombinedDirect = (
+              itemDirect: NonNullable<ReturnType<typeof directStatusFrom>>,
+            ): { unsubsumed: Condition[]; raw: Condition[] } => {
+              const od = getOthersDirect();
+              const othersHasUnsubsumed = Boolean(
+                od && od.unsubsumedDirect.length > 0,
+              );
+              const itemHasUnsubsumed = itemDirect.unsubsumedDirect.length > 0;
+              // when either `others` or `item` carries unsubsumed status on
+              // `cur`, `others`'s own post-`curCfg` non-status branches cover
+              // status slices on `cur` without granting `always()` to `item`'s
+              // own non-status branches
+              const othersAlways = othersHasUnsubsumed || itemHasUnsubsumed
+                ? getOthersPostAlways()
+                : [];
+              return {
+                unsubsumed: itemHasUnsubsumed
+                  ? [
+                    ...(od?.unsubsumedDirect ?? []),
+                    ...othersAlways,
+                    ...itemDirect.unsubsumedDirect,
+                  ]
+                  : [],
+                raw: [
+                  ...(od?.rawDirectStatus ?? []),
+                  ...othersAlways,
+                  ...itemDirect.rawDirectStatus,
+                ],
+              };
+            };
 
             for (const item of groups[gIdx].items) {
-              const candidateCovers = (
+              const itemPredHasStatus = item.predProps.some(
+                containsStatusCheck,
+              );
+              let predAbsorptionNonStatus: Condition[] | undefined;
+              const getPredAbsorptionNonStatus = () => {
+                if (!predAbsorptionNonStatus) {
+                  predAbsorptionNonStatus = collectAbsorptionNonStatus(
+                    item.predProps,
+                  );
+                }
+                return predAbsorptionNonStatus;
+              };
+              // check whether `props` itself carries a status disjunct that
+              // stays unsubsumed on both `pred` and `cur`, so `item` supplies
+              // its own `hasUnabsorbedStatusCover` instead of borrowing from
+              // `others`
+              const propsHasLivePredStatus = (
+                props: readonly Condition[],
+                itemDirect: NonNullable<ReturnType<typeof directStatusFrom>>,
+              ): boolean => {
+                if (
+                  itemDirect.unsubsumedDirect.length === 0 ||
+                  !props.some(containsStatusCheck)
+                ) {
+                  return false;
+                }
+                const propStatusDisjuncts: Condition[] = [];
+                for (const p of props) {
+                  if (!containsStatusCheck(p)) continue;
+                  for (const b of splitDistributedStatusBranches(p)) {
+                    const d = deduplicateAndTerms(b);
+                    if (
+                      !isDeadCondition(d) &&
+                      !isContradictoryCondition(d) &&
+                      !hasNonStatusDisjunct(d)
+                    ) {
+                      propStatusDisjuncts.push(d);
+                    }
+                  }
+                }
+                if (propStatusDisjuncts.length === 0) return false;
+                const predAbs = getPredAbsorptionNonStatus();
+                const livePredStatus = predAbs.length > 0
+                  ? filterUnsubsumedStatusBranches(
+                    propStatusDisjuncts,
+                    propStatusDisjuncts,
+                    predAbs,
+                  ).statusKept
+                  : propStatusDisjuncts;
+                if (livePredStatus.length === 0) return false;
+                const statusPropDirect = directStatusFrom(
+                  item.forwardFromPred(livePredStatus),
+                );
+                return Boolean(
+                  statusPropDirect &&
+                    statusPropDirect.unsubsumedDirect.length > 0,
+                );
+              };
+              const propsCoversWithDirectStatus = (
                 props: readonly Condition[],
               ): boolean => {
-                const fwd = item.forwardFromPred(props);
-                return fwd.length > 0 &&
-                  coversWithConfig(
-                    [...others, ...fwd],
-                    curNeed,
-                    curCfg,
-                    extraAbsorptionNonStatus,
-                    cfgAbsorption,
-                  );
-              };
-              const nonStatusCoversWithDirectStatus = (
-                nonStatusNarrowed: Condition,
-              ): boolean => {
                 const itemDirect = directStatusFrom(
-                  item.forwardFromPred([nonStatusNarrowed]),
+                  item.forwardFromPred(props),
                 );
                 if (!itemDirect) return false;
                 if (
@@ -7703,30 +7806,202 @@ function causalStopNodes(
                 }
                 if (status.length === 0) return true;
                 if (itemDirect.rawDirectStatus.length === 0) return false;
-                const od = getOthersDirect();
-                const combinedUnsubsumed =
-                  itemDirect.unsubsumedDirect.length > 0
-                    ? [
-                      ...(od?.unsubsumedDirect ?? []),
-                      ...itemDirect.unsubsumedDirect,
-                    ]
-                    : [];
-                const combinedRaw = [
-                  ...(od?.rawDirectStatus ?? []),
-                  ...itemDirect.rawDirectStatus,
-                ];
+                if (propsHasLivePredStatus(props, itemDirect)) return true;
+                const combined = buildCombinedDirect(itemDirect);
                 for (const ub of status) {
                   if (
-                    combinedUnsubsumed.length > 0 &&
-                    coversCondition(combinedUnsubsumed, ub, postAbsorption)
+                    combined.unsubsumed.length > 0 &&
+                    coversCondition(combined.unsubsumed, ub, postAbsorption)
                   ) {
                     continue;
                   }
-                  if (!coversCondition(combinedRaw, ub, postAbsorption, [])) {
+                  if (!coversCondition(combined.raw, ub, postAbsorption, [])) {
                     return false;
                   }
                 }
                 return true;
+              };
+
+              const mergedPred = item.predProps.length > 0
+                ? simplifyOrConditions([...item.predProps])
+                : undefined;
+              const predBranches =
+                mergedPred != null && !isDeadCondition(mergedPred)
+                  ? expandOrBranches(mergedPred)
+                    .map(deduplicateAndTerms)
+                    .filter((b) => !isDeadCondition(b))
+                  : [];
+
+              const requireDirectStatus = itemPredHasStatus &&
+                predBranches.length > 0 &&
+                propsCoversWithDirectStatus(predBranches);
+              // when `predBranches` only covers part of `status` via direct
+              // status (and borrows `others`'s unsubsumed status on a sibling
+              // non-status slice), track the directly covered slices so subsets
+              // cannot drop `item`'s own direct status on those slices
+              const relevantDirectSlices: {
+                needSlice: Condition;
+                needSliceNonStatus: Condition | undefined;
+              }[] = [];
+              let predDirectHasUnsubsumed = false;
+              if (
+                !requireDirectStatus &&
+                itemPredHasStatus &&
+                predBranches.length > 0
+              ) {
+                const { status } = getSplitUncovered();
+                if (status.length > 0) {
+                  const predDirect = directStatusFrom(
+                    item.forwardFromPred(predBranches),
+                  );
+                  if (predDirect && predDirect.rawDirectStatus.length > 0) {
+                    predDirectHasUnsubsumed =
+                      predDirect.unsubsumedDirect.length > 0;
+                    const seenSlices = new Set<string>();
+                    for (const s of predDirect.rawDirectStatus) {
+                      const strippedS = stripStatusConjuncts(s);
+                      for (const ub of status) {
+                        const needSlice = strippedS != null
+                          ? deduplicateAndTerms(strippedS.and(ub))
+                          : ub;
+                        if (
+                          isDeadCondition(needSlice) ||
+                          isContradictoryCondition(needSlice) ||
+                          !coversCondition([s], needSlice, postAbsorption, [])
+                        ) {
+                          continue;
+                        }
+                        if (
+                          others.length > 0 &&
+                          coversWithConfig(
+                            others,
+                            needSlice,
+                            curCfg,
+                            extraAbsorptionNonStatus,
+                            cfgAbsorption,
+                          )
+                        ) {
+                          continue;
+                        }
+                        const sliceExpr = needSlice.toExpression();
+                        if (seenSlices.has(sliceExpr)) continue;
+                        seenSlices.add(sliceExpr);
+                        relevantDirectSlices.push({
+                          needSlice,
+                          needSliceNonStatus: stripStatusConjuncts(needSlice),
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+              const candidateCovers = (
+                props: readonly Condition[],
+              ): boolean => {
+                if (requireDirectStatus) {
+                  return propsCoversWithDirectStatus(props);
+                }
+                const fwd = item.forwardFromPred(props);
+                if (
+                  fwd.length === 0 ||
+                  !coversWithConfig(
+                    [...others, ...fwd],
+                    curNeed,
+                    curCfg,
+                    extraAbsorptionNonStatus,
+                    cfgAbsorption,
+                  )
+                ) {
+                  return false;
+                }
+                if (relevantDirectSlices.length > 0) {
+                  const itemDirect = directStatusFrom(fwd);
+                  if (!itemDirect) return false;
+                  if (propsHasLivePredStatus(props, itemDirect)) return true;
+                  const combined = buildCombinedDirect(itemDirect);
+                  for (
+                    const { needSlice, needSliceNonStatus }
+                      of relevantDirectSlices
+                  ) {
+                    if (
+                      needSliceNonStatus != null &&
+                      !coversWithConfig(
+                        fwd,
+                        needSliceNonStatus,
+                        curCfg,
+                        extraAbsorptionNonStatus,
+                        cfgAbsorption,
+                      ) &&
+                      !itemDirect.postNonStatus.some((d) =>
+                        coversCondition([needSliceNonStatus], d)
+                      )
+                    ) {
+                      continue;
+                    }
+                    if (
+                      combined.unsubsumed.length > 0 &&
+                      coversCondition(
+                        combined.unsubsumed,
+                        needSlice,
+                        postAbsorption,
+                      )
+                    ) {
+                      continue;
+                    }
+                    if (
+                      !coversCondition(
+                        combined.raw,
+                        needSlice,
+                        postAbsorption,
+                        [],
+                      )
+                    ) {
+                      return false;
+                    }
+                  }
+                }
+                return true;
+              };
+              const pieceHasDirectOutgoingStatus = (
+                piece: Condition,
+                pieceWithStatus: Condition,
+              ): boolean => {
+                const direct = directStatusFrom(item.forwardFromPred([piece]));
+                if (!direct) return false;
+                if (
+                  direct.unsubsumedDirect.length > 0 &&
+                  coversCondition(
+                    direct.unsubsumedDirect,
+                    pieceWithStatus,
+                    postAbsorption,
+                  )
+                ) {
+                  return true;
+                }
+                return direct.rawDirectStatus.length > 0 &&
+                  coversCondition(
+                    direct.rawDirectStatus,
+                    pieceWithStatus,
+                    postAbsorption,
+                    [],
+                  );
+              };
+              const pieceAvoidsDirectSlices = (piece: Condition): boolean => {
+                if (requireDirectStatus || relevantDirectSlices.length === 0) {
+                  return false;
+                }
+                const od = getOthersDirect();
+                if (
+                  (!od || od.unsubsumedDirect.length === 0) &&
+                  !predDirectHasUnsubsumed
+                ) {
+                  return false;
+                }
+                return relevantDirectSlices.every(({ needSlice }) => {
+                  const overlap = deduplicateAndTerms(piece.and(needSlice));
+                  return isDeadCondition(overlap) ||
+                    isContradictoryCondition(overlap);
+                });
               };
               // intersect a covering branch of `predProps` with `uncoveredNeed`
               // (stripping status checks not present in `cand`, or stripping
@@ -7757,38 +8032,279 @@ function causalStopNodes(
                         : nonStatusCand;
                       if (
                         !isDeadCondition(nonStatusNarrowed) &&
-                        !isContradictoryCondition(nonStatusNarrowed) &&
-                        nonStatusCoversWithDirectStatus(nonStatusNarrowed)
+                        !isContradictoryCondition(nonStatusNarrowed)
                       ) {
-                        return nonStatusNarrowed;
+                        if (candidateCovers([nonStatusNarrowed])) {
+                          return nonStatusNarrowed;
+                        }
+                        const {
+                          status: uncoveredStatus,
+                          nonStatus: uncoveredNonStatus,
+                        } = getSplitUncovered();
+                        if (uncoveredStatus.length > 0) {
+                          let splitLits: Condition[] | undefined;
+                          const getSplitLits = (): readonly Condition[] => {
+                            if (!splitLits) {
+                              const outgoingDirect = directStatusFrom(
+                                item.forwardFromPred([nonStatusNarrowed]),
+                              );
+                              splitLits = collectStatusBranchLiterals([
+                                cand,
+                                ...(outgoingDirect?.rawDirectStatus ?? []),
+                                ...(cfgStatusBranches ?? []),
+                              ]);
+                            }
+                            return splitLits;
+                          };
+                          const resolvePiece = (
+                            piece: Condition,
+                            statusBranch: Condition,
+                            depth: number,
+                            budget: { remaining: number },
+                            skipDirect = false,
+                          ):
+                            | { pieces: Condition[]; usedOutgoing: boolean }
+                            | undefined => {
+                            if (!skipDirect) {
+                              const withStatus = deduplicateAndTerms(
+                                piece.and(statusBranch),
+                              );
+                              if (
+                                !isDeadCondition(withStatus) &&
+                                !isContradictoryCondition(withStatus)
+                              ) {
+                                if (
+                                  pieceHasDirectOutgoingStatus(
+                                    piece,
+                                    withStatus,
+                                  ) ||
+                                  pieceAvoidsDirectSlices(piece)
+                                ) {
+                                  return {
+                                    pieces: [piece],
+                                    usedOutgoing: true,
+                                  };
+                                }
+                                if (
+                                  coversCondition(
+                                    [cand],
+                                    withStatus,
+                                    undefined,
+                                    [],
+                                  )
+                                ) {
+                                  return {
+                                    pieces: [withStatus],
+                                    usedOutgoing: false,
+                                  };
+                                }
+                              }
+                            }
+                            if (depth <= 0 || budget.remaining <= 0) {
+                              return undefined;
+                            }
+                            const lits = getSplitLits();
+                            if (lits.length === 0) return undefined;
+                            const pieceTerms = new Set(
+                              piece[internal.flattenAnd]().map((t) =>
+                                t.toExpression()
+                              ),
+                            );
+                            for (const lit of lits) {
+                              if (budget.remaining <= 0) break;
+                              const litExpr = lit.toExpression();
+                              const negLit = lit.not();
+                              const negExpr = negLit.toExpression();
+                              if (
+                                pieceTerms.has(litExpr) ||
+                                pieceTerms.has(negExpr)
+                              ) {
+                                continue;
+                              }
+                              const posPiece = deduplicateAndTerms(
+                                piece.and(lit),
+                              );
+                              const negPiece = deduplicateAndTerms(
+                                piece.and(negLit),
+                              );
+                              if (
+                                isDeadCondition(posPiece) ||
+                                isContradictoryCondition(posPiece) ||
+                                isDeadCondition(negPiece) ||
+                                isContradictoryCondition(negPiece)
+                              ) {
+                                continue;
+                              }
+                              budget.remaining--;
+                              const posRes = resolvePiece(
+                                posPiece,
+                                statusBranch,
+                                depth - 1,
+                                budget,
+                              );
+                              if (!posRes) continue;
+                              const negRes = resolvePiece(
+                                negPiece,
+                                statusBranch,
+                                depth - 1,
+                                budget,
+                              );
+                              if (!negRes) continue;
+                              return {
+                                pieces: [...posRes.pieces, ...negRes.pieces],
+                                usedOutgoing: posRes.usedOutgoing ||
+                                  negRes.usedOutgoing,
+                              };
+                            }
+                            return undefined;
+                          };
+                          const resolvedPieces: Condition[] = [];
+                          let allResolved = true;
+                          let anyUsedOutgoing = false;
+                          const budget = { remaining: 64 };
+                          for (const sb of uncoveredStatus) {
+                            const strippedSb = stripStatusConjuncts(sb);
+                            const basePiece = strippedSb != null
+                              ? deduplicateAndTerms(
+                                nonStatusCand.and(strippedSb),
+                              )
+                              : nonStatusCand;
+                            let sbRes:
+                              | { pieces: Condition[]; usedOutgoing: boolean }
+                              | undefined;
+                            if (
+                              !isDeadCondition(basePiece) &&
+                              !isContradictoryCondition(basePiece)
+                            ) {
+                              const baseWithStatus = deduplicateAndTerms(
+                                basePiece.and(sb),
+                              );
+                              if (
+                                !isDeadCondition(baseWithStatus) &&
+                                !isContradictoryCondition(baseWithStatus)
+                              ) {
+                                if (
+                                  pieceHasDirectOutgoingStatus(
+                                    basePiece,
+                                    baseWithStatus,
+                                  ) ||
+                                  pieceAvoidsDirectSlices(basePiece)
+                                ) {
+                                  sbRes = {
+                                    pieces: [basePiece],
+                                    usedOutgoing: true,
+                                  };
+                                } else if (
+                                  coversCondition(
+                                    [cand],
+                                    baseWithStatus,
+                                    undefined,
+                                    [],
+                                  )
+                                ) {
+                                  sbRes = {
+                                    pieces: [baseWithStatus],
+                                    usedOutgoing: false,
+                                  };
+                                }
+                              }
+                              for (
+                                let maxDepth = 1;
+                                maxDepth <= 2 && !sbRes;
+                                maxDepth++
+                              ) {
+                                sbRes = resolvePiece(
+                                  basePiece,
+                                  sb,
+                                  maxDepth,
+                                  budget,
+                                  true,
+                                );
+                              }
+                            } else {
+                              const directSb = deduplicateAndTerms(
+                                cand.and(sb),
+                              );
+                              if (
+                                !isDeadCondition(directSb) &&
+                                !isContradictoryCondition(directSb) &&
+                                coversCondition([cand], directSb, undefined, [])
+                              ) {
+                                sbRes = {
+                                  pieces: [directSb],
+                                  usedOutgoing: false,
+                                };
+                              }
+                            }
+                            if (!sbRes) {
+                              allResolved = false;
+                              break;
+                            }
+                            resolvedPieces.push(...sbRes.pieces);
+                            if (sbRes.usedOutgoing) anyUsedOutgoing = true;
+                          }
+                          if (allResolved && anyUsedOutgoing) {
+                            for (const nb of uncoveredNonStatus) {
+                              const nbNarrowed = deduplicateAndTerms(
+                                nonStatusCand.and(nb),
+                              );
+                              if (
+                                !isDeadCondition(nbNarrowed) &&
+                                !isContradictoryCondition(nbNarrowed)
+                              ) {
+                                resolvedPieces.push(nbNarrowed);
+                              }
+                            }
+                            if (
+                              resolvedPieces.length > 0 &&
+                              candidateCovers(resolvedPieces)
+                            ) {
+                              const combined = simplifyOrConditions(
+                                resolvedPieces,
+                              );
+                              if (
+                                combined != null && !isDeadCondition(combined)
+                              ) {
+                                return combined;
+                              }
+                            }
+                          }
+                        }
                       }
                     }
                   }
                 }
-                const target = !containsStatusCheck(cand) &&
-                    containsStatusCheck(uncoveredNeed)
+                const tryNarrow = (
+                  target: Condition | undefined,
+                ): Condition | undefined => {
+                  if (target == null || isDeadCondition(target)) {
+                    return undefined;
+                  }
+                  const intersected = deduplicateAndTerms(cand.and(target));
+                  if (
+                    isDeadCondition(intersected) ||
+                    isContradictoryCondition(intersected)
+                  ) {
+                    return undefined;
+                  }
+                  return coversCondition([cand], intersected, undefined, []) &&
+                      candidateCovers([intersected])
+                    ? intersected
+                    : undefined;
+                };
+                if (
+                  containsStatusCheck(cand) &&
+                  containsStatusCheck(uncoveredNeed)
+                ) {
+                  return tryNarrow(uncoveredNeed) ??
+                    tryNarrow(stripStatusConjuncts(uncoveredNeed)) ??
+                    cand;
+                }
+                const target = containsStatusCheck(uncoveredNeed)
                   ? stripStatusConjuncts(uncoveredNeed)
                   : uncoveredNeed;
-                if (target == null || isDeadCondition(target)) return cand;
-                const intersected = deduplicateAndTerms(cand.and(target));
-                if (
-                  isDeadCondition(intersected) ||
-                  isContradictoryCondition(intersected)
-                ) {
-                  return cand;
-                }
-                return candidateCovers([intersected]) ? intersected : cand;
+                return tryNarrow(target) ?? cand;
               };
-
-              const mergedPred = item.predProps.length > 0
-                ? simplifyOrConditions([...item.predProps])
-                : undefined;
-              const predBranches =
-                mergedPred != null && !isDeadCondition(mergedPred)
-                  ? expandOrBranches(mergedPred)
-                    .map(deduplicateAndTerms)
-                    .filter((b) => !isDeadCondition(b))
-                  : [];
 
               // prune `predProps` directly through `forwardFromPred` so
               // edge-added status checks never leak into `pred`'s need, and
@@ -8232,33 +8748,8 @@ function restrictNeedToForwarded(
   }
   let splitLiterals: Condition[] | undefined;
   const getSplitLiterals = (): readonly Condition[] => {
-    if (splitLiterals) return splitLiterals;
-    splitLiterals = [];
-    const seen = new Set<string>();
-    for (const f of forwarded) {
-      if (!containsStatusCheck(f)) continue;
-      for (const dist of splitDistributedStatusBranches(f)) {
-        if (!containsStatusCheck(dist)) continue;
-        for (const exp of expandOrBranches(dist, 32, true)) {
-          if (!containsStatusCheck(exp)) continue;
-          for (const term of exp[internal.flattenAnd]()) {
-            if (
-              containsStatusCheck(term) ||
-              isAlwaysTrue(term) ||
-              isAlwaysFalse(term) ||
-              hasAnyWrapperOnlySources(term) ||
-              term[internal.flattenOr]().length > 1
-            ) {
-              continue;
-            }
-            const expr = term.toExpression();
-            const negExpr = term.not().toExpression();
-            if (seen.has(expr) || seen.has(negExpr)) continue;
-            seen.add(expr);
-            splitLiterals.push(term);
-          }
-        }
-      }
+    if (!splitLiterals) {
+      splitLiterals = collectStatusBranchLiterals(forwarded);
     }
     return splitLiterals;
   };
@@ -8384,6 +8875,37 @@ function restrictNeedToForwarded(
     }
   }
   return simplifyOrConditions(branches) ?? conditions.isTrue();
+}
+
+function collectStatusBranchLiterals(conds: readonly Condition[]): Condition[] {
+  const literals: Condition[] = [];
+  const seen = new Set<string>();
+  for (const f of conds) {
+    if (!containsStatusCheck(f)) continue;
+    for (const dist of splitDistributedStatusBranches(f)) {
+      if (!containsStatusCheck(dist)) continue;
+      for (const exp of expandOrBranches(dist, 32, true)) {
+        if (!containsStatusCheck(exp)) continue;
+        for (const term of exp[internal.flattenAnd]()) {
+          if (
+            containsStatusCheck(term) ||
+            isAlwaysTrue(term) ||
+            isAlwaysFalse(term) ||
+            hasAnyWrapperOnlySources(term) ||
+            term[internal.flattenOr]().length > 1
+          ) {
+            continue;
+          }
+          const expr = term.toExpression();
+          const negExpr = term.not().toExpression();
+          if (seen.has(expr) || seen.has(negExpr)) continue;
+          seen.add(expr);
+          literals.push(term);
+        }
+      }
+    }
+  }
+  return literals;
 }
 
 function hasNonStatusDisjunct(cond: Condition): boolean {
