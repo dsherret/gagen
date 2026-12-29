@@ -13739,3 +13739,345 @@ Deno.test("composite nested Phase-1 dependsOn aligns phase1StepDepContexts with 
     );
   }
 });
+
+Deno.test("canReachInSim detects status-check resurrection cycles across simEntry and cumulative incoming branches", () => {
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const failure = conditions.status.failure();
+
+  // 4-step cycle: refB delivering `y` to `n` absorbs `y && failure()` and
+  // resurrects Phase-1 `x && failure() && d.d` on `n`
+  {
+    const a = step({ id: "sr_a", name: "SR_A", run: "a", outputs: ["a"] });
+    const d = step({ id: "sr_d", name: "SR_D", run: "d", outputs: ["d"] });
+    const b = step({ id: "sr_b", name: "SR_B", run: "b", outputs: ["b"] });
+    const n = step({ id: "sr_n", name: "SR_N", run: "n", outputs: ["n"] });
+    const refB = step.dependsOn(n)(b);
+    const items = [
+      step.if(y.and(refB.outputs.b.equals("1")))(a),
+      step.if(y.and(a.outputs.a.equals("1")))(d),
+      step.if(x)(n),
+      step.if(y.and(failure))(n),
+      step.if(x.and(failure).and(d.outputs.d.equals("1")))(n),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // 6-step variant: `y && k` and `y && !k` arrive via separate branches and
+    // complement-merge to `y` on `n`, triggering resurrection
+    const m1 = step({
+      id: "sr_m1",
+      name: "SR_M1",
+      if: n.outputs.n.equals("1"),
+      run: "m1",
+    });
+    const m2 = step({
+      id: "sr_m2",
+      name: "SR_M2",
+      if: n.outputs.n.equals("1"),
+      run: "m2",
+    });
+    const refBSplit = step.dependsOn(step.if(k)(m1), step.if(k.not())(m2))(b);
+    const splitItems = [
+      step.if(y.and(refBSplit.outputs.b.equals("1")))(a),
+      step.if(y.and(a.outputs.a.equals("1")))(d),
+      step.if(x)(n),
+      step.if(y.and(failure))(n),
+      step.if(x.and(failure).and(d.outputs.d.equals("1")))(n),
+    ];
+    for (const list of [splitItems, [...splitItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // Phase-2 StepRef.if variant: `q` is inside the SCC via absorbed `n -> q`,
+    // delivers `x && failure() && d.d` via live Phase-2 edge `q -> n`, and
+    // resurrects when `m1` + `m2` merge to `y`
+    const refN = step.if(failure.and(d.outputs.d.equals("1")))(n);
+    const q = step({
+      id: "sr_q",
+      name: "SR_Q",
+      if: x.and(refN.outputs.n.equals("1")),
+      run: "q",
+      outputs: ["q"],
+    });
+    const phase2Items = [
+      step.if(y.and(refBSplit.outputs.b.equals("1")))(a),
+      step.if(y.and(a.outputs.a.equals("1")))(d),
+      q,
+      step.if(x)(n),
+      step.if(x.and(q.outputs.q.equals("1")))(n),
+      step.if(y.and(failure))(n),
+    ];
+    for (const list of [phase2Items, [...phase2Items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // complement-before-absorption order in `getBaseSimContexts`: `x && failure()`
+    // + `x && !failure()` merges to `always() && x` first, leaving
+    // `x && failure() && d.d` resurrectable when `y` arrives
+    const compOrderItems = [
+      step.if(y.and(refB.outputs.b.equals("1")))(a),
+      step.if(y.and(a.outputs.a.equals("1")))(d),
+      step.if(x)(n),
+      step.if(x.and(failure))(n),
+      step.if(x.and(failure.not()))(n),
+      step.if(x.and(failure).and(d.outputs.d.equals("1")))(n),
+      step.if(y.and(failure))(n),
+    ];
+    for (const list of [compOrderItems, [...compOrderItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // un-entered intermediate step does not drop `x && y` under `x`, preserving
+    // the `x && y` + `!x && y` -> `y` merge on `n`
+    const w = expr("matrix.w").equals("1");
+    const nMid = step({ id: "sr_nm", name: "SR_NM", run: "nm" });
+    const refNMid = step.dependsOn(n)(nMid);
+    const refBUnentered = step.dependsOn(
+      step.if(x)(refNMid),
+      step.if(x.and(y))(refNMid),
+      step.if(x.not().and(y))(refNMid),
+    )(b);
+    const unenteredItems = [
+      step.if(refBUnentered.outputs.b.equals("1"))(a),
+      step.if(a.outputs.a.equals("1"))(d),
+      step.if(z)(n),
+      step.if(y.and(failure))(n),
+      step.if(z.and(failure).and(d.outputs.d.equals("1")))(n),
+    ];
+    for (const list of [unenteredItems, [...unenteredItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // merged incoming branches forward down dependsOn/config.if intersections:
+    // `y` + `!y` merges to `true` before intersecting `y || z`, delivering
+    // `y` and `z` to `n` to absorb both `y && failure()` and `z && failure()`
+    const p = expr("matrix.p").equals("1");
+    const mGate = step({
+      id: "sr_mg",
+      name: "SR_MG",
+      if: y.or(z),
+      run: "mg",
+    });
+    const refMGate = step.dependsOn(n)(mGate);
+    const refBMergeFwd = step.dependsOn(
+      step.if(y)(refMGate),
+      step.if(y.not())(refMGate),
+    )(b);
+    const mergeFwdItems = [
+      step.if(refBMergeFwd.outputs.b.equals("1"))(a),
+      step.if(a.outputs.a.equals("1"))(d),
+      step.if(p)(n),
+      step.if(y.and(failure))(n),
+      step.if(z.and(failure))(n),
+      step.if(p.and(failure).and(d.outputs.d.equals("1")))(n),
+    ];
+    for (const list of [mergeFwdItems, [...mergeFwdItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // acyclic controls:
+    // 1. an unabsorbed sibling status check `z && failure()` on `n` keeps
+    //    `x && failure() && d.d` absorbed even if `y` arrives
+    const out = stepsYaml([
+      step.if(y.and(refB.outputs.b.equals("1")))(a),
+      step.if(y.and(a.outputs.a.equals("1")))(d),
+      step.if(x)(n),
+      step.if(y.and(failure))(n),
+      step.if(z.and(failure))(n),
+      step.if(x.and(failure).and(d.outputs.d.equals("1")))(n),
+    ]);
+    assertEquals(out.includes("- name: SR_B\n"), false);
+    assertEquals(out.includes("steps.sr_b.outputs.b"), false);
+    assertEquals(
+      out.indexOf("- name: SR_A\n") < out.indexOf("- name: SR_D\n"),
+      true,
+    );
+
+    // 2. non-vacuous acyclic controls hung off a mutually-resurrected `fa -> fb`
+    //    scaffold (where a false `true` from `canReachInSim` leaves phantom
+    //    `fb -> fd` live in `curSim` and throws a cycle)
+    const ok = conditions.status.success();
+    const notOk = ok.not();
+    const always = conditions.status.always();
+    const u = step({ id: "sr_u", name: "SR_U", run: "u", outputs: ["u"] });
+    const v = step({ id: "sr_v", name: "SR_V", run: "v", outputs: ["v"] });
+    const fa = step({ id: "sr_fa", name: "SR_FA", run: "a", outputs: ["a"] });
+    const fb = step({ id: "sr_fb", name: "SR_FB", run: "b", outputs: ["b"] });
+    const fb2 = step({
+      id: "sr_fb2",
+      name: "SR_FB2",
+      run: "b2",
+      outputs: ["b2"],
+    });
+    const fc = step({ id: "sr_fc", name: "SR_FC", run: "c", outputs: ["c"] });
+    const fd = step({ id: "sr_fd", name: "SR_FD", run: "d", outputs: ["d"] });
+
+    // 2a. non-step complement merge `p && u.u || p && !u.u` -> `p` stays in
+    //     base contexts so unrelated `z` from `fa -> fb -> nMerge` does not
+    //     falsely resurrect `p && failure() && fd.d`
+    const nMerge = step({ id: "sr_nm2", name: "SR_NM2", run: "nm2" });
+    const outNonStepMerge = stepsYaml([
+      step.if(x.and(notOk).and(fb.outputs.b.equals("1")))(fa),
+      step.if(z.and(fb.outputs.b.equals("1")))(fa),
+      step.if(x.and(ok)).dependsOn(nMerge)(fb),
+      step.if(x.and(ok).and(fd.outputs.d.equals("1")))(fb),
+      step.if(p.and(u.outputs.u.equals("1")))(nMerge),
+      step.if(p.and(u.outputs.u.equals("1").not()))(nMerge),
+      step.if(y.and(failure))(nMerge),
+      step.if(p.and(failure).and(fd.outputs.d.equals("1")))(nMerge),
+      step.if(w.and(ok))(fc),
+      step.if(w.and(ok).and(fa.outputs.a.equals("1")))(fc),
+      step.if(x.and(notOk))(fc),
+      step.if(z)(fc),
+      step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
+    ]);
+    assertEquals(outNonStepMerge.includes("- name: SR_U\n"), false);
+    assertEquals(outNonStepMerge.includes("steps.sr_fd.outputs.d"), false);
+    assertEquals(
+      outNonStepMerge.indexOf("- name: SR_FA\n") <
+          outNonStepMerge.indexOf("- name: SR_FC\n") &&
+        outNonStepMerge.indexOf("- name: SR_FC\n") <
+          outNonStepMerge.indexOf("- name: SR_FD\n"),
+      true,
+    );
+
+    // 2b. tautologies with absorbed status checks (`k || !k || (failure() && u.u)`,
+    //     `true || (failure() && u.u)`, and `u.u || !u.u || (failure() && v.v)`)
+    //     preserve `always()` when only non-status `p` (Phase 1) and `y`
+    //     (`canReachInSim`) arrive on `nAlways`, while `fb -> fb2` carries
+    //     `y && x && !ok` to trigger phantom `fb2 -> fd` if `fa -> fb` is kept
+    const nAlways = step({
+      id: "sr_na",
+      name: "SR_NA",
+      if: always.or(fd.outputs.d.equals("1")),
+      run: "na",
+    });
+    for (
+      const tautologyBase of [
+        [
+          step.if(k)(nAlways),
+          step.if(k.not())(nAlways),
+          step.if(failure.and(u.outputs.u.equals("1")))(nAlways),
+        ],
+        [
+          step.if(conditions.isTrue())(nAlways),
+          step.if(failure.and(u.outputs.u.equals("1")))(nAlways),
+        ],
+        [
+          step.if(u.outputs.u.equals("1"))(nAlways),
+          step.if(u.outputs.u.equals("1").not())(nAlways),
+          step.if(failure.and(v.outputs.v.equals("1")))(nAlways),
+        ],
+      ]
+    ) {
+      const outAlways = stepsYaml([
+        step.if(y.and(fb.outputs.b.equals("1")))(fa),
+        step.if(p).dependsOn(nAlways, step.if(x.and(notOk))(fb2))(fb),
+        step.if(y.and(x).and(ok))(fb2),
+        step.if(y.and(x).and(ok).and(fd.outputs.d.equals("1")))(fb2),
+        ...tautologyBase,
+        step.if(w.and(ok))(fc),
+        step.if(w.and(ok).and(fa.outputs.a.equals("1")))(fc),
+        step.if(y)(fc),
+        step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
+      ]);
+      assertEquals(outAlways.includes("- name: SR_U\n"), false);
+      assertEquals(outAlways.includes("- name: SR_V\n"), false);
+      assertEquals(outAlways.includes("steps.sr_fd.outputs.d"), false);
+      assertEquals(
+        outAlways.indexOf("- name: SR_FA\n") <
+            outAlways.indexOf("- name: SR_FC\n") &&
+          outAlways.indexOf("- name: SR_FC\n") <
+            outAlways.indexOf("- name: SR_FD\n"),
+        true,
+      );
+    }
+
+    // 2c. pre-merge `[x && ok, x && !ok]` stays intact alongside absorbed
+    //     `always() && x && u.u`, so duplicate incoming `x && !ok` deduplicates
+    //     to `always() && x` and keeps `fm.config.if` (`always() || fd.d`) absorbed
+    const fm = step({
+      id: "sr_fm",
+      name: "SR_FM",
+      if: always.or(fd.outputs.d.equals("1")),
+      run: "fm",
+      outputs: ["m"],
+    });
+    const refFM = step.dependsOn(fd)(fm);
+    const outPreMerge = stepsYaml([
+      step.if(x.and(notOk).and(fb.outputs.b.equals("1")))(fa),
+      step.if(x.and(ok)).dependsOn(fm)(fb),
+      step.if(x.and(ok).and(refFM.outputs.m.equals("1")))(fb),
+      step.if(x.and(notOk))(fm),
+      step.if(always.and(x).and(u.outputs.u.equals("1")))(fm),
+      step.if(w.and(ok))(fc),
+      step.if(w.and(ok).and(fa.outputs.a.equals("1")))(fc),
+      step.if(x.and(notOk))(fc),
+      step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
+    ]);
+    assertEquals(outPreMerge.includes("- name: SR_U\n"), false);
+    assertEquals(outPreMerge.includes("steps.sr_fd.outputs.d"), false);
+    assertEquals(
+      outPreMerge.indexOf("- name: SR_FA\n") <
+          outPreMerge.indexOf("- name: SR_FC\n") &&
+        outPreMerge.indexOf("- name: SR_FC\n") <
+          outPreMerge.indexOf("- name: SR_FD\n"),
+      true,
+    );
+
+    // 2d. raw `basePhase1` (`x && ok && fd.d` under `x && ok`) does not phantom-
+    //     resurrect when `fa -> fb -> fb2` delivers both `x && !ok` and an
+    //     absorbed `x && !ok && z && fd.d`
+    const refFB = step.dependsOn(
+      fb2,
+      step.if(z.and(fd.outputs.d.equals("1")))(fb2),
+    )(fb);
+    const outNoPhantom = stepsYaml([
+      step.if(x.and(notOk).and(refFB.outputs.b.equals("1")))(fa),
+      step.if(z)(fb2),
+      step.if(x.and(ok))(fb2),
+      step.if(x.and(ok).and(fd.outputs.d.equals("1")))(fb2),
+      step.if(w.and(ok))(fc),
+      step.if(w.and(ok).and(fa.outputs.a.equals("1")))(fc),
+      step.if(x.and(notOk))(fc),
+      step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
+    ]);
+    assertEquals(outNoPhantom.includes("- name: SR_FB\n"), false);
+    assertEquals(outNoPhantom.includes("steps.sr_fd.outputs.d"), false);
+    assertEquals(
+      outNoPhantom.indexOf("- name: SR_FA\n") <
+          outNoPhantom.indexOf("- name: SR_FC\n") &&
+        outNoPhantom.indexOf("- name: SR_FC\n") <
+          outNoPhantom.indexOf("- name: SR_FD\n"),
+      true,
+    );
+  }
+});
