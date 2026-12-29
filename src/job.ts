@@ -420,12 +420,11 @@ function pushDirectContextForEntry(
   const cond = toCondition(context);
   if (isAlwaysFalse(cond)) return;
   // an unconditional listing blocks status-check propagation, so drop
-  // status-check branches when recording direct or propagated-direct contexts
+  // status-check disjuncts while keeping non-status disjuncts inside factored
+  // conjunctions
   if (dropStatusChecks && containsStatusCheck(cond)) {
-    for (const branch of splitPropagatedOrBranches(cond)) {
-      if (!containsStatusCheck(branch) && !isAlwaysFalse(branch)) {
-        pushDirectContext(list, branch, roots, unwidened, ambiguous);
-      }
+    for (const branch of stripUncondStatusBranches(cond)) {
+      pushDirectContext(list, branch, roots, unwidened, ambiguous);
     }
     return;
   }
@@ -483,7 +482,7 @@ function recordUncondTriggerRoot(
     return;
   }
   const c = toCondition(cond);
-  if (isDeadCondition(c)) return;
+  if (isDeadCondition(c) || !containsStatusCheck(c)) return;
   for (const branch of splitPropagatedOrBranches(c)) {
     if (!containsStatusCheck(branch) || isDeadCondition(branch)) continue;
     targetEntry.uncondTriggerRoots ??= [];
@@ -4260,6 +4259,107 @@ function splitDistributedStatusBranches(cond: Condition): Condition[] {
     }
   }
   return result;
+}
+
+/**
+ * Extracts non-status disjunctive branches for a globally unconditional step,
+ * preserving non-status slices inside factored conjunctions such as
+ * `x && (a || (b && failure()))` while dropping all status-check disjuncts.
+ */
+function stripUncondStatusBranches(cond: Condition): Condition[] {
+  const result: Condition[] = [];
+  for (const branch of splitPropagatedOrBranches(cond)) {
+    const stripped = extractNonStatusFromBranch(branch);
+    if (stripped != null && !isAlwaysFalse(stripped)) {
+      result.push(stripped);
+    }
+  }
+  return result.length > 1 ? deduplicateConditions(result) : result;
+}
+
+function extractNonStatusFromBranch(cond: Condition): Condition | undefined {
+  if (isAlwaysFalse(cond) || isContradictoryCondition(cond)) return undefined;
+  if (!containsStatusCheck(cond)) return cond;
+  if (!hasWrapperOnlySources(cond, "||")) {
+    const orTerms = cond[internal.flattenOr]();
+    if (orTerms.length > 1) {
+      const kept: Condition[] = [];
+      for (const t of orTerms) {
+        const sub = extractNonStatusFromBranch(t);
+        if (sub != null && !isAlwaysFalse(sub)) kept.push(sub);
+      }
+      if (kept.length === 0) return undefined;
+      return orConditions(deduplicateConditions(kept));
+    }
+  }
+  if (!hasWrapperOnlySources(cond, "&&")) {
+    const andTerms = cond[internal.flattenAnd]();
+    if (andTerms.length > 1) {
+      const kept: Condition[] = [];
+      for (const t of andTerms) {
+        const sub = extractNonStatusFromBranch(t);
+        if (sub == null || isAlwaysFalse(sub)) return undefined;
+        kept.push(sub);
+      }
+      let result = kept[0];
+      for (let i = 1; i < kept.length; i++) {
+        result = result.and(kept[i]);
+      }
+      result = deduplicateAndTerms(result);
+      if (isAlwaysFalse(result) || isContradictoryCondition(result)) {
+        return undefined;
+      }
+      return result;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Classifies whether a condition contains at least one live (non-dead,
+ * non-contradictory, non-skipped) non-status or status-bearing disjunct in
+ * O(size) time without exponentially distributing factored conjunctions.
+ */
+function classifyLiveBranches(
+  cond: Condition,
+  isSkipped: (b: Condition) => boolean,
+): { hasNonStatus: boolean; hasStatus: boolean } {
+  if (isDeadCondition(cond) || isContradictoryCondition(cond)) {
+    return { hasNonStatus: false, hasStatus: false };
+  }
+  if (!hasWrapperOnlySources(cond, "||")) {
+    const orTerms = cond[internal.flattenOr]();
+    if (orTerms.length > 1) {
+      let hasNonStatus = false;
+      let hasStatus = false;
+      for (const t of orTerms) {
+        const sub = classifyLiveBranches(t, isSkipped);
+        if (sub.hasNonStatus) hasNonStatus = true;
+        if (sub.hasStatus) hasStatus = true;
+        if (hasNonStatus && hasStatus) break;
+      }
+      return { hasNonStatus, hasStatus };
+    }
+  }
+  if (!hasWrapperOnlySources(cond, "&&")) {
+    const andTerms = cond[internal.flattenAnd]();
+    if (andTerms.length > 1) {
+      let allNonStatus = true;
+      let anyStatus = false;
+      for (const t of andTerms) {
+        const sub = classifyLiveBranches(t, isSkipped);
+        if (!sub.hasNonStatus && !sub.hasStatus) {
+          return { hasNonStatus: false, hasStatus: false };
+        }
+        if (!sub.hasNonStatus) allNonStatus = false;
+        if (sub.hasStatus) anyStatus = true;
+      }
+      return { hasNonStatus: allNonStatus, hasStatus: anyStatus };
+    }
+  }
+  if (isSkipped(cond)) return { hasNonStatus: false, hasStatus: false };
+  const hasStatus = containsStatusCheck(cond);
+  return { hasNonStatus: !hasStatus, hasStatus };
 }
 
 /**
@@ -9413,9 +9513,7 @@ function createDependsOnSim(
         const c = toCondition(cond);
         if (isDeadCondition(c)) return false;
         if (isGlobalUncond && containsStatusCheck(c)) {
-          branchesToApply = splitPropagatedOrBranches(c).filter(
-            (b) => !containsStatusCheck(b) && !isDeadCondition(b),
-          );
+          branchesToApply = stripUncondStatusBranches(c);
           if (branchesToApply.length === 0) return false;
         } else {
           branchesToApply = [c];
@@ -9545,12 +9643,10 @@ function createDependsOnSim(
       if (entry?.uncondTriggerRoots) {
         for (const dc of entry.uncondTriggerRoots) {
           if (!rootsAllowed(dc.roots, step) || dc.cond == null) continue;
-          const hasLiveTrigger = splitPropagatedOrBranches(toCondition(dc.cond))
-            .some(
-              (b) =>
-                !isDeadCondition(b) &&
-                !(directSeed.skipDirectBranch?.(step, b) ?? false),
-            );
+          const hasLiveTrigger = classifyLiveBranches(
+            toCondition(dc.cond),
+            (b) => directSeed.skipDirectBranch?.(step, b) ?? false,
+          ).hasStatus;
           if (hasLiveTrigger) enqueueDelivery(step, dc.roots);
         }
       }
@@ -9615,22 +9711,21 @@ function createDependsOnSim(
           }
           const c = toCondition(dc.cond);
           if (isDeadCondition(c)) continue;
-          const rawBranches = splitPropagatedOrBranches(c).filter(
-            (b) =>
-              !isDeadCondition(b) &&
-              !(dep !== directSeed.keepFrom &&
-                (directSeed.skipDirectBranch?.(dep, b) ?? false)),
-          );
-          if (rawBranches.length === 0) continue;
+          const isSkippedForDep = (b: Condition): boolean =>
+            isDeadCondition(b) ||
+            (dep !== directSeed.keepFrom &&
+              (directSeed.skipDirectBranch?.(dep, b) ?? false));
+          const rawBranches = (
+            depIsGlobalUncond && containsStatusCheck(c)
+              ? stripUncondStatusBranches(c)
+              : splitPropagatedOrBranches(c)
+          ).filter((b) => !isSkippedForDep(b));
           let seededAny = false;
-          let hasUncondStatusTrigger = false;
           let prop = canWiden ? allPropagated.get(dep) : undefined;
           for (const branch of rawBranches) {
             if (addSeedContext(dep, branch, owner)) {
               seededAny = true;
-              if (
-                canWiden && (!depIsGlobalUncond || !containsStatusCheck(branch))
-              ) {
+              if (canWiden) {
                 if (!prop) {
                   prop = [];
                   allPropagated.set(dep, prop);
@@ -9638,14 +9733,15 @@ function createDependsOnSim(
                 prop.push(branch);
                 dirty.add(dep);
               }
-            } else if (
-              dc.widensDep &&
-              depIsGlobalUncond &&
-              containsStatusCheck(branch)
-            ) {
-              hasUncondStatusTrigger = true;
             }
           }
+          const hasUncondStatusTrigger = Boolean(
+            !seededAny &&
+              dc.widensDep &&
+              depIsGlobalUncond &&
+              containsStatusCheck(c) &&
+              classifyLiveBranches(c, isSkippedForDep).hasStatus,
+          );
           if (seededAny || hasUncondStatusTrigger) {
             enqueueDelivery(dep, dc.roots);
           }
@@ -9682,9 +9778,12 @@ function createDependsOnSim(
         } else {
           const c = toCondition(dc.cond);
           if (isDeadCondition(c)) continue;
-          const validBranches = splitPropagatedOrBranches(c).filter(
+          const validBranches = (
+            isGlobalUncond && containsStatusCheck(c)
+              ? stripUncondStatusBranches(c)
+              : splitPropagatedOrBranches(c)
+          ).filter(
             (b) =>
-              (!isGlobalUncond || !containsStatusCheck(b)) &&
               !isDeadCondition(b) &&
               !(directSeed.skipDirectBranch?.(step, b) ?? false),
           );
@@ -9945,13 +10044,14 @@ function createDependsOnSim(
         target !== directSeed.keepFrom
       ? directSeed.skipDirectBranch
       : undefined;
-    const branches = splitPropagatedOrBranches(cond);
+    const branches = blockGlobalUncondStatus && containsStatusCheck(cond)
+      ? stripUncondStatusBranches(cond)
+      : splitPropagatedOrBranches(cond);
     if (
       directSeed?.recordKeepFromStepBranches &&
       target === directSeed.keepFrom
     ) {
       for (const branch of branches) {
-        if (blockGlobalUncondStatus && containsStatusCheck(branch)) continue;
         recordKeepFromBranch(branch, sender);
       }
     }
@@ -9983,9 +10083,7 @@ function createDependsOnSim(
     // leaves an un-entered step with empty `contexts` (which evaluates as
     // unconditional in `effectiveConditionOf`)
     const allowedBranches = branches.filter(
-      (b) =>
-        !(blockGlobalUncondStatus && containsStatusCheck(b)) &&
-        !skipBranch?.(target, b),
+      (b) => !skipBranch?.(target, b),
     );
     if (allowedBranches.length === 0) return false;
     const entry = existing ?? ensureSimEntry(target);

@@ -21532,3 +21532,512 @@ Deno.test("findMinimal and forwardPropGroup match factored and merged suppressor
     }
   }
 });
+
+Deno.test("unconditional steps preserve non-status slices of factored status-bearing conditions", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const failure = conditions.status.failure();
+
+  // 1. direct factored status-bearing delivery onto a globally unconditional
+  //    step (`u.dependsOn(e)`), including nested factors and >256-branch products
+  {
+    let wideUCond: Condition = expr("matrix.a0").equals("1").or(
+      expr("matrix.b0").equals("1").and(failure),
+    );
+    let wideCCond: Condition = expr("matrix.a0").equals("1");
+    for (let i = 1; i < 9; i++) {
+      const ai = expr(`matrix.a${i}`).equals("1");
+      const bi = expr(`matrix.b${i}`).equals("1");
+      wideUCond = wideUCond.and(ai.or(bi.and(failure)));
+      wideCCond = wideCCond.and(ai);
+    }
+
+    for (
+      const { prefix, uCond, cCond } of [
+        {
+          prefix: "usf_basic",
+          uCond: x.and(a.or(b.and(failure))),
+          cCond: x.and(a),
+        },
+        {
+          prefix: "usf_nested",
+          uCond: x.and(y.or(k.and(failure))).and(a.or(b.and(failure))),
+          cCond: x.and(y).and(a),
+        },
+        {
+          prefix: "usf_wide",
+          uCond: wideUCond,
+          cCond: wideCCond,
+        },
+      ]
+    ) {
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const u = step({
+        id: `${prefix}_u`,
+        name: `${prefix}_U`,
+        run: "u",
+        outputs: ["u"],
+      });
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        run: "c",
+        outputs: ["c"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: u.outputs.u.equals("1").and(c.outputs.c.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const r = step({ id: `${prefix}_r`, name: `${prefix}_R`, run: "r" });
+      const items: StepLike[] = [
+        u,
+        step.dependsOn(
+          step.if(uCond)(u.dependsOn(e)),
+          step.if(cCond)(step.if(dRef.outputs.d.equals("1"))(c)),
+        )(r),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_E\n`) &&
+            out.indexOf(`- name: ${prefix}_E\n`) <
+              out.indexOf(`- name: ${prefix}_U\n`),
+          true,
+        );
+      }
+    }
+  }
+
+  // 2. unconditional step with its own `e -> d` dependency across Phase-1
+  //    directContexts, Phase-2 propagatedDirect, in-SCC `applyBranch`, and
+  //    in-SCC `deliveryQueue`: non-status `x && a` resolves acyclically while
+  //    the status-bearing disjunct `x && b && failure()` stays blocked
+  {
+    const buildOwnDepCase = (
+      prefix: string,
+      mode: "direct" | "phase2" | "inscc_apply" | "inscc_delivery",
+      cCond: Condition,
+    ): StepLike[] => {
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+        outputs: ["e"],
+      });
+      const u = step({
+        id: `${prefix}_u`,
+        name: `${prefix}_U`,
+        if: e.outputs.e.equals("1"),
+        run: "u",
+        outputs: ["u"],
+      });
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        run: "c",
+        outputs: ["c"],
+      });
+      const r = step({ id: `${prefix}_r`, name: `${prefix}_R`, run: "r" });
+      const factored = x.and(a.or(b.and(failure)));
+
+      if (mode === "direct") {
+        const bStep = step({
+          id: `${prefix}_b`,
+          name: `${prefix}_B`,
+          if: u.outputs.u.equals("1").and(c.outputs.c.equals("1")),
+          run: "b",
+          outputs: ["b"],
+        });
+        const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+        return [
+          u,
+          step.dependsOn(
+            step.if(factored)(u),
+            step.if(cCond)(step.if(dRef.outputs.d.equals("1"))(c)),
+          )(r),
+        ];
+      }
+
+      if (mode === "phase2") {
+        const bStep = step({
+          id: `${prefix}_b`,
+          name: `${prefix}_B`,
+          if: u.outputs.u.equals("1").and(c.outputs.c.equals("1")),
+          run: "b",
+          outputs: ["b"],
+        });
+        const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+        const mid = step({
+          id: `${prefix}_mid`,
+          name: `${prefix}_MID`,
+          run: "mid",
+          outputs: ["m"],
+        });
+        const q = step({
+          id: `${prefix}_q`,
+          name: `${prefix}_Q`,
+          if: factored.and(mid.outputs.m.equals("1")),
+          run: "q",
+        });
+        return [
+          u,
+          step.dependsOn(
+            q,
+            step.if(y).dependsOn(u)(mid),
+            step.if(cCond)(step.if(dRef.outputs.d.equals("1"))(c)),
+          )(r),
+        ];
+      }
+
+      const m = step({
+        id: `${prefix}_m`,
+        name: `${prefix}_M`,
+        if: mode === "inscc_apply"
+          ? factored.and(u.outputs.u.equals("1"))
+          : undefined,
+        run: "m",
+        outputs: ["m"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: u.outputs.u.equals("1")
+          .and(c.outputs.c.equals("1"))
+          .and(m.outputs.m.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      return [
+        u,
+        step.dependsOn(
+          mode === "inscc_apply" ? m : step.if(factored)(m.dependsOn(u)),
+          step.if(cCond)(step.if(dRef.outputs.d.equals("1"))(c)),
+        )(r),
+      ];
+    };
+
+    for (
+      const mode of [
+        "direct",
+        "phase2",
+        "inscc_apply",
+        "inscc_delivery",
+      ] as const
+    ) {
+      const okPrefix = `usf_${mode}_ok`;
+      const okItems = buildOwnDepCase(okPrefix, mode, x.and(a));
+      for (const list of [okItems, [...okItems].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${okPrefix}_B\n`), false);
+        assertEquals(out.includes(`steps.${okPrefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${okPrefix}_D\n`) <
+              out.indexOf(`- name: ${okPrefix}_E\n`) &&
+            out.indexOf(`- name: ${okPrefix}_E\n`) <
+              out.indexOf(`- name: ${okPrefix}_U\n`),
+          true,
+        );
+      }
+
+      const cycItems = buildOwnDepCase(
+        `usf_${mode}_cyc`,
+        mode,
+        x.and(b).and(failure),
+      );
+      for (const list of [cycItems, [...cycItems].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+  }
+
+  // 3. wrapper-only `&&` / `||` step sources and contradictory non-status
+  //    slices inside factored status-bearing conditions must not leak or
+  //    widen to `isTrue()` on globally unconditional steps
+  {
+    const z = expr("matrix.z").equals("1");
+    for (
+      const { prefix, isOrWrapper } of [
+        { prefix: "usf_wand", isOrWrapper: false },
+        { prefix: "usf_wor", isOrWrapper: true },
+      ]
+    ) {
+      const s = step({
+        id: `${prefix}_s`,
+        name: `${prefix}_S`,
+        run: "s",
+        outputs: ["o"],
+      });
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+        outputs: ["e"],
+      });
+      const u = step({
+        id: `${prefix}_u`,
+        name: `${prefix}_U`,
+        if: e.outputs.e.equals("1"),
+        run: "u",
+        outputs: ["u"],
+      });
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        run: "c",
+        outputs: ["c"],
+      });
+      const bStep = step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: u.outputs.u.equals("1").and(c.outputs.c.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const r = step({ id: `${prefix}_r`, name: `${prefix}_R`, run: "r" });
+      const untypedS = expr(`steps.${prefix}_s.outputs.o`).equals("1");
+      const typedFactored = isOrWrapper
+        ? a.or(untypedS.and(failure))
+        : x.and(a.or(untypedS.and(failure)));
+      const rawFactored = new ExpressionValue(
+        typedFactored.toExpression(),
+        s,
+      );
+      const items: StepLike[] = [
+        s,
+        u,
+        step.dependsOn(
+          step.if(typedFactored)(u),
+          step.if(rawFactored)(u),
+          step.if(z)(step.if(dRef.outputs.d.equals("1"))(c)),
+        )(r),
+      ];
+      for (const list of [items, [...items].reverse()]) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
+    }
+
+    // contradictory non-status slice `s.o == '1' && s.o != '1'` inside a
+    // satisfiable factored condition `s.o == '1' && (s.o != '1' || (b && failure()))`
+    const s = step({
+      id: "usf_con_s",
+      name: "usf_con_S",
+      run: "s",
+      outputs: ["o"],
+    });
+    const d = step({
+      id: "usf_con_d",
+      name: "usf_con_D",
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: "usf_con_e",
+      name: "usf_con_E",
+      if: d.outputs.d.equals("1"),
+      run: "e",
+      outputs: ["e"],
+    });
+    const u = step({
+      id: "usf_con_u",
+      name: "usf_con_U",
+      if: e.outputs.e.equals("1"),
+      run: "u",
+      outputs: ["u"],
+    });
+    const c = step({
+      id: "usf_con_c",
+      name: "usf_con_C",
+      run: "c",
+      outputs: ["c"],
+    });
+    const bStep = step({
+      id: "usf_con_b",
+      name: "usf_con_B",
+      if: u.outputs.u.equals("1").and(c.outputs.c.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const r = step({ id: "usf_con_r", name: "usf_con_R", run: "r" });
+    const items: StepLike[] = [
+      s,
+      u,
+      step.dependsOn(
+        step.if(
+          s.outputs.o.equals("1").and(
+            s.outputs.o.notEquals("1").or(b.and(failure)),
+          ),
+        )(u),
+        step.if(x.and(b).and(failure))(step.if(dRef.outputs.d.equals("1"))(c)),
+      )(r),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 4. >256-branch factored status trigger on globally unconditional `u`
+  //    through `uncondTriggerRoots` and in-SCC `widensDep` `deliveryQueue`
+  //    when the non-status disjunct carries a cyclic step reference
+  {
+    const b8 = expr("matrix.b8").equals("1");
+    for (
+      const mode of ["uncond_trigger", "inscc_delivery_trigger"] as const
+    ) {
+      const prefix = `usf_${mode}`;
+      const d = step({
+        id: `${prefix}_d`,
+        name: `${prefix}_D`,
+        run: "d",
+        outputs: ["d"],
+      });
+      const e = step({
+        id: `${prefix}_e`,
+        name: `${prefix}_E`,
+        if: d.outputs.d.equals("1"),
+        run: "e",
+      });
+      const u = step({
+        id: `${prefix}_u`,
+        name: `${prefix}_U`,
+        run: "u",
+        outputs: ["u"],
+      });
+      const c = step({
+        id: `${prefix}_c`,
+        name: `${prefix}_C`,
+        run: "c",
+        outputs: ["c"],
+      });
+      const m = step({
+        id: `${prefix}_m`,
+        name: `${prefix}_M`,
+        run: "m",
+        outputs: ["m"],
+      });
+      const bStep = mode === "uncond_trigger"
+        ? step({
+          id: `${prefix}_b`,
+          name: `${prefix}_B`,
+          if: u.outputs.u.equals("1").and(c.outputs.c.equals("1")),
+          run: "b",
+          outputs: ["b"],
+        })
+        : step({
+          id: `${prefix}_b`,
+          name: `${prefix}_B`,
+          if: u.outputs.u.equals("1")
+            .and(c.outputs.c.equals("1"))
+            .and(m.outputs.m.equals("1")),
+          run: "b",
+          outputs: ["b"],
+        });
+      const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+      const cyc = step({
+        id: `${prefix}_cyc`,
+        name: `${prefix}_CYC`,
+        if: bStep.outputs.b.equals("1"),
+        run: "cyc",
+        outputs: ["o"],
+      });
+
+      const factors: Condition[] = [];
+      let needCond: Condition = expr("matrix.a0").equals("1");
+      for (let i = 0; i < 8; i++) {
+        const ai = expr(`matrix.a${i}`).equals("1");
+        const bi = expr(`matrix.b${i}`).equals("1");
+        factors.push(ai.or(bi.and(failure)));
+        if (i > 0) needCond = needCond.and(ai);
+      }
+      // place the cyclic factor in the middle so breadth-first expansion of
+      // outer factors hits a 256-branch cap before reaching it
+      factors.splice(4, 0, cyc.outputs.o.equals("1").or(b8.and(failure)));
+      let wideCond: Condition = factors[0];
+      for (let i = 1; i < factors.length; i++) {
+        wideCond = wideCond.and(factors[i]);
+      }
+      needCond = needCond.and(b8).and(failure);
+
+      const uRef = step.if(wideCond)(u.dependsOn(e));
+      const p = step({ id: `${prefix}_p`, name: `${prefix}_P`, run: "p" });
+      const r = step({ id: `${prefix}_r`, name: `${prefix}_R`, run: "r" });
+      const items: StepLike[] = mode === "uncond_trigger"
+        ? [
+          u,
+          step.dependsOn(
+            step.if(uRef.outputs.u.equals("1"))(p),
+            step.if(needCond)(step.if(dRef.outputs.d.equals("1"))(c)),
+          )(r),
+        ]
+        : [
+          u,
+          step.dependsOn(
+            step.if(m.dependsOn(uRef).outputs.m.equals("1"))(p),
+            step.if(needCond)(step.if(dRef.outputs.d.equals("1"))(c)),
+          )(r),
+        ];
+      for (const list of [items, [...items].reverse()]) {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_E\n`) &&
+            out.indexOf(`- name: ${prefix}_E\n`) <
+              out.indexOf(`- name: ${prefix}_U\n`),
+          true,
+        );
+      }
+    }
+  }
+});
