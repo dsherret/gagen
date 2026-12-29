@@ -23500,3 +23500,659 @@ Deno.test("resolveBranchSenderNeed narrows factored ORs inside senderNeed", () =
     expectCycle: true,
   });
 });
+
+Deno.test("causalStopNodes strips blocked target disjuncts from unsplit OR contexts and edge conditions", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const x1 = expr("matrix.x1").equals("1");
+  const x2 = expr("matrix.x2").equals("1");
+  const y1 = expr("matrix.y1").equals("1");
+  const y2 = expr("matrix.y2").equals("1");
+  const k = expr("matrix.k").equals("1");
+
+  const stepBlock = (yaml: string, name: string): string => {
+    const marker = `- name: ${name}\n`;
+    const start = yaml.indexOf(marker);
+    assertEquals(start >= 0, true);
+    const next = yaml.indexOf("\n      - name: ", start + marker.length);
+    return next >= 0 ? yaml.slice(start, next) : yaml.slice(start);
+  };
+
+  const runDualBlocked = (
+    prefix: string,
+    opts: {
+      makeGp1If?: (b2Out: ExpressionValue) => Condition;
+      makeGp2If?: (b2Out: ExpressionValue) => Condition;
+      makeGp1ConfigIf?: (b2Out: ExpressionValue) => Condition;
+      makeGp2ConfigIf?: (b2Out: ExpressionValue) => Condition;
+      makeGp1Edge?: (b2Out: ExpressionValue) => Condition;
+      makeGp2Edge?: (b2Out: ExpressionValue) => Condition;
+      s1Need: Condition;
+      s2Need: Condition;
+      expectCycle: boolean;
+    },
+  ) => {
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const e3 = step({
+      id: `${prefix}_e3`,
+      name: `${prefix}_E3`,
+      if: d.outputs.d.equals("1"),
+      run: "e3",
+    });
+    const e4 = step({
+      id: `${prefix}_e4`,
+      name: `${prefix}_E4`,
+      if: d.outputs.d.equals("1"),
+      run: "e4",
+    });
+    const b2 = step({
+      id: `${prefix}_b2`,
+      name: `${prefix}_B2`,
+      run: "b2",
+      outputs: ["b2"],
+    });
+    const gp1 = step({
+      id: `${prefix}_gp1`,
+      name: `${prefix}_GP1`,
+      ...(opts.makeGp1ConfigIf
+        ? { if: opts.makeGp1ConfigIf(b2.outputs.b2) }
+        : {}),
+      run: "gp1",
+      outputs: ["gp1"],
+    });
+    const gp2 = step({
+      id: `${prefix}_gp2`,
+      name: `${prefix}_GP2`,
+      ...(opts.makeGp2ConfigIf
+        ? { if: opts.makeGp2ConfigIf(b2.outputs.b2) }
+        : {}),
+      run: "gp2",
+      outputs: ["gp2"],
+    });
+    const b1 = step({
+      id: `${prefix}_b1`,
+      name: `${prefix}_B1`,
+      if: gp1.outputs.gp1.equals("1").and(gp2.outputs.gp2.equals("1")),
+      run: "b1",
+      outputs: ["b1"],
+    });
+    const dRef1 = step.if(b1.outputs.b1.equals("1"))(d);
+    const dRef2 = step.if(b2.outputs.b2.equals("1"))(d);
+    const s1 = step({
+      id: `${prefix}_s1`,
+      name: `${prefix}_S1`,
+      if: dRef1.outputs.d.equals("1"),
+      run: "s1",
+    });
+    const s2 = step({
+      id: `${prefix}_s2`,
+      name: `${prefix}_S2`,
+      if: dRef2.outputs.d.equals("1"),
+      run: "s2",
+    });
+    const gp1Deps = step.dependsOn(
+      step.if(
+        opts.makeGp1Edge ? opts.makeGp1Edge(b2.outputs.b2) : opts.s1Need,
+      )(s1),
+      step.if(k.and(opts.s1Need))(e1),
+    );
+    const gp2Deps = step.dependsOn(
+      step.if(
+        opts.makeGp2Edge ? opts.makeGp2Edge(b2.outputs.b2) : opts.s2Need,
+      )(s2),
+      step.if(k.and(opts.s2Need))(e3),
+    );
+    const items: StepLike[] = [
+      opts.makeGp1If
+        ? step.if(opts.makeGp1If(b2.outputs.b2))(gp1Deps(gp1))
+        : gp1Deps(gp1),
+      opts.makeGp2If
+        ? step.if(opts.makeGp2If(b2.outputs.b2))(gp2Deps(gp2))
+        : gp2Deps(gp2),
+      step.if(y1).dependsOn(step.if(y1)(s1))(b2),
+      step.if(y2).dependsOn(step.if(y2)(s2))(b1),
+      step.if(k.not().and(opts.s1Need).or(y1))(e2),
+      step.if(k.not().and(opts.s2Need).or(y2))(e4),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      if (opts.expectCycle) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      } else {
+        const out = stepsYaml(list);
+        const dBlock = stepBlock(out, `${prefix}_D`);
+        assertEquals(dBlock.includes(`steps.${prefix}_b1`), false);
+        assertEquals(dBlock.includes(`steps.${prefix}_b2`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_S1\n`) &&
+            out.indexOf(`- name: ${prefix}_S1\n`) <
+              out.indexOf(`- name: ${prefix}_GP1\n`) &&
+            out.indexOf(`- name: ${prefix}_GP1\n`) <
+              out.indexOf(`- name: ${prefix}_B1\n`) &&
+            out.indexOf(`- name: ${prefix}_S1\n`) <
+              out.indexOf(`- name: ${prefix}_B2\n`) &&
+            out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_S2\n`) &&
+            out.indexOf(`- name: ${prefix}_S2\n`) <
+              out.indexOf(`- name: ${prefix}_B1\n`),
+          true,
+        );
+      }
+    }
+  };
+
+  // 1. unsplit OR Phase-1 context `x || b2.b2 == '1'` preserves independent `x`
+  runDualBlocked("btf_or_ok", {
+    makeGp1If: (b2Out) => x1.or(b2Out.equals("1")),
+    makeGp2If: (b2Out) => x2.or(b2Out.equals("1")),
+    s1Need: x1,
+    s2Need: x2,
+    expectCycle: false,
+  });
+
+  // 2. factored OR Phase-1 context `a && (x || b2.b2 == '1')` preserves `a && x`
+  runDualBlocked("btf_factored_ok", {
+    makeGp1If: (b2Out) => a.and(x1.or(b2Out.equals("1"))),
+    makeGp2If: (b2Out) => a.and(x2.or(b2Out.equals("1"))),
+    s1Need: a.and(x1),
+    s2Need: a.and(x2),
+    expectCycle: false,
+  });
+
+  // 3. unsplit OR dependsOn edge condition `x || b2.b2 == '1'` preserves `x`
+  runDualBlocked("btf_edge_or_ok", {
+    makeGp1If: () => x1,
+    makeGp2If: () => x2,
+    makeGp1ConfigIf: () => x1,
+    makeGp2ConfigIf: () => x2,
+    makeGp1Edge: (b2Out) => x1.or(b2Out.equals("1")),
+    makeGp2Edge: (b2Out) => x2.or(b2Out.equals("1")),
+    s1Need: x1,
+    s2Need: x2,
+    expectCycle: false,
+  });
+
+  // 3b. unsplit OR `config.if: x || b2.b2 == '1'` (unconditional and
+  //     conditional listings) preserves independent `x`
+  runDualBlocked("btf_cfg_uncond_ok", {
+    makeGp1ConfigIf: (b2Out) => x1.or(b2Out.equals("1")),
+    makeGp2ConfigIf: (b2Out) => x2.or(b2Out.equals("1")),
+    s1Need: x1,
+    s2Need: x2,
+    expectCycle: false,
+  });
+  runDualBlocked("btf_cfg_cond_ok", {
+    makeGp1If: () => a,
+    makeGp2If: () => a,
+    makeGp1ConfigIf: (b2Out) => x1.or(b2Out.equals("1")),
+    makeGp2ConfigIf: (b2Out) => x2.or(b2Out.equals("1")),
+    s1Need: a.and(x1),
+    s2Need: a.and(x2),
+    expectCycle: false,
+  });
+
+  // 4. Phase-2 condition-source edges (`cleanCondEdgeForwarded`) with unsplit
+  //    OR contexts (`predSim.contexts`), `config.if` (`eff`), and `StepRef.if`
+  //    edge conditions
+  const z = expr("matrix.z").equals("1");
+  const runDualBlockedCondEdge = (
+    prefix: string,
+    opts: {
+      mode: "ctx" | "ref" | "cfg";
+      useAnd: boolean;
+      expectCycle: boolean;
+    },
+  ) => {
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const e3 = step({
+      id: `${prefix}_e3`,
+      name: `${prefix}_E3`,
+      if: d.outputs.d.equals("1"),
+      run: "e3",
+    });
+    const e4 = step({
+      id: `${prefix}_e4`,
+      name: `${prefix}_E4`,
+      if: d.outputs.d.equals("1"),
+      run: "e4",
+    });
+    const b2 = step({
+      id: `${prefix}_b2`,
+      name: `${prefix}_B2`,
+      run: "b2",
+      outputs: ["b2"],
+    });
+    const dRef2 = step.if(b2.outputs.b2.equals("1"))(d);
+    const s2 = step({
+      id: `${prefix}_s2`,
+      name: `${prefix}_S2`,
+      if: dRef2.outputs.d.equals("1"),
+      run: "s2",
+      outputs: ["s2"],
+    });
+    const mix = (x: Condition) =>
+      opts.useAnd
+        ? x.and(b2.outputs.b2.equals("1"))
+        : x.or(b2.outputs.b2.equals("1"));
+    const gp2 = step({
+      id: `${prefix}_gp2`,
+      name: `${prefix}_GP2`,
+      if: opts.mode === "ref"
+        ? x2.and(step.if(mix(x2))(s2).outputs.s2.equals("1"))
+        : opts.mode === "cfg"
+        ? opts.useAnd
+          ? step.if(x2)(s2).outputs.s2.equals("1")
+            .and(b2.outputs.b2.equals("1"))
+            .or(z)
+          : x2.and(step.if(x2)(s2).outputs.s2.equals("1"))
+            .or(b2.outputs.b2.equals("1"))
+        : step.if(x2)(s2).outputs.s2.equals("1"),
+      run: "gp2",
+      outputs: ["gp2"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["p1"],
+    });
+    const b1 = step({
+      id: `${prefix}_b1`,
+      name: `${prefix}_B1`,
+      if: p1.outputs.p1.equals("1").and(gp2.outputs.gp2.equals("1")),
+      run: "b1",
+      outputs: ["b1"],
+    });
+    const dRef1 = step.if(b1.outputs.b1.equals("1"))(d);
+    const s1 = step({
+      id: `${prefix}_s1`,
+      name: `${prefix}_S1`,
+      if: dRef1.outputs.d.equals("1"),
+      run: "s1",
+      outputs: ["s1"],
+    });
+    const gp1 = step({
+      id: `${prefix}_gp1`,
+      name: `${prefix}_GP1`,
+      if: opts.mode === "ref"
+        ? x1.and(step.if(mix(x1))(s1).outputs.s1.equals("1"))
+        : opts.mode === "cfg"
+        ? opts.useAnd
+          ? step.if(x1)(s1).outputs.s1.equals("1")
+            .and(b2.outputs.b2.equals("1"))
+            .or(z)
+          : x1.and(step.if(x1)(s1).outputs.s1.equals("1"))
+            .or(b2.outputs.b2.equals("1"))
+        : step.if(x1)(s1).outputs.s1.equals("1"),
+      run: "gp1",
+      outputs: ["gp1"],
+    });
+    const items: StepLike[] = [
+      step.if(opts.mode === "ctx" ? mix(x1) : x1).dependsOn(
+        step.if(opts.mode === "ctx" ? mix(x1) : x1)(gp1),
+        step.if(k.and(x1))(e1),
+      )(p1),
+      step.if(opts.mode === "ctx" ? mix(x2) : x2).dependsOn(
+        step.if(k.and(x2))(e3),
+      )(gp2),
+      step.if(y1).dependsOn(step.if(y1)(s1))(b2),
+      step.if(y2).dependsOn(step.if(y2)(s2))(b1),
+      step.if(k.not().and(x1).or(y1))(e2),
+      step.if(k.not().and(x2).or(y2))(e4),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      if (opts.expectCycle) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      } else {
+        const out = stepsYaml(list);
+        const dBlock = stepBlock(out, `${prefix}_D`);
+        assertEquals(dBlock.includes(`steps.${prefix}_b1`), false);
+        assertEquals(dBlock.includes(`steps.${prefix}_b2`), false);
+      }
+    }
+  };
+  runDualBlockedCondEdge("btf_cond_ctx_ok", {
+    mode: "ctx",
+    useAnd: false,
+    expectCycle: false,
+  });
+  runDualBlockedCondEdge("btf_cond_ctx_cyc", {
+    mode: "ctx",
+    useAnd: true,
+    expectCycle: true,
+  });
+  runDualBlockedCondEdge("btf_cond_ref_ok", {
+    mode: "ref",
+    useAnd: false,
+    expectCycle: false,
+  });
+  runDualBlockedCondEdge("btf_cond_ref_cyc", {
+    mode: "ref",
+    useAnd: true,
+    expectCycle: true,
+  });
+  runDualBlockedCondEdge("btf_cond_cfg_ok", {
+    mode: "cfg",
+    useAnd: false,
+    expectCycle: false,
+  });
+  runDualBlockedCondEdge("btf_cond_cfg_cyc", {
+    mode: "cfg",
+    useAnd: true,
+    expectCycle: true,
+  });
+
+  // 5. cyclic probes: `&&`-coupled `x && b2.b2 == '1'` (context, config.if,
+  //    edge) must not preserve a false cover
+  runDualBlocked("btf_and_cyc", {
+    makeGp1If: (b2Out) => x1.and(b2Out.equals("1")),
+    makeGp2If: (b2Out) => x2.and(b2Out.equals("1")),
+    s1Need: x1,
+    s2Need: x2,
+    expectCycle: true,
+  });
+  runDualBlocked("btf_cfg_and_cyc", {
+    makeGp1ConfigIf: (b2Out) => x1.and(b2Out.equals("1")),
+    makeGp2ConfigIf: (b2Out) => x2.and(b2Out.equals("1")),
+    s1Need: x1,
+    s2Need: x2,
+    expectCycle: true,
+  });
+  runDualBlocked("btf_edge_and_cyc", {
+    makeGp1If: () => x1,
+    makeGp2If: () => x2,
+    makeGp1ConfigIf: () => x1,
+    makeGp2ConfigIf: () => x2,
+    makeGp1Edge: (b2Out) => x1.and(b2Out.equals("1")),
+    makeGp2Edge: (b2Out) => x2.and(b2Out.equals("1")),
+    s1Need: x1,
+    s2Need: x2,
+    expectCycle: true,
+  });
+
+  // 6. contradiction-after-stripping status probes across `stripBlockedBranches`,
+  //    `propagatableOfContexts`, `cleanCondEdgeForwarded` (`eff` and `targetCond`),
+  //    and `forwardedDownDepEdge`: dead `a && !a && failure()` must not supply a
+  //    false unabsorbed status cover in `coversCondition`
+  const failure = conditions.status.failure();
+  const runContradictionProbe = (
+    mode: "strip" | "prop_ctx" | "cond_eff" | "cond_ref" | "dep_edge",
+  ) => {
+    const prefix = `btf_contra_${mode}`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const eSucc1 = step({
+      id: `${prefix}_es1`,
+      name: `${prefix}_ES1`,
+      if: d.outputs.d.equals("1"),
+      run: "es1",
+    });
+    const eSucc2 = step({
+      id: `${prefix}_es2`,
+      name: `${prefix}_ES2`,
+      if: d.outputs.d.equals("1"),
+      run: "es2",
+    });
+    const e1a = step({
+      id: `${prefix}_e1a`,
+      name: `${prefix}_E1A`,
+      if: d.outputs.d.equals("1"),
+      run: "e1a",
+    });
+    const e1b = step({
+      id: `${prefix}_e1b`,
+      name: `${prefix}_E1B`,
+      if: d.outputs.d.equals("1"),
+      run: "e1b",
+    });
+    const e2a = step({
+      id: `${prefix}_e2a`,
+      name: `${prefix}_E2A`,
+      if: d.outputs.d.equals("1"),
+      run: "e2a",
+    });
+    const e2b = step({
+      id: `${prefix}_e2b`,
+      name: `${prefix}_E2B`,
+      if: d.outputs.d.equals("1"),
+      run: "e2b",
+    });
+    const r1 = step({ id: `${prefix}_r1`, name: `${prefix}_R1`, run: "r1" });
+    const r2 = step({ id: `${prefix}_r2`, name: `${prefix}_R2`, run: "r2" });
+    const b1 = step({
+      id: `${prefix}_b1`,
+      name: `${prefix}_B1`,
+      if: y2,
+      run: "b1",
+      outputs: ["b1"],
+    });
+    const b2 = step({
+      id: `${prefix}_b2`,
+      name: `${prefix}_B2`,
+      if: y1,
+      run: "b2",
+      outputs: ["b2"],
+    });
+    const dRef1 = step.if(b1.outputs.b1.equals("1"))(d);
+    const dRef2 = step.if(b2.outputs.b2.equals("1"))(d);
+    const s1 = step({
+      id: `${prefix}_s1`,
+      name: `${prefix}_S1`,
+      if: dRef1.outputs.d.equals("1"),
+      run: "s1",
+      outputs: ["s1"],
+    });
+    const s2 = step({
+      id: `${prefix}_s2`,
+      name: `${prefix}_S2`,
+      if: dRef2.outputs.d.equals("1"),
+      run: "s2",
+      outputs: ["s2"],
+    });
+
+    let items: StepLike[];
+    if (mode === "prop_ctx" || mode === "cond_eff") {
+      const m1 = step({
+        id: `${prefix}_m1`,
+        name: `${prefix}_M1`,
+        run: "m1",
+        outputs: ["m1"],
+      });
+      const m2 = step({
+        id: `${prefix}_m2`,
+        name: `${prefix}_M2`,
+        run: "m2",
+        outputs: ["m2"],
+      });
+      const m1Ref = m1.dependsOn(step.if(x1)(s1));
+      const m2Ref = m2.dependsOn(step.if(x2)(s2));
+      const gp1 = step({
+        id: `${prefix}_gp1`,
+        name: `${prefix}_GP1`,
+        if: mode === "cond_eff"
+          ? a.not().and(failure).and(m1.outputs.m1.equals("1"))
+          : a.not().and(failure),
+        run: "gp1",
+      });
+      const gp2 = step({
+        id: `${prefix}_gp2`,
+        name: `${prefix}_GP2`,
+        if: mode === "cond_eff"
+          ? a.not().and(failure).and(m2.outputs.m2.equals("1"))
+          : a.not().and(failure),
+        run: "gp2",
+      });
+      const gpIf = a.or(b2.outputs.b2.equals("1"));
+      items = [
+        step.if(x1).dependsOn(m1Ref)(r1),
+        step.if(x2).dependsOn(m2Ref)(r2),
+        step.if(x1.or(y1))(eSucc1),
+        step.if(x2.or(y2))(eSucc2),
+        step.if(gpIf).dependsOn(
+          ...(mode === "prop_ctx" ? [m1Ref] : []),
+          step.if(x1.and(failure))(e1a),
+        )(gp1),
+        step.if(gpIf).dependsOn(
+          ...(mode === "prop_ctx" ? [m2Ref] : []),
+          step.if(x2.and(failure))(e2a),
+        )(gp2),
+        step.if(y1).dependsOn(step.if(y1)(s1))(b2),
+        step.if(y2).dependsOn(
+          step.if(y2)(s2),
+          step.if(y2.and(a))(gp1),
+          step.if(y2.and(a))(gp2),
+        )(b1),
+      ];
+    } else {
+      const s3 = step({
+        id: `${prefix}_s3`,
+        name: `${prefix}_S3`,
+        if: d.outputs.d.equals("1"),
+        run: "s3",
+      });
+      const s4 = step({
+        id: `${prefix}_s4`,
+        name: `${prefix}_S4`,
+        if: d.outputs.d.equals("1"),
+        run: "s4",
+      });
+      const makeTrap = (x: Condition) =>
+        a.not().or(x.and(b2.outputs.b2.equals("1"))).and(failure);
+      if (mode === "strip" || mode === "dep_edge") {
+        const gp1 = step({
+          id: `${prefix}_gp1`,
+          name: `${prefix}_GP1`,
+          run: "gp1",
+        });
+        const gp2 = step({
+          id: `${prefix}_gp2`,
+          name: `${prefix}_GP2`,
+          run: "gp2",
+        });
+        items = [
+          step.if(x1).dependsOn(s1)(r1),
+          step.if(x2).dependsOn(s2)(r2),
+          step.if(x1.or(y1))(eSucc1),
+          step.if(x2.or(y2))(eSucc2),
+          step.if(
+            mode === "strip"
+              ? k.not().and(a).and(a.not().or(x1)).and(failure)
+              : k.not().and(a).and(failure),
+          )(e1b),
+          step.if(
+            mode === "strip"
+              ? k.not().and(a).and(a.not().or(x2)).and(failure)
+              : k.not().and(a).and(failure),
+          )(e2b),
+          step.if(mode === "strip" ? a.and(makeTrap(x1)) : a).dependsOn(
+            mode === "dep_edge" ? step.if(makeTrap(x1))(s1) : s1,
+            step.if(k.and(failure))(e1a),
+          )(gp1),
+          step.if(mode === "strip" ? a.and(makeTrap(x2)) : a).dependsOn(
+            mode === "dep_edge" ? step.if(makeTrap(x2))(s2) : s2,
+            step.if(k.and(failure))(e2a),
+          )(gp2),
+          step.if(y1).dependsOn(step.if(y1)(s3))(b2),
+          step.if(y2).dependsOn(
+            step.if(y2)(s4),
+            step.if(y2.and(a))(gp1),
+            step.if(y2.and(a))(gp2),
+          )(b1),
+        ];
+      } else {
+        const gp1 = step({
+          id: `${prefix}_gp1`,
+          name: `${prefix}_GP1`,
+          if: step.if(makeTrap(x1))(s1).outputs.s1.equals("1"),
+          run: "gp1",
+        });
+        const gp2 = step({
+          id: `${prefix}_gp2`,
+          name: `${prefix}_GP2`,
+          if: step.if(makeTrap(x2))(s2).outputs.s2.equals("1"),
+          run: "gp2",
+        });
+        items = [
+          step.if(x1).dependsOn(s1)(r1),
+          step.if(x2).dependsOn(s2)(r2),
+          step.if(x1.or(y1))(eSucc1),
+          step.if(x2.or(y2))(eSucc2),
+          step.if(k.not().and(a).and(failure))(e1b),
+          step.if(k.not().and(a).and(failure))(e2b),
+          step.if(a).dependsOn(step.if(k.and(failure))(e1a))(gp1),
+          step.if(a).dependsOn(step.if(k.and(failure))(e2a))(gp2),
+          step.if(y1).dependsOn(step.if(y1)(s3))(b2),
+          step.if(y2).dependsOn(
+            step.if(y2)(s4),
+            step.if(y2.and(a))(gp1),
+            step.if(y2.and(a))(gp2),
+          )(b1),
+        ];
+      }
+    }
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  };
+  for (
+    const mode of [
+      "strip",
+      "prop_ctx",
+      "cond_eff",
+      "cond_ref",
+      "dep_edge",
+    ] as const
+  ) {
+    runContradictionProbe(mode);
+  }
+});

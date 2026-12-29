@@ -6917,6 +6917,57 @@ function causalStopNodes(
     return false;
   };
 
+  const stripBlockedBranches = (cond: Condition): Condition | undefined => {
+    if (isDeadCondition(cond) || isContradictoryCondition(cond)) {
+      return undefined;
+    }
+    if (!hasBlockedTargetSource(cond)) return cond;
+    if (!hasWrapperOnlySources(cond, "||")) {
+      const orTerms = cond[internal.flattenOr]();
+      if (orTerms.length > 1) {
+        const kept: Condition[] = [];
+        for (const t of orTerms) {
+          const sub = stripBlockedBranches(t);
+          if (sub != null && !isDeadCondition(sub)) kept.push(sub);
+        }
+        if (kept.length === 0) return undefined;
+        return orConditions(deduplicateConditions(kept));
+      }
+    }
+    if (!hasWrapperOnlySources(cond, "&&")) {
+      const andTerms = cond[internal.flattenAnd]();
+      if (andTerms.length > 1) {
+        const kept: Condition[] = [];
+        for (const t of andTerms) {
+          const sub = stripBlockedBranches(t);
+          if (sub == null || isDeadCondition(sub)) return undefined;
+          kept.push(sub);
+        }
+        let conj = kept[0];
+        for (let i = 1; i < kept.length; i++) {
+          conj = conj.and(kept[i]);
+        }
+        conj = deduplicateAndTerms(conj);
+        if (isDeadCondition(conj) || isContradictoryCondition(conj)) {
+          return undefined;
+        }
+        return conj;
+      }
+    }
+    return undefined;
+  };
+
+  const filterNonBlockedContexts = (
+    contexts: readonly ConditionLike[],
+  ): Condition[] => {
+    const kept: Condition[] = [];
+    for (const ctx of contexts) {
+      const stripped = stripBlockedBranches(toCondition(ctx));
+      if (stripped != null) kept.push(stripped);
+    }
+    return kept;
+  };
+
   const propagatableOfContexts = (
     step: Step<string>,
     baseEntry: GraphEntry,
@@ -6927,28 +6978,50 @@ function causalStopNodes(
     if (baseEntry.hasUnconditionalContext) {
       if (excludeBlocked) {
         const eff = effectiveConditionOf(step, baseEntry);
-        if (eff != null && hasBlockedTargetSource(eff)) return [];
+        if (eff != null && hasBlockedTargetSource(eff)) {
+          const cleanEff = stripBlockedBranches(eff);
+          if (cleanEff == null) return [];
+          const prop = propagatableCondition(cleanEff);
+          return prop != null &&
+              !isDeadCondition(prop) &&
+              !isContradictoryCondition(prop)
+            ? [toCondition(prop)]
+            : [];
+        }
+        if (eff != null && isContradictoryCondition(eff)) return [];
       }
       const cfg = propagatableConfigIf(step);
       return [cfg != null ? toCondition(cfg) : conditions.isTrue()];
     }
-    const kept = excludeBlocked
-      ? contexts.filter((ctx) => !hasBlockedTargetSource(ctx))
-      : contexts;
+    const kept = excludeBlocked ? filterNonBlockedContexts(contexts) : contexts;
     if (kept.length === 0) return [];
-    const eff = effectiveConditionOf(step, {
+    let eff = effectiveConditionOf(step, {
       ...baseEntry,
       contexts: [...kept],
     });
     if (
       eff == null ||
       isDeadCondition(eff) ||
-      (excludeBlocked && hasBlockedTargetSource(eff))
+      isContradictoryCondition(eff)
     ) {
       return [];
     }
+    if (excludeBlocked && hasBlockedTargetSource(eff)) {
+      eff = stripBlockedBranches(eff);
+      if (
+        eff == null ||
+        isDeadCondition(eff) ||
+        isContradictoryCondition(eff)
+      ) {
+        return [];
+      }
+    }
     const prop = propagatableCondition(eff);
-    return prop != null && !isDeadCondition(prop) ? [toCondition(prop)] : [];
+    return prop != null &&
+        !isDeadCondition(prop) &&
+        !isContradictoryCondition(prop)
+      ? [toCondition(prop)]
+      : [];
   };
 
   // compute `step`'s own direct/external Phase-1 contexts (excluding in-scope
@@ -7042,26 +7115,33 @@ function causalStopNodes(
   } => {
     if (!cleanFiredCondEdges.get(pred)?.has(cur)) return { forwarded: [] };
     if (isDeadCondition(pred.config.if)) return { forwarded: [] };
-    const eff = predSim.hasUnconditionalContext
+    let eff = predSim.hasUnconditionalContext
       ? effectiveConditionOf(pred, predSim)
       : (() => {
-        const kept = predSim.contexts.filter((ctx) =>
-          !hasBlockedTargetSource(ctx)
-        );
+        const kept = filterNonBlockedContexts(predSim.contexts);
         return kept.length > 0
           ? effectiveConditionOf(pred, { ...predSim, contexts: kept })
           : undefined;
       })();
+    if (eff != null && hasBlockedTargetSource(eff)) {
+      eff = stripBlockedBranches(eff);
+    }
     if (
       eff == null ||
       isAlwaysFalse(eff) ||
       isAlwaysTrue(eff) ||
-      hasBlockedTargetSource(eff)
+      isContradictoryCondition(eff)
     ) {
       return { forwarded: [] };
     }
     const depProp = propagatableCondition(eff);
-    if (depProp == null || isDeadCondition(depProp)) return { forwarded: [] };
+    if (
+      depProp == null ||
+      isDeadCondition(depProp) ||
+      isContradictoryCondition(depProp)
+    ) {
+      return { forwarded: [] };
+    }
     const depCtx = toCondition(depProp);
     const out: Condition[] = [];
     let hasUnguarded = false;
@@ -7074,20 +7154,27 @@ function causalStopNodes(
       ) {
         continue;
       }
-      if (
-        source instanceof StepRef &&
-        source.condition != null &&
-        hasBlockedTargetSource(source.condition)
-      ) {
-        continue;
+      let edgeCond: Condition | undefined;
+      if (source instanceof StepRef && source.condition != null) {
+        edgeCond = stripBlockedBranches(toCondition(source.condition));
+        if (edgeCond == null) continue;
       }
-      const edgeCond = source instanceof StepRef ? source.condition : undefined;
       const targetCond = edgeCond != null
         ? combineAndConditions(depCtx, edgeCond)
         : depCtx;
-      if (targetCond == null || isDeadCondition(targetCond)) continue;
+      if (
+        targetCond == null ||
+        isDeadCondition(targetCond) ||
+        isContradictoryCondition(targetCond)
+      ) {
+        continue;
+      }
       const prop = propagatableCondition(targetCond);
-      if (prop != null && !isDeadCondition(prop)) {
+      if (
+        prop != null &&
+        !isDeadCondition(prop) &&
+        !isContradictoryCondition(prop)
+      ) {
         out.push(toCondition(prop));
         if (edgeCond == null) hasUnguarded = true;
         else guardedConds.push(edgeCond);
@@ -7115,11 +7202,24 @@ function causalStopNodes(
     const out: Condition[] = [];
     for (const base of baseProps) {
       for (const ec of edgeConds) {
-        if (hasBlockedTargetSource(ec)) continue;
-        const combined = combineAndConditions(base, ec);
-        if (combined == null || isDeadCondition(combined)) continue;
+        const cleanEc = stripBlockedBranches(toCondition(ec));
+        if (cleanEc == null) continue;
+        const combined = combineAndConditions(base, cleanEc);
+        if (
+          combined == null ||
+          isDeadCondition(combined) ||
+          isContradictoryCondition(combined)
+        ) {
+          continue;
+        }
         const prop = propagatableCondition(combined);
-        if (prop != null && !isDeadCondition(prop)) out.push(toCondition(prop));
+        if (
+          prop != null &&
+          !isDeadCondition(prop) &&
+          !isContradictoryCondition(prop)
+        ) {
+          out.push(toCondition(prop));
+        }
       }
     }
     return out;
