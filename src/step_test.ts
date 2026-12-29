@@ -22421,3 +22421,281 @@ Deno.test("restrictNeedToForwarded and stripStatusConjuncts preserve disjuncts i
     }
   }
 });
+
+Deno.test("hasLiveStatusBranch detects cross-conjunct contradictions after skipping cyclic branches", () => {
+  setup();
+  const a0 = expr("matrix.a0").equals("1");
+  const b0 = expr("matrix.b0").equals("1");
+  const c0 = expr("matrix.c0").equals("1");
+  const p0 = expr("matrix.p0").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const failure = conditions.status.failure();
+  const always = conditions.status.always();
+
+  // 7 leading 3-way partial clauses `(a0 || ci || di)` that remain 2-way under
+  // `!a0` so unit-clause prioritization must run ahead of them
+  let leadPartial: Condition = a0.or(expr("matrix.c1").equals("1")).or(
+    expr("matrix.d1").equals("1"),
+  );
+  for (let i = 2; i <= 7; i++) {
+    leadPartial = leadPartial.and(
+      a0.or(expr(`matrix.c${i}`).equals("1")).or(
+        expr(`matrix.d${i}`).equals("1"),
+      ),
+    );
+  }
+
+  const runCase = (
+    prefix: string,
+    mode: "uncond_trigger" | "in_scc",
+    makeWide: (cycOut: ExpressionValue) => Condition,
+    cGuard: Condition,
+    expectCycle: boolean,
+  ) => {
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e = step({
+      id: `${prefix}_e`,
+      name: `${prefix}_E`,
+      if: d.outputs.d.equals("1"),
+      run: "e",
+    });
+    const u = step({
+      id: `${prefix}_u`,
+      name: `${prefix}_U`,
+      run: "u",
+      outputs: ["u"],
+    });
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      run: "c",
+      outputs: ["c"],
+    });
+    const m = step({
+      id: `${prefix}_m`,
+      name: `${prefix}_M`,
+      run: "m",
+      outputs: ["m"],
+    });
+    const bStep = mode === "uncond_trigger"
+      ? step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: u.outputs.u.equals("1").and(c.outputs.c.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      })
+      : step({
+        id: `${prefix}_b`,
+        name: `${prefix}_B`,
+        if: u.outputs.u.equals("1")
+          .and(c.outputs.c.equals("1"))
+          .and(m.outputs.m.equals("1")),
+        run: "b",
+        outputs: ["b"],
+      });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const cyc = step({
+      id: `${prefix}_cyc`,
+      name: `${prefix}_CYC`,
+      if: bStep.outputs.b.equals("1"),
+      run: "cyc",
+      outputs: ["o"],
+    });
+    const uRef = step.if(makeWide(cyc.outputs.o))(u.dependsOn(e));
+    const p = step({ id: `${prefix}_p`, name: `${prefix}_P`, run: "p" });
+    const r = step({ id: `${prefix}_r`, name: `${prefix}_R`, run: "r" });
+    const items: StepLike[] = mode === "uncond_trigger"
+      ? [
+        u,
+        step.dependsOn(
+          step.if(uRef.outputs.u.equals("1"))(p),
+          step.if(cGuard)(step.if(dRef.outputs.d.equals("1"))(c)),
+        )(r),
+      ]
+      : [
+        u,
+        step.dependsOn(
+          step.if(m.dependsOn(uRef).outputs.m.equals("1"))(p),
+          step.if(cGuard)(step.if(dRef.outputs.d.equals("1"))(c)),
+        )(r),
+      ];
+    for (const list of [items, [...items].reverse()]) {
+      if (expectCycle) {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      } else {
+        const out = stepsYaml(list);
+        assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_E\n`) &&
+            out.indexOf(`- name: ${prefix}_E\n`) <
+              out.indexOf(`- name: ${prefix}_U\n`),
+          true,
+        );
+      }
+    }
+  };
+
+  for (const mode of ["uncond_trigger", "in_scc"] as const) {
+    // 1. direct outer-conjunct contradiction after skipping `cyc`
+    runCase(
+      `hlb_${mode}_direct_cyc`,
+      mode,
+      (cycOut) =>
+        a0.and(cycOut.equals("1").or(a0.not().and(failure))).and(failure),
+      a0.and(failure),
+      true,
+    );
+    runCase(
+      `hlb_${mode}_direct_ok`,
+      mode,
+      (cycOut) => a0.and(cycOut.equals("1").or(z.and(failure))).and(failure),
+      a0.and(z).and(failure),
+      false,
+    );
+
+    // 2. non-status contradiction with a separate status-bearing factor
+    runCase(
+      `hlb_${mode}_sep_cyc`,
+      mode,
+      (cycOut) => a0.and(cycOut.equals("1").or(a0.not())).and(x.or(failure)),
+      a0.and(failure),
+      true,
+    );
+    runCase(
+      `hlb_${mode}_sep_ok`,
+      mode,
+      (cycOut) => a0.and(cycOut.equals("1").or(z)).and(x.or(failure)),
+      a0.and(z).and(failure),
+      false,
+    );
+
+    // 3. multi-OR-factor contradiction after collapsing sibling factors
+    runCase(
+      `hlb_${mode}_multi_cyc`,
+      mode,
+      (cycOut) =>
+        a0.or(b0)
+          .and(cycOut.equals("1").or(a0.not()))
+          .and(cycOut.equals("1").or(b0.not()))
+          .and(failure),
+      a0.or(b0).and(failure),
+      true,
+    );
+    runCase(
+      `hlb_${mode}_multi_ok`,
+      mode,
+      (cycOut) =>
+        a0.or(b0)
+          .and(cycOut.equals("1").or(z))
+          .and(cycOut.equals("1").or(b0.not()))
+          .and(failure),
+      a0.and(z).and(b0.not()).and(failure),
+      false,
+    );
+
+    // 4. collapsed OR-to-AND exposing an inner composite OR against a later
+    //    collapsed literal or sibling OR while a non-status disjunct survives
+    runCase(
+      `hlb_${mode}_collapse_lit_cyc`,
+      mode,
+      (cycOut) =>
+        cycOut.equals("1").or(b0.and(x.or(a0.not().and(failure))))
+          .and(cycOut.equals("1").or(a0)),
+      x.not().and(a0).and(b0).and(always),
+      true,
+    );
+    runCase(
+      `hlb_${mode}_collapse_lit_ok`,
+      mode,
+      (cycOut) =>
+        cycOut.equals("1").or(b0.and(x.or(z.and(failure))))
+          .and(cycOut.equals("1").or(a0)),
+      x.not().and(a0).and(b0).and(z).and(always),
+      false,
+    );
+    runCase(
+      `hlb_${mode}_collapse_or_cyc`,
+      mode,
+      (cycOut) =>
+        cycOut.equals("1").or(b0.and(x.or(a0.not().and(c0.not()).and(failure))))
+          .and(a0.or(c0)),
+      x.not().and(a0).and(b0).and(always),
+      true,
+    );
+    runCase(
+      `hlb_${mode}_collapse_or_ok`,
+      mode,
+      (cycOut) =>
+        cycOut.equals("1").or(b0.and(x.or(z.and(failure))))
+          .and(a0.or(c0)),
+      x.not().and(a0).and(b0).and(z).and(always),
+      false,
+    );
+
+    // 5. nested cross-OR combining an outer sibling OR with an inner sibling OR
+    runCase(
+      `hlb_${mode}_nested_cross_cyc`,
+      mode,
+      (cycOut) =>
+        a0.or(p0).and(
+          c0.or(
+            b0.or(p0.not()).and(
+              cycOut.equals("1").or(x).or(a0.not().and(b0.not()).and(failure)),
+            ),
+          ),
+        ),
+      a0.and(b0).and(c0.not()).and(x.not()).and(always),
+      true,
+    );
+    runCase(
+      `hlb_${mode}_nested_cross_ok`,
+      mode,
+      (cycOut) =>
+        a0.or(p0).and(
+          c0.or(
+            b0.or(p0.not()).and(
+              cycOut.equals("1").or(x).or(z.and(failure)),
+            ),
+          ),
+        ),
+      a0.and(b0).and(c0.not()).and(x.not()).and(z).and(always),
+      false,
+    );
+
+    // 6. leading 3-way partial clauses ahead of a non-collapsing cross-OR
+    //    unit-propagation chain
+    runCase(
+      `hlb_${mode}_lead_unit_cyc`,
+      mode,
+      (cycOut) =>
+        leadPartial.and(a0.or(p0)).and(b0.or(p0.not())).and(
+          cycOut.equals("1").or(x).or(a0.not().and(b0.not()).and(failure)),
+        ),
+      leadPartial.and(a0).and(b0).and(x.not()).and(always),
+      true,
+    );
+    runCase(
+      `hlb_${mode}_lead_unit_ok`,
+      mode,
+      (cycOut) =>
+        leadPartial.and(a0.or(p0)).and(b0.or(p0.not())).and(
+          cycOut.equals("1").or(x).or(z.and(failure)),
+        ),
+      leadPartial.and(a0).and(b0).and(x.not()).and(z).and(always),
+      false,
+    );
+  }
+});

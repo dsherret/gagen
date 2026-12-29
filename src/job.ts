@@ -4316,50 +4316,209 @@ function extractNonStatusFromBranch(cond: Condition): Condition | undefined {
 }
 
 /**
- * Classifies whether a condition contains at least one live (non-dead,
- * non-contradictory, non-skipped) non-status or status-bearing disjunct in
- * O(size) time without exponentially distributing factored conjunctions.
+ * Reports whether `cond` contains at least one live (non-dead,
+ * non-contradictory, non-skipped) status-bearing disjunct without
+ * exponentially distributing factored conjunctions.
  */
-function classifyLiveBranches(
+function hasLiveStatusBranch(
   cond: Condition,
   isSkipped: (b: Condition) => boolean,
-): { hasNonStatus: boolean; hasStatus: boolean } {
+): boolean {
+  const pruned = pruneSkippedBranches(cond, isSkipped, [], { remaining: 64 });
+  return pruned != null && containsStatusCheck(pruned);
+}
+
+function pruneSkippedBranches(
+  cond: Condition,
+  isSkipped: (b: Condition) => boolean,
+  ambient: readonly Condition[],
+  crossOrBudget: { remaining: number },
+): Condition | undefined {
   if (isDeadCondition(cond) || isContradictoryCondition(cond)) {
-    return { hasNonStatus: false, hasStatus: false };
+    return undefined;
   }
   if (!hasWrapperOnlySources(cond, "||")) {
     const orTerms = cond[internal.flattenOr]();
     if (orTerms.length > 1) {
-      let hasNonStatus = false;
-      let hasStatus = false;
+      const kept: Condition[] = [];
       for (const t of orTerms) {
-        const sub = classifyLiveBranches(t, isSkipped);
-        if (sub.hasNonStatus) hasNonStatus = true;
-        if (sub.hasStatus) hasStatus = true;
-        if (hasNonStatus && hasStatus) break;
+        const sub = pruneSkippedBranches(t, isSkipped, ambient, crossOrBudget);
+        if (sub != null && !isDeadCondition(sub)) kept.push(sub);
       }
-      return { hasNonStatus, hasStatus };
+      if (kept.length === 0) return undefined;
+      return orConditions(deduplicateConditions(kept));
     }
   }
   if (!hasWrapperOnlySources(cond, "&&")) {
     const andTerms = cond[internal.flattenAnd]();
     if (andTerms.length > 1) {
-      let allNonStatus = true;
-      let anyStatus = false;
-      for (const t of andTerms) {
-        const sub = classifyLiveBranches(t, isSkipped);
-        if (!sub.hasNonStatus && !sub.hasStatus) {
-          return { hasNonStatus: false, hasStatus: false };
+      const isCompositeOr = (c: Condition): boolean =>
+        !hasWrapperOnlySources(c, "||") && c[internal.flattenOr]().length > 1;
+      const keptSimple: Condition[] = [];
+      const pendingOr: Condition[] = [];
+      const nextAmbient: Condition[] = [...ambient];
+      const pushAmbient = (c: Condition) => {
+        for (const ch of c[internal.flattenAnd]()) nextAmbient.push(ch);
+      };
+      // flatten collapsed OR-to-AND results so newly exposed inner composite
+      // ORs re-enter the OR worklist instead of hiding inside `keptSimple`
+      const partitionCollapsed = (
+        sub: Condition,
+        targetOr: Condition[],
+      ): void => {
+        if (!hasWrapperOnlySources(sub, "&&")) {
+          const flat = sub[internal.flattenAnd]();
+          if (flat.length > 1) {
+            for (const ch of flat) {
+              if (isCompositeOr(ch)) {
+                targetOr.push(ch);
+              } else {
+                keptSimple.push(ch);
+                pushAmbient(ch);
+              }
+            }
+            return;
+          }
         }
-        if (!sub.hasNonStatus) allNonStatus = false;
-        if (sub.hasStatus) anyStatus = true;
+        keptSimple.push(sub);
+        pushAmbient(sub);
+      };
+
+      for (const t of andTerms) {
+        if (isCompositeOr(t)) {
+          pendingOr.push(t);
+        } else {
+          const sub = pruneSkippedBranches(
+            t,
+            isSkipped,
+            nextAmbient,
+            crossOrBudget,
+          );
+          if (sub == null || isDeadCondition(sub)) return undefined;
+          partitionCollapsed(sub, pendingOr);
+        }
       }
-      return { hasNonStatus: allNonStatus, hasStatus: anyStatus };
+      if (
+        nextAmbient.length > 1 &&
+        hasContradictoryAndTerms(nextAmbient, { steps: 32 })
+      ) {
+        return undefined;
+      }
+
+      let activeOr = pendingOr;
+      while (activeOr.length > 0) {
+        const nextOr: Condition[] = [];
+        let collapsedAny = false;
+        for (const t of activeOr) {
+          const sub = pruneSkippedBranches(
+            t,
+            isSkipped,
+            nextAmbient,
+            crossOrBudget,
+          );
+          if (sub == null || isDeadCondition(sub)) return undefined;
+          if (!isCompositeOr(sub)) {
+            partitionCollapsed(sub, nextOr);
+            collapsedAny = true;
+          } else {
+            nextOr.push(sub);
+          }
+        }
+        if (
+          collapsedAny &&
+          nextAmbient.length > 1 &&
+          hasContradictoryAndTerms(nextAmbient, { steps: 32 })
+        ) {
+          return undefined;
+        }
+        activeOr = nextOr;
+        if (!collapsedAny) break;
+      }
+
+      if (activeOr.length > 1 && crossOrBudget.remaining > 0) {
+        // prune disjuncts that contradict sibling OR-factors (e.g. `(a || b)`
+        // ruling out `(!a && !b && failure())` inside a sibling disjunction)
+        let changed = true;
+        let ambientGrew = false;
+        while (changed && activeOr.length > 0) {
+          if (activeOr.length === 1 && !ambientGrew) break;
+          if (activeOr.length > 1 && crossOrBudget.remaining <= 0) break;
+          changed = false;
+          ambientGrew = false;
+          const prevAmbientLen = nextAmbient.length;
+          const nextOr: Condition[] = [];
+          for (let i = 0; i < activeOr.length; i++) {
+            const hasSiblings = nextOr.length > 0 || i + 1 < activeOr.length;
+            if (hasSiblings && crossOrBudget.remaining <= 0) {
+              nextOr.push(...activeOr.slice(i));
+              break;
+            }
+            if (hasSiblings) crossOrBudget.remaining--;
+            const crossAmbient = hasSiblings
+              ? [...nextAmbient, ...nextOr, ...activeOr.slice(i + 1)]
+              : nextAmbient;
+            const sub = pruneSkippedBranches(
+              activeOr[i],
+              isSkipped,
+              crossAmbient,
+              crossOrBudget,
+            );
+            if (sub == null || isDeadCondition(sub)) return undefined;
+            if (!isCompositeOr(sub)) {
+              partitionCollapsed(sub, nextOr);
+              changed = true;
+            } else {
+              if (sub.toExpression() !== activeOr[i].toExpression()) {
+                changed = true;
+              }
+              nextOr.push(sub);
+            }
+          }
+          ambientGrew = nextAmbient.length > prevAmbientLen;
+          if (
+            ambientGrew &&
+            nextAmbient.length > 1 &&
+            hasContradictoryAndTerms(nextAmbient, { steps: 32 })
+          ) {
+            return undefined;
+          }
+          activeOr = nextOr;
+        }
+      }
+
+      const allKept = [...keptSimple, ...activeOr];
+      if (allKept.length === 0) return undefined;
+      let result = allKept[0];
+      for (let i = 1; i < allKept.length; i++) {
+        result = result.and(allKept[i]);
+      }
+      result = deduplicateAndTerms(result);
+      if (isDeadCondition(result) || isContradictoryCondition(result)) {
+        return undefined;
+      }
+      if (
+        ambient.length > 0 &&
+        hasContradictoryAndTerms(
+          [...ambient, ...result[internal.flattenAnd]()],
+          { steps: 32 },
+        )
+      ) {
+        return undefined;
+      }
+      return result;
     }
   }
-  if (isSkipped(cond)) return { hasNonStatus: false, hasStatus: false };
-  const hasStatus = containsStatusCheck(cond);
-  return { hasNonStatus: !hasStatus, hasStatus };
+  if (isSkipped(cond)) return undefined;
+  if (
+    ambient.length > 0 &&
+    hasContradictoryAndTerms(
+      [...ambient, ...cond[internal.flattenAnd]()],
+      { steps: 32 },
+    )
+  ) {
+    return undefined;
+  }
+  return cond;
 }
 
 /**
@@ -9732,10 +9891,10 @@ function createDependsOnSim(
       if (entry?.uncondTriggerRoots) {
         for (const dc of entry.uncondTriggerRoots) {
           if (!rootsAllowed(dc.roots, step) || dc.cond == null) continue;
-          const hasLiveTrigger = classifyLiveBranches(
+          const hasLiveTrigger = hasLiveStatusBranch(
             toCondition(dc.cond),
             (b) => directSeed.skipDirectBranch?.(step, b) ?? false,
-          ).hasStatus;
+          );
           if (hasLiveTrigger) enqueueDelivery(step, dc.roots);
         }
       }
@@ -9829,7 +9988,7 @@ function createDependsOnSim(
               dc.widensDep &&
               depIsGlobalUncond &&
               containsStatusCheck(c) &&
-              classifyLiveBranches(c, isSkippedForDep).hasStatus,
+              hasLiveStatusBranch(c, isSkippedForDep),
           );
           if (seededAny || hasUncondStatusTrigger) {
             enqueueDelivery(dep, dc.roots);
@@ -11497,13 +11656,43 @@ function hasContradictoryAndTerms(
     }
   }
   if (budget.steps <= 0) return false;
+  // prioritize unit clauses (one surviving disjunct) before partial and
+  // untouched OR-terms so leading unrelated or wider partial clauses do not
+  // exhaust `budget.steps` before a contradicting chain is reached
+  const unit: { idx: number; liveBranches: Condition[] }[] = [];
+  const partial: { idx: number; liveBranches: Condition[] }[] = [];
+  const other: { idx: number; liveBranches: Condition[] }[] = [];
   for (let i = 0; i < terms.length; i++) {
     const orBranches = terms[i][internal.flattenOr]();
-    if (orBranches.length <= 1 || orBranches.length > 16) continue;
+    if (orBranches.length <= 1) continue;
+    const liveBranches: Condition[] = [];
+    for (const branch of orBranches) {
+      const bTerms = branch[internal.flattenAnd]();
+      const hitsLiteral = bTerms.some(
+        (bt) =>
+          isAlwaysFalse(bt) ||
+          terms.some((t, k) => k !== i && areComplements(t, bt)),
+      );
+      if (!hitsLiteral) liveBranches.push(branch);
+    }
+    if (liveBranches.length === 0) return true;
+    if (liveBranches.length === 1) {
+      unit.push({ idx: i, liveBranches });
+    } else if (orBranches.length <= 16) {
+      if (liveBranches.length < orBranches.length) {
+        partial.push({ idx: i, liveBranches });
+      } else {
+        other.push({ idx: i, liveBranches });
+      }
+    }
+  }
+  partial.sort((a, b) => a.liveBranches.length - b.liveBranches.length);
+  for (const { idx, liveBranches } of [...unit, ...partial, ...other]) {
+    if (budget.steps <= 0) return false;
     budget.steps--;
-    const rest = terms.filter((_, idx) => idx !== i);
+    const rest = terms.filter((_, k) => k !== idx);
     if (
-      orBranches.every((branch) =>
+      liveBranches.every((branch) =>
         hasContradictoryAndTerms(
           [...rest, ...branch[internal.flattenAnd]()],
           budget,
@@ -11512,7 +11701,6 @@ function hasContradictoryAndTerms(
     ) {
       return true;
     }
-    if (budget.steps <= 0) return false;
   }
   return false;
 }
