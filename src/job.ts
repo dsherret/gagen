@@ -5149,7 +5149,24 @@ function isPreservedEdgeAcyclicallyAbsorbed(
             forcedDropped,
             excludedCondEdges,
             false,
-            { sharedRoots, keepFrom: from },
+            {
+              sharedRoots,
+              keepFrom: from,
+              skipDirectBranch: (step, branch) => {
+                let stepLive: Set<Step<string>> | undefined;
+                for (const s of branch.sources) {
+                  if (!isStepSource(s) || isDeadStepSource(s, forcedDropped)) {
+                    continue;
+                  }
+                  const target = stepOfSource(s);
+                  if (target !== from && blockedTargets.has(target)) {
+                    stepLive ??= noFromRawResult.sim.liveSourcesOf(step);
+                    if (!stepLive.has(target)) return true;
+                  }
+                }
+                return false;
+              },
+            },
           );
           return directSim.liveSourcesOf(from).has(to);
         };
@@ -5683,6 +5700,8 @@ interface DirectSeedConfig {
   keepFromExtraContexts?: readonly ConditionLike[];
   /** Verified external `to`-branch expressions to omit when seeding `keepFrom`. */
   skipFromDirectToExprs?: ReadonlySet<string>;
+  /** Omits specific `directContexts` branches on non-`keepFrom` steps (e.g. already-absorbed `blockedTargets` references). */
+  skipDirectBranch?: (step: Step<string>, branch: Condition) => boolean;
   /** Preserves every step-source branch seeded in `directSeed` against later absorption. */
   preserveSeedStepSources?: boolean;
 }
@@ -5819,6 +5838,50 @@ function causalStopNodes(
     }
     const prop = propagatableCondition(eff);
     return prop != null && !isDeadCondition(prop) ? [toCondition(prop)] : [];
+  };
+
+  // compute `step`'s own direct/external Phase-1 contexts (excluding in-scope
+  // `dependsOn` parent deliveries, `excludedSteps`, other `blockedTargets`
+  // roots, and branches referencing `blockedTargets \ {from}`)
+  const selfPhase1Contexts = (
+    step: Step<string>,
+    baseEntry: GraphEntry,
+  ): Condition[] => {
+    const dcs = baseEntry.directContexts;
+    if (!dcs || dcs.length === 0) return [];
+    let hasDirectUncond = false;
+    const directConds: ConditionLike[] = [];
+    for (const dc of dcs) {
+      let blockedRoot = false;
+      for (const r of dc.roots) {
+        if (
+          excludedSteps.has(r) ||
+          (r !== from && r !== step && blockedTargets.has(r))
+        ) {
+          blockedRoot = true;
+          break;
+        }
+      }
+      if (blockedRoot) continue;
+      if (dc.cond == null) {
+        hasDirectUncond = true;
+      } else {
+        for (const branch of splitPropagatedOrBranches(toCondition(dc.cond))) {
+          directConds.push(branch);
+        }
+      }
+    }
+    if (!hasDirectUncond && directConds.length === 0) return [];
+    return propagatableOfContexts(
+      step,
+      {
+        ...baseEntry,
+        contexts: directConds,
+        hasUnconditionalContext: hasDirectUncond,
+      },
+      directConds,
+      true,
+    );
   };
 
   const phase1PropCache = new Map<Step<string>, Condition[]>();
@@ -6066,17 +6129,20 @@ function causalStopNodes(
         enqueue(pred, nextNeed);
       }
     } else if (contributing.length > 0) {
-      const curBase = !curHasPhase1 ? graph.get(cur) : undefined;
-      const curSelfPhase1 = curBase
-        ? propagatableOfContexts(
-          cur,
-          curBase,
-          sim.phase1ContextsOf(cur) ?? [],
-          cur !== sender,
-        )
-        : [];
-      const unionForwarded = [...curSelfPhase1, ...allForwarded];
-      if (coversWithConfig(unionForwarded, curNeed, curCfg)) {
+      const forwardedCoversAlone = coversWithConfig(
+        allForwarded,
+        curNeed,
+        curCfg,
+      );
+      const curBase = !forwardedCoversAlone ? graph.get(cur) : undefined;
+      const curSelfPhase1 = curBase ? selfPhase1Contexts(cur, curBase) : [];
+      const unionForwarded = forwardedCoversAlone
+        ? allForwarded
+        : [...curSelfPhase1, ...allForwarded];
+      if (
+        forwardedCoversAlone ||
+        coversWithConfig(unionForwarded, curNeed, curCfg)
+      ) {
         for (const item of contributing) {
           const others = [
             ...curSelfPhase1,
@@ -7977,7 +8043,16 @@ function createDependsOnSim(
       if (!entry?.directContexts) continue;
       for (const dc of entry.directContexts) {
         if (!rootsAllowed(dc.roots, step)) continue;
-        if (addSeedContext(step, dc.cond)) {
+        if (directSeed.skipDirectBranch && dc.cond != null) {
+          let seededAny = false;
+          for (
+            const branch of splitPropagatedOrBranches(toCondition(dc.cond))
+          ) {
+            if (directSeed.skipDirectBranch(step, branch)) continue;
+            if (addSeedContext(step, branch)) seededAny = true;
+          }
+          if (seededAny) enqueueDelivery(step, dc.roots);
+        } else if (addSeedContext(step, dc.cond)) {
           enqueueDelivery(step, dc.roots);
         }
       }
