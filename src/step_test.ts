@@ -17589,3 +17589,187 @@ Deno.test("condition simplification preserves nested wrapper-only sources across
     assertEquals(out.includes("steps.nws_cyc.outputs.v"), false);
   }
 });
+
+Deno.test("whole-compound RawCondition sources transfer onto surviving compounds across absorption", () => {
+  setup();
+  const chk = step({
+    id: "wc_chk",
+    name: "WC_Chk",
+    run: "echo ok=true >> $GITHUB_OUTPUT",
+    outputs: ["ok"],
+  });
+  const drop = step({
+    id: "wc_drop",
+    name: "WC_Drop",
+    run: "echo v=1 >> $GITHUB_OUTPUT",
+    outputs: ["v"],
+  });
+  const a = expr("matrix.a").equals("1");
+  const d = expr("matrix.d").equals("4");
+  const q = expr("matrix.q").equals("1");
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("2");
+  const untypedChk = expr("steps.wc_chk.outputs.ok").equals("true");
+  const dropLeaf = drop.outputs.v.equals("1");
+  const ab = a.and(untypedChk);
+  const aOrChk = a.or(untypedChk);
+  const rawAB = new ExpressionValue(ab.toExpression(), chk);
+  const rawAOrChk = new ExpressionValue(aOrChk.toExpression(), chk);
+
+  // 1. deduplicatedLogical || absorption directly via .or() (both orders)
+  {
+    const t = step({ id: "wc_t1", name: "WC_T1", run: "t" });
+    for (
+      const cond of [
+        ab.or(toCondition(rawAB).and(d).and(dropLeaf)),
+        toCondition(rawAB).and(d).and(dropLeaf).or(ab),
+      ]
+    ) {
+      const out = stepsYaml([step.if(cond)(t)]);
+      assertStringIncludes(out, "- name: WC_Chk\n        id: wc_chk");
+      assertEquals(out.includes("- name: WC_Drop\n"), false);
+      assertEquals(
+        out.indexOf("- name: WC_Chk\n") < out.indexOf("- name: WC_T1\n"),
+        true,
+      );
+    }
+  }
+
+  // 2. deduplicatedLogical && absorption via ctx.and(config.if) (both orders)
+  {
+    const t = step({ id: "wc_t2", name: "WC_T2", if: aOrChk, run: "t" });
+    const items: StepLike[] = [
+      step.if(rawAOrChk)(t),
+      step.if(d.and(dropLeaf))(t),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: WC_Chk\n        id: wc_chk");
+      assertEquals(out.includes("- name: WC_Drop\n"), false);
+      assertEquals(
+        out.indexOf("- name: WC_Chk\n") < out.indexOf("- name: WC_T2\n"),
+        true,
+      );
+    }
+  }
+
+  // 3. runAbsorptionPass + disjunctiveImplies (both orders)
+  {
+    const t = step({ id: "wc_t3", name: "WC_T3", run: "t" });
+    const items: StepLike[] = [
+      step.if(x)(t),
+      step.if(ab)(t),
+      step.if(x).if(rawAB).if(q).if(dropLeaf)(t),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: WC_Chk\n        id: wc_chk");
+      assertEquals(out.includes("- name: WC_Drop\n"), false);
+      assertEquals(
+        out.indexOf("- name: WC_Chk\n") < out.indexOf("- name: WC_T3\n"),
+        true,
+      );
+    }
+  }
+
+  // 4. Phase B findOrCover where every OR-branch is a whole-compound RawCondition
+  {
+    const cd = x.and(y);
+    const rawCD = new ExpressionValue(cd.toExpression(), chk);
+    const t = step({ id: "wc_t4", name: "WC_T4", run: "t" });
+    const items: StepLike[] = [
+      step.if(ab)(t),
+      step.if(cd)(t),
+      step.if(toCondition(rawAB).or(toCondition(rawCD))).if(q).if(dropLeaf)(t),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: WC_Chk\n        id: wc_chk");
+      assertEquals(out.includes("- name: WC_Drop\n"), false);
+      assertEquals(
+        out.indexOf("- name: WC_Chk\n") < out.indexOf("- name: WC_T4\n"),
+        true,
+      );
+    }
+  }
+
+  // 5. inner RawCondition upgrade alongside whole-compound RawCondition donor
+  //    in Phase A and Phase B preserves both sources across parenthesization change
+  {
+    const dep = step({
+      id: "wc_dep",
+      name: "WC_Dep",
+      run: "echo a=1 >> $GITHUB_OUTPUT",
+      outputs: ["a"],
+    });
+    const rawNot = expr("steps.wc_dep.outputs.a == '1' && matrix.b == '2'")
+      .not();
+    const structNot = dep.outputs.a
+      .equals("1")
+      .and(expr("matrix.b").equals("2"))
+      .not();
+    const target = rawNot.and(untypedChk);
+    const rawTarget = new ExpressionValue(target.toExpression(), chk);
+
+    // Phase A
+    const tA = step({ id: "wc_ta", name: "WC_TA", run: "t" });
+    const itemsA: StepLike[] = [
+      step.if(d)(tA),
+      step.if(target)(tA),
+      step.if(d).if(structNot).if(untypedChk).if(dropLeaf)(tA),
+      step.if(d).if(rawTarget).if(dropLeaf)(tA),
+    ];
+    for (const list of [itemsA, [...itemsA].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: WC_Chk\n        id: wc_chk");
+      assertStringIncludes(out, "- name: WC_Dep\n        id: wc_dep");
+      assertEquals(out.includes("- name: WC_Drop\n"), false);
+    }
+
+    // Phase B
+    const tB = step({ id: "wc_tb", name: "WC_TB", run: "t" });
+    const itemsB: StepLike[] = [
+      step.if(target)(tB),
+      step.if(y)(tB),
+      step.if(toCondition(rawTarget).or(y)).if(structNot).if(dropLeaf)(tB),
+    ];
+    for (const list of [itemsB, [...itemsB].reverse()]) {
+      const out = stepsYaml(list);
+      assertStringIncludes(out, "- name: WC_Chk\n        id: wc_chk");
+      assertStringIncludes(out, "- name: WC_Dep\n        id: wc_dep");
+      assertEquals(out.includes("- name: WC_Drop\n"), false);
+    }
+  }
+
+  // 6. cross-job Job source preserved in needs:
+  {
+    const js = step({
+      id: "wc_js",
+      run: "echo ok=true >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const jobA = job("job_a", {
+      runsOn: "ubuntu-latest",
+      steps: [js],
+      outputs: { ok: js.outputs.ok },
+    });
+    const jobAB = a.and(expr("needs.job_a.outputs.ok").equals("true"));
+    const rawJobAB = new ExpressionValue(jobAB.toExpression(), jobA);
+    const t = step({ id: "wc_t5", name: "WC_T5", run: "t" });
+    const out = workflow({
+      name: "CI",
+      on: ["push"],
+      jobs: [
+        jobA,
+        job("build", {
+          runsOn: "ubuntu-latest",
+          steps: [
+            step.if(jobAB)(t),
+            step.if(rawJobAB).if(d)(t),
+          ],
+        }),
+      ],
+    }).toYamlString();
+    assertStringIncludes(out, "needs:\n      - job_a");
+  }
+});

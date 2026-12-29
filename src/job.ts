@@ -10608,28 +10608,40 @@ function runAbsorptionPass(
     return anyChanged;
   };
 
-  // carry sources of matching AND-children from strict-subset-absorbed branches
-  // onto strict-subset covers first (before disjunctive RawCondition upgrades
-  // can alter parenthesization), then propagate onto disjunctive covers to a
-  // fixed point before OR-cover checks wrapper-only sources
-  for (let j = 0; j < termSets.length; j++) {
-    if (!absorbed.has(j)) continue;
+  // batch exact subset and whole-compound donor merges per surviving cover
+  // before any inner RawCondition upgrade can alter outer parenthesization
+  const mergeDirectDonors = (
+    donorGroups: readonly {
+      terms: ReadonlySet<string>;
+      donors: readonly Condition[];
+    }[],
+  ) => {
+    if (donorGroups.length === 0) return;
     for (let i = 0; i < termSets.length; i++) {
       if (absorbed.has(i)) continue;
-      if (
-        termSets[i].terms.size < termSets[j].terms.size &&
-        isSubsetOf(termSets[i].terms, termSets[j].terms)
-      ) {
+      const coverExpr = termSets[i].condition.toExpression();
+      const matchingDonors: Condition[] = [];
+      for (const group of donorGroups) {
+        if (
+          isSubsetOf(termSets[i].terms, group.terms) ||
+          group.terms.has(coverExpr)
+        ) {
+          matchingDonors.push(...group.donors);
+        }
+      }
+      if (matchingDonors.length > 0) {
         updateTermCondition(
           i,
-          mergeMatchingAndChildSources(
-            termSets[i].condition,
-            termSets[j].condition,
-          ),
+          mergeMatchingAndChildSources(termSets[i].condition, matchingDonors),
         );
       }
     }
-  }
+  };
+
+  // carry sources of matching AND-children from strict-subset-absorbed branches
+  // onto direct covers first (before disjunctive RawCondition upgrades can
+  // alter parenthesization), then propagate onto disjunctive covers to a fixed
+  // point before OR-cover checks wrapper-only sources
   const phaseAGroups: {
     terms: ReadonlySet<string>;
     donors: readonly Condition[];
@@ -10639,6 +10651,7 @@ function runAbsorptionPass(
       phaseAGroups.push(...conditionDonorGroups(termSets[j].condition));
     }
   }
+  mergeDirectDonors(phaseAGroups);
   propagateDonorsToFixedPoint(phaseAGroups);
 
   // OR-cover absorption: drop any branch whose disjunctive AND-child is
@@ -10653,29 +10666,6 @@ function runAbsorptionPass(
     const cover = findOrCover(j, termSets, absorbed, preserveStatusChecks);
     if (!cover) continue;
     absorbed.add(j);
-    // run strict-subset merges first without descending into disjunctive
-    // children so parenthesization stays invariant across all cover entries
-    for (const { donors, coverIndices } of cover) {
-      for (const i of coverIndices) {
-        if (absorbed.has(i)) continue;
-        updateTermCondition(
-          i,
-          mergeMatchingAndChildSources(termSets[i].condition, donors),
-        );
-      }
-    }
-    for (let i = 0; i < termSets.length; i++) {
-      if (absorbed.has(i)) continue;
-      if (isSubsetOf(termSets[i].terms, termSets[j].terms)) {
-        updateTermCondition(
-          i,
-          mergeMatchingAndChildSources(
-            termSets[i].condition,
-            termSets[j].condition,
-          ),
-        );
-      }
-    }
     const phaseBGroups: {
       terms: ReadonlySet<string>;
       donors: readonly Condition[];
@@ -10689,6 +10679,7 @@ function runAbsorptionPass(
       phaseBGroups.push(group);
     }
     phaseBGroups.push(...conditionDonorGroups(termSets[j].condition));
+    mergeDirectDonors(phaseBGroups);
     propagateDonorsToFixedPoint(phaseBGroups);
   }
 
@@ -10810,6 +10801,7 @@ function findOrCover(
   const siblingTermSet = new Set<string>();
   for (let i = 0; i < termSets.length; i++) {
     if (i === j || absorbed.has(i)) continue;
+    siblingTermSet.add(termSets[i].condition.toExpression());
     for (const t of termSets[i].terms) siblingTermSet.add(t);
   }
 
@@ -10821,11 +10813,15 @@ function findOrCover(
     let hasStatusCheck = false;
     for (let i = 0; i < termSets.length; i++) {
       if (i === j || absorbed.has(i)) continue;
+      const coverExpr = termSets[i].condition.toExpression();
+      const isMatch = isSubsetOf(termSets[i].terms, terms) ||
+        terms.has(coverExpr);
       if (
-        isSubsetOf(termSets[i].terms, terms) &&
+        isMatch &&
         !children.some(
           (c) =>
             !termSets[i].terms.has(c.toExpression()) &&
+            c.toExpression() !== coverExpr &&
             hasAnyWrapperOnlySources(c),
         )
       ) {
@@ -10983,6 +10979,7 @@ function disjunctiveImplies(
   donorTerms: ReadonlySet<string>,
   budget: { remaining: number },
 ): boolean {
+  if (donorTerms.has(cover.toExpression())) return true;
   for (const child of cover[internal.flattenAnd]()) {
     if (donorTerms.has(child.toExpression())) continue;
     const orBranches = child[internal.flattenOr]();

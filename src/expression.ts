@@ -1041,13 +1041,17 @@ function deduplicatedLogical(
       }
     }
 
-    // run exact subset merges first so parenthesization stays invariant across
-    // all matching donors before nested RawCondition upgrades descend
+    // run exact subset and whole-compound matches first so parenthesization
+    // stays invariant across all matching donors before nested upgrades descend
     for (let coverIdx = 0; coverIdx < allTerms.length; coverIdx++) {
       if (!kept[coverIdx]) continue;
+      const coverExpr = allTerms[coverIdx].toExpression();
       const matchingDonors: Condition[] = [];
       for (const group of donorGroups) {
-        if (isExprSubset(childSets[coverIdx], group.terms)) {
+        if (
+          isExprSubset(childSets[coverIdx], group.terms) ||
+          group.terms.has(coverExpr)
+        ) {
           matchingDonors.push(...group.donors);
         }
       }
@@ -1285,6 +1289,10 @@ function mergeMatchingChildSources(
   const targetChildren = op === "&&"
     ? target[internal.flattenAnd]()
     : target[internal.flattenOr]();
+  const exact = targetChildren.length > 1
+    ? donorByExpr.get(target.toExpression())
+    : undefined;
+  const base = exact ? mergeDuplicateSources(target, exact) : target;
   let anyChanged = false;
   const mergedChildren = targetChildren.map((tc) => {
     const dc = donorByExpr.get(tc.toExpression());
@@ -1293,8 +1301,8 @@ function mergeMatchingChildSources(
     if (updated !== tc) anyChanged = true;
     return updated;
   });
-  if (!anyChanged) return target;
-  return rebuildLogical(op, mergedChildren, wrapperSourcesOf(target, op));
+  if (!anyChanged) return base;
+  return rebuildLogical(op, mergedChildren, wrapperSourcesOf(base, op));
 }
 
 function isExprSubset(
@@ -1366,6 +1374,7 @@ function compoundCovers(
   oppOp: "&&" | "||",
   budget: { remaining: number },
 ): boolean {
+  if (donorTerms.has(cover.toExpression())) return true;
   const children = oppOp === "&&"
     ? cover[internal.flattenAnd]()
     : cover[internal.flattenOr]();
