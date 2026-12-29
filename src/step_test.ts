@@ -25248,3 +25248,460 @@ Deno.test("narrowToUncovered strips edge- and config-supplied status checks from
     }
   }
 });
+
+Deno.test("restrictNeedToForwarded verifies direct status cover on non-over-cap branches", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  const assertAcyclic = (prefix: string, items: StepLike[]) => {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
+      assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_E1\n`) &&
+          out.indexOf(`- name: ${prefix}_E1\n`) <
+            out.indexOf(`- name: ${prefix}_GP\n`),
+        true,
+      );
+    }
+  };
+
+  // 1. non-over-cap cyclic mixed-edge probe (`a || (!a && cancelled())`)
+  {
+    const prefix = "rnf_gen_or_edge_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const n = step({ id: `${prefix}_n`, name: `${prefix}_N`, run: "n" });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const mixedEdge = a.or(a.not().and(cancelled));
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(a))(m), step.if(y)(e1))(gp),
+      step.if(x.and(cancelled))(e1),
+      step.if(x.and(a).and(cancelled)).dependsOn(
+        m.dependsOn(step.if(mixedEdge)(nRef)),
+      )(p1),
+      step.if(x.and(a.not())).dependsOn(
+        m.dependsOn(step.if(a.not().and(cancelled))(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 2. non-over-cap cyclic mixed-`curCfg` and subsumed-complementary-`curCfg`
+  //    probes
+  for (const withSubsumedComp of [false, true]) {
+    const prefix = withSubsumedComp
+      ? "rnf_gen_cfg_comp_cyc"
+      : "rnf_gen_cfg_mix_cyc";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const p1 = step({
+      id: `${prefix}_p1`,
+      name: `${prefix}_P1`,
+      run: "p1",
+      outputs: ["o"],
+    });
+    const p2 = step({
+      id: `${prefix}_p2`,
+      name: `${prefix}_P2`,
+      run: "p2",
+      outputs: ["o"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1")
+        .and(p1.outputs.o.equals("1"))
+        .and(p2.outputs.o.equals("1")),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const c = step({
+      id: `${prefix}_c`,
+      name: `${prefix}_C`,
+      if: dRef.outputs.d.equals("1"),
+      run: "c",
+    });
+    const w = step({
+      id: `${prefix}_w`,
+      name: `${prefix}_W`,
+      if: bStep.outputs.b.equals("1"),
+      run: "w",
+    });
+    const nCfg = withSubsumedComp
+      ? a.and(k)
+        .or(a.and(k.not()))
+        .or(a.and(failure))
+        .or(a.and(failure.not()))
+        .or(a.not().and(cancelled))
+      : a.or(a.not().and(cancelled));
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: nCfg,
+      run: "n",
+    });
+    const nRef = n.dependsOn(step.if(x)(c));
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const items: StepLike[] = [
+      step.dependsOn(step.if(x.and(a))(m), step.if(y)(e1))(gp),
+      step.if(x.and(cancelled))(e1),
+      step.if(x.and(cancelled)).dependsOn(c)(w),
+      step.if(x.and(a).and(cancelled)).dependsOn(m.dependsOn(nRef))(p1),
+      step.if(x.and(a.not())).dependsOn(
+        m.dependsOn(step.if(a.not().and(cancelled))(nRef)),
+      )(p2),
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+
+  // 3. non-over-cap acyclic probes: outgoing edge or `curCfg` supplying direct
+  //    status strips status from `x && q && failure()` when `m` also carries a
+  //    subsumed status check
+  for (const viaCfg of [false, true]) {
+    const prefix = viaCfg ? "rnf_gen_cfg_ok" : "rnf_gen_edge_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: viaCfg
+        ? q.and(failure).and(dRef.outputs.d.equals("1"))
+        : dRef.outputs.d.equals("1"),
+      run: "s",
+    });
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const gpRef = gp.dependsOn(
+      step.if(p)(m),
+      step.if(p.and(cancelled))(m),
+      m.dependsOn(viaCfg ? s : step.if(q.and(failure))(s)),
+      step.if(k.and(q).and(failure))(e1),
+      step.if(y)(e2),
+    );
+    assertAcyclic(prefix, [
+      step.if(x)(gpRef),
+      step.if(x.and(k.not()).and(q).and(failure))(e2),
+    ]);
+  }
+
+  // 4. non-over-cap acyclic split-status diamonds: status coverage split across
+  //    `predProps` and outgoing edge(s) or `curCfg` (depth 1 and depth 2)
+  for (
+    const mode of ["sep_edges", "mixed_edge", "mixed_cfg", "depth2"] as const
+  ) {
+    const prefix = `rnf_gen_split_${mode}_ok`;
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: dRef.outputs.d.equals("1"),
+      run: "s",
+    });
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const n = step({
+      id: `${prefix}_n`,
+      name: `${prefix}_N`,
+      if: a.or(a.not().and(cancelled)),
+      run: "n",
+    });
+    const n2 = step({ id: `${prefix}_n2`, name: `${prefix}_N2`, run: "n2" });
+    const mDeps: StepLike[] = mode === "sep_edges"
+      ? [
+        step.if(a)(m),
+        step.if(a.not())(m.dependsOn(step.if(a.not().and(cancelled))(s))),
+        step.if(a.and(cancelled))(m.dependsOn(step.if(a)(s))),
+      ]
+      : mode === "mixed_edge"
+      ? [
+        step.if(a)(m),
+        step.if(a.not())(m.dependsOn(step.if(a.not().and(cancelled))(s))),
+        step.if(a.and(cancelled))(
+          m.dependsOn(step.if(a.or(a.not().and(cancelled)))(s)),
+        ),
+      ]
+      : mode === "mixed_cfg"
+      ? [
+        step.if(a)(m),
+        step.if(a.not())(
+          m.dependsOn(
+            step.if(a.not().and(cancelled))(n),
+            step.if(a.not().and(cancelled))(n2.dependsOn(s)),
+          ),
+        ),
+        step.if(a.and(cancelled))(m.dependsOn(n.dependsOn(s))),
+      ]
+      : [
+        step.if(a.and(b))(m),
+        step.if(a.and(b.not()))(
+          m.dependsOn(step.if(a.and(b.not()).and(cancelled))(s)),
+        ),
+        step.if(a.not())(m.dependsOn(step.if(a.not().and(cancelled))(s))),
+        step.if(a.and(b).and(cancelled))(m.dependsOn(step.if(a.and(b))(s))),
+      ];
+    const gpRef = gp.dependsOn(
+      ...mDeps,
+      step.if(k.and(cancelled))(e1),
+      step.if(y)(e2),
+    );
+    assertAcyclic(prefix, [
+      step.if(x)(gpRef),
+      step.if(x.and(k.not()).and(cancelled))(e2),
+    ]);
+  }
+
+  // 5. pure-status `nb` (`stripped == null`) with subsumed-status `m.config.if`
+  //    strips to `conditions.isTrue()` when `curCfg` directly supplies status
+  {
+    const prefix = "rnf_gen_pure_status_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const m = step({
+      id: `${prefix}_m`,
+      name: `${prefix}_M`,
+      if: a.or(a.not()).or(a.and(cancelled)),
+      run: "m",
+    });
+    const s = step({
+      id: `${prefix}_s`,
+      name: `${prefix}_S`,
+      if: failure.and(dRef.outputs.d.equals("1")),
+      run: "s",
+    });
+    const gpRef = gp.dependsOn(
+      m.dependsOn(step.if(p)(s), step.if(p.not())(s)),
+      step.if(k.and(failure))(e1),
+      step.if(y)(e2),
+    );
+    assertAcyclic(prefix, [
+      gpRef,
+      step.if(k.not().and(failure))(e2),
+    ]);
+  }
+
+  // 6. non-over-cap explicit raw direct-status match under a subsuming
+  //    non-status context on `s`
+  {
+    const prefix = "rnf_gen_subsumed_direct_ok";
+    const d = step({
+      id: `${prefix}_d`,
+      name: `${prefix}_D`,
+      run: "d",
+      outputs: ["d"],
+    });
+    const e1 = step({
+      id: `${prefix}_e1`,
+      name: `${prefix}_E1`,
+      if: d.outputs.d.equals("1"),
+      run: "e1",
+    });
+    const e2 = step({
+      id: `${prefix}_e2`,
+      name: `${prefix}_E2`,
+      if: d.outputs.d.equals("1"),
+      run: "e2",
+    });
+    const gp = step({
+      id: `${prefix}_gp`,
+      name: `${prefix}_GP`,
+      run: "gp",
+      outputs: ["gp"],
+    });
+    const bStep = step({
+      id: `${prefix}_b`,
+      name: `${prefix}_B`,
+      if: gp.outputs.gp.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRef = step.if(bStep.outputs.b.equals("1"))(d);
+    const s = step({ id: `${prefix}_s`, name: `${prefix}_S`, run: "s" });
+    const m = step({ id: `${prefix}_m`, name: `${prefix}_M`, run: "m" });
+    const gpRef = gp.dependsOn(
+      step.if(p)(m),
+      step.if(p.and(cancelled))(m),
+      m.dependsOn(step.if(failure)(s.dependsOn(dRef))),
+      step.if(k.and(failure))(e1),
+      step.if(y)(e2),
+    );
+    assertAcyclic(prefix, [
+      step.if(x)(gpRef),
+      step.if(x)(s),
+      step.if(x.and(k.not()).and(failure))(e2),
+    ]);
+  }
+});
