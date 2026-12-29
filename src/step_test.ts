@@ -15863,3 +15863,333 @@ Deno.test("causalStopNodes separates direct self Phase-1 contexts from in-scope 
     }
   }
 });
+
+Deno.test("causalStopNodes keeps overlapping contributing predecessors via minimal covers while excluding irrelevant ones", () => {
+  setup();
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const k = expr("matrix.k").equals("1");
+  const p = expr("matrix.p").equals("1");
+  const q = expr("matrix.q").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  const a1 = step({ id: "cso_a1", name: "CSO_A1", run: "a1", outputs: ["a1"] });
+  const a2 = step({ id: "cso_a2", name: "CSO_A2", run: "a2", outputs: ["a2"] });
+  const a3 = step({ id: "cso_a3", name: "CSO_A3", run: "a3", outputs: ["a3"] });
+  const b = step({
+    id: "cso_b",
+    name: "CSO_B",
+    if: a1.outputs.a1.equals("1").and(a2.outputs.a2.equals("1")),
+    run: "b",
+    outputs: ["b"],
+  });
+  const b1 = step({
+    id: "cso_b1",
+    name: "CSO_B1",
+    if: a1.outputs.a1.equals("1"),
+    run: "b1",
+    outputs: ["b"],
+  });
+  const d = step({ id: "cso_d", name: "CSO_D", run: "d", outputs: ["d"] });
+  const dRef = step.if(x.and(b.outputs.b.equals("1")))(d);
+  const c = step({
+    id: "cso_c",
+    name: "CSO_C",
+    if: dRef.outputs.d.equals("1"),
+    run: "c",
+  });
+  const dRef1 = step.if(x.and(b1.outputs.b.equals("1")))(d);
+  const c1 = step({
+    id: "cso_c1",
+    name: "CSO_C1",
+    if: dRef1.outputs.d.equals("1"),
+    run: "c1",
+  });
+  const dRefF = step.if(x.and(failure).and(b.outputs.b.equals("1")))(d);
+  const cF = step({
+    id: "cso_cf",
+    name: "CSO_CF",
+    if: dRefF.outputs.d.equals("1"),
+    run: "cf",
+  });
+  const e1 = step({
+    id: "cso_e1",
+    name: "CSO_E1",
+    if: d.outputs.d.equals("1"),
+    run: "e1",
+  });
+  const e2 = step({
+    id: "cso_e2",
+    name: "CSO_E2",
+    if: d.outputs.d.equals("1"),
+    run: "e2",
+  });
+  const e3 = step({
+    id: "cso_e3",
+    name: "CSO_E3",
+    if: d.outputs.d.equals("1"),
+    run: "e3",
+  });
+  const m0 = step({ id: "cso_m0", name: "CSO_M0", run: "m0", outputs: ["o"] });
+  const m1 = step({ id: "cso_m1", name: "CSO_M1", run: "m1", outputs: ["o"] });
+  const m1a = step({ id: "cso_m1a", name: "CSO_M1A", run: "m1a" });
+  const m1b = step({ id: "cso_m1b", name: "CSO_M1B", run: "m1b" });
+  const m2 = step({ id: "cso_m2", name: "CSO_M2", run: "m2", outputs: ["o"] });
+  const m3 = step({ id: "cso_m3", name: "CSO_M3", run: "m3" });
+  const m4 = step({ id: "cso_m4", name: "CSO_M4", run: "m4", outputs: ["o"] });
+  const m5 = step({ id: "cso_m5", name: "CSO_M5", run: "m5", outputs: ["o"] });
+  const m6 = step({ id: "cso_m6", name: "CSO_M6", run: "m6", outputs: ["o"] });
+  const mUnused = step({ id: "cso_mu", name: "CSO_MU", run: "mu" });
+  const rBad = step({ id: "cso_rb", name: "CSO_RB", run: "rb" });
+  const p1 = step({ id: "cso_p1", name: "CSO_P1", run: "p1", outputs: ["o"] });
+  const p2 = step({ id: "cso_p2", name: "CSO_P2", run: "p2", outputs: ["o"] });
+
+  // builds a non-vacuous status-need scaffold: `n -> (edgeNeed) c -> dRef(b)`
+  // without putting status checks on `dRef` so `resolveBranchSenderNeed`
+  // delivers exact `edgeNeed` to `n` and `b` keeps all `bRoots` inside `scope`
+  const makeStatusScaffold = (
+    tag: string,
+    bRoots: (typeof a1 | typeof m0)[],
+    cCond: ReturnType<typeof x.and>,
+    edgeNeed: ReturnType<typeof x.and>,
+    nIf?: ReturnType<typeof x.and>,
+  ) => {
+    const outExpr = (s: typeof a1 | typeof m0) =>
+      "a1" in s.outputs
+        ? s.outputs.a1.equals("1")
+        : (s as typeof m0).outputs.o.equals("1");
+    let bIf = outExpr(bRoots[0]);
+    for (let i = 1; i < bRoots.length; i++) {
+      bIf = bIf.and(outExpr(bRoots[i]));
+    }
+    const bStep = step({
+      id: `cso_b_${tag}`,
+      name: `CSO_B_${tag}`,
+      if: bIf,
+      run: "b",
+      outputs: ["b"],
+    });
+    const dRefStep = step.if(cCond.and(bStep.outputs.b.equals("1")))(d);
+    const cStep = step({
+      id: `cso_c_${tag}`,
+      name: `CSO_C_${tag}`,
+      if: dRefStep.outputs.d.equals("1"),
+      run: "c",
+    });
+    const nStep = step({
+      id: `cso_n_${tag}`,
+      name: `CSO_N_${tag}`,
+      ...(nIf ? { if: nIf } : {}),
+      run: "n",
+    });
+    return {
+      bId: `cso_b_${tag}`,
+      bName: `CSO_B_${tag}`,
+      nRef: nStep.dependsOn(step.if(edgeNeed)(cStep)),
+    };
+  };
+
+  const sM1 = makeStatusScaffold("m1", [a1], x, x.and(failure));
+  const sP4 = makeStatusScaffold("p4", [a1, p1, p2, m4, m5], x, x.and(failure));
+  const sH1 = makeStatusScaffold("h1", [a1, p1, p2, m4], x, x.and(failure));
+  const sH2 = makeStatusScaffold(
+    "h2",
+    [a1, p1, p2, m4, m5],
+    x.and(p),
+    x.and(p).and(cancelled),
+    p.or(p.and(failure)),
+  );
+  const sH3 = makeStatusScaffold("h3", [a1, p1, p2, m5], x, x.and(failure));
+  const sM2 = makeStatusScaffold(
+    "m2",
+    [a1, m0, m1, m2, m5, m6],
+    x,
+    x.and(failure),
+  );
+  const sR2 = makeStatusScaffold("r2", [a1, m5, m6], x, x.and(failure));
+
+  // acyclic overlapping contributors:
+  // 1. `m1` (`x && k`) and `m1b` (`(x && k) || w`) alongside `m2` (`x && !k`)
+  // 2. 3-way overlap (`m1` = `x && k`, `m1a` = `x && k && p`, `m1b` = `(x && k && !p) || w`)
+  // 3. overlapping `m1` and `m1b` paired with `c1`'s own direct Phase-1 context (`x && !k`)
+  // 4. overlapping status-check contributors (`x && k && failure()` vs `(x && k && failure()) || (w && failure())`)
+  // 5. `curSelfPhase1` (`x && (!k || (k && p))`) overlapping contributor `m1` (`x && k && p`)
+  // 6. alternative 2-branch covers on `predBranches` (`(x && k) || (w && failure())` vs `(x && k) || (z && failure())`)
+  const acyclicCases: { items: StepLike[]; dropped: string; bId: string }[] = [
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(c), m1b.dependsOn(c), e1)(a1),
+        step.if(w)(m1b),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+      ],
+      dropped: "CSO_B",
+      bId: "cso_b",
+    },
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(c), e1)(a1),
+        step.if(x.and(k).and(p)).dependsOn(m1a.dependsOn(c), e1)(a1),
+        step.if(x.and(k).and(p.not())).dependsOn(m1b.dependsOn(c), e1)(a1),
+        step.if(w)(m1b),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+      ],
+      dropped: "CSO_B",
+      bId: "cso_b",
+    },
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(c1), m1b.dependsOn(c1), e1)(
+          a1,
+        ),
+        step.if(w)(m1b),
+        step.if(x.and(k.not())).dependsOn(e2)(c1),
+      ],
+      dropped: "CSO_B1",
+      bId: "cso_b1",
+    },
+    {
+      items: [
+        step.if(x.and(k).and(failure)).dependsOn(
+          m1.dependsOn(cF),
+          m1b.dependsOn(cF),
+          e1,
+        )(a1),
+        step.if(w.and(failure))(m1b),
+        step.if(x.and(k.not()).and(failure)).dependsOn(m2.dependsOn(cF), e2)(
+          a2,
+        ),
+      ],
+      dropped: "CSO_B",
+      bId: "cso_b",
+    },
+    {
+      items: [
+        step.if(x.and(k).and(p)).dependsOn(m1.dependsOn(c), e1)(a1),
+        step.if(x.and(k).and(p.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+        step.if(x.and(k.not())).dependsOn(e3)(c),
+        step.if(x.and(k).and(p)).dependsOn(e1)(c),
+      ],
+      dropped: "CSO_B",
+      bId: "cso_b",
+    },
+    {
+      items: [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a1),
+        step.if(w.and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a1),
+        step.if(x.and(k)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a3),
+        step.if(z.and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a3),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(sM1.nRef), e2)(a2),
+        step.if(p.and(failure))(e2),
+      ],
+      dropped: sM1.bName,
+      bId: sM1.bId,
+    },
+  ];
+  for (const { items, dropped, bId } of acyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${dropped}\n`), false);
+      assertEquals(out.includes(`steps.${bId}.outputs.b`), false);
+      assertEquals(
+        out.indexOf("- name: CSO_D\n") < out.indexOf("- name: CSO_E1\n") &&
+          out.indexOf("- name: CSO_E1\n") < out.indexOf("- name: CSO_A1\n"),
+        true,
+      );
+    }
+  }
+
+  // cyclic counterparts:
+  // 1. unabsorbed independent root `rBad` feeding overlapping `m1b`
+  // 2. non-vacuous probe: irrelevant contributor `mUnused` (`z`) stays out of
+  //    minimal covers so `a1` and `e1` stay in `avoidCycle`
+  // 3-8. non-vacuous in-scope probes: subsumed status-check contributor `m3`
+  //    stays out of minimal covers (keeping `a1` and `e1` in `avoidCycle`) when
+  //    subsumed by plain `m4`, factored mixed status `m4`, mixed `curCfg`
+  //    (`p || (p && failure())`), direct `step.if(w)(n)`, non-destructive
+  //    in-scope complement resolution (`q && p`, `!q && p`, `q && !p` -> `q`),
+  //    or subsumed-complement resolution on drained `directContexts` (`p` +
+  //    `q && !p` -> `q`)
+  const cyclicCases: StepLike[][] = [
+    [
+      step.if(x.and(k)).dependsOn(m1.dependsOn(c), e1)(a1),
+      step.if(x.and(k)).dependsOn(m1b.dependsOn(c))(rBad),
+      step.if(w)(m1b),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(c), e2)(a2),
+    ],
+    [
+      step.if(z).dependsOn(mUnused.dependsOn(c1))(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x)(e1),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(c1))(p1),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(c1))(p2),
+    ],
+    [
+      step.if(w.and(failure)).dependsOn(m3.dependsOn(sP4.nRef))(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x.and(failure))(e1),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(sP4.nRef))(p1),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(sP4.nRef))(p2),
+      step.if(w).dependsOn(sP4.nRef)(m4),
+      step.if(z.and(failure)).dependsOn(sP4.nRef)(m5),
+    ],
+    [
+      step.if(w.and(p).and(failure)).dependsOn(m3.dependsOn(sH1.nRef))(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x.and(failure))(e1),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(sH1.nRef))(p1),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(sH1.nRef))(p2),
+      step.if(w.and(p)).dependsOn(sH1.nRef)(m4),
+      step.if(w.and(z).and(failure)).dependsOn(sH1.nRef)(m4),
+    ],
+    [
+      step.if(w.and(failure)).dependsOn(m3.dependsOn(sH2.nRef))(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x.and(p).and(cancelled))(e1),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(sH2.nRef))(p1),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(sH2.nRef))(p2),
+      step.if(w).dependsOn(sH2.nRef)(m4),
+      step.if(z.and(failure)).dependsOn(sH2.nRef)(m5),
+    ],
+    [
+      step.if(w.and(failure)).dependsOn(m3.dependsOn(sH3.nRef))(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x.and(failure))(e1),
+      step.if(x.and(k)).dependsOn(m1.dependsOn(sH3.nRef))(p1),
+      step.if(x.and(k.not())).dependsOn(m2.dependsOn(sH3.nRef))(p2),
+      step.if(w)(sH3.nRef),
+      step.if(z.and(failure)).dependsOn(sH3.nRef)(m5),
+    ],
+    [
+      step.if(q.and(failure)).dependsOn(m3.dependsOn(sM2.nRef))(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x.and(failure))(e1),
+      step.if(q.and(p)).dependsOn(sM2.nRef)(m0),
+      step.if(q.not().and(p)).dependsOn(sM2.nRef)(m1),
+      step.if(q.and(p.not())).dependsOn(sM2.nRef)(m2),
+      step.if(z.and(failure)).dependsOn(sM2.nRef)(m5),
+      step.if(x).dependsOn(sM2.nRef)(m6),
+    ],
+    [
+      step.if(q.and(failure)).dependsOn(m3.dependsOn(sR2.nRef))(a1),
+      step.if(y).dependsOn(e1)(a1),
+      step.if(x.and(failure))(e1),
+      step.if(q.and(p)).dependsOn(sR2.nRef)(m0),
+      step.if(q.not().and(p)).dependsOn(sR2.nRef)(m1),
+      step.if(q.and(p.not())).dependsOn(sR2.nRef)(m2),
+      step.if(z.and(failure)).dependsOn(sR2.nRef)(m5),
+      step.if(x).dependsOn(sR2.nRef)(m6),
+    ],
+  ];
+  for (const items of cyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+  }
+});

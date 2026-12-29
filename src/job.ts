@@ -6129,109 +6129,190 @@ function causalStopNodes(
         enqueue(pred, nextNeed);
       }
     } else if (contributing.length > 0) {
-      const forwardedCoversAlone = coversWithConfig(
-        allForwarded,
-        curNeed,
-        curCfg,
-      );
-      const curBase = !forwardedCoversAlone ? graph.get(cur) : undefined;
+      const curBase = graph.get(cur);
       const curSelfPhase1 = curBase ? selfPhase1Contexts(cur, curBase) : [];
-      const unionForwarded = forwardedCoversAlone
-        ? allForwarded
-        : [...curSelfPhase1, ...allForwarded];
-      if (
-        forwardedCoversAlone ||
-        coversWithConfig(unionForwarded, curNeed, curCfg)
-      ) {
-        for (const item of contributing) {
-          const others = [
-            ...curSelfPhase1,
-            ...contributing
-              .filter((o) => o.expr !== item.expr)
-              .flatMap((o) => o.forwarded),
-          ];
-          if (
-            others.length > 0 &&
-            coversWithConfig(others, curNeed, curCfg)
-          ) {
-            continue;
-          }
-          const candidateCovers = (props: readonly Condition[]): boolean => {
-            const fwd = item.forwardFromPred(props);
-            return fwd.length > 0 &&
-              coversWithConfig([...others, ...fwd], curNeed, curCfg);
-          };
-          const uncoveredBranches = expandOrBranches(curNeed)
-            .map(deduplicateAndTerms)
-            .filter(
-              (b) =>
-                !isDeadCondition(b) &&
-                !(others.length > 0 && coversWithConfig(others, b, curCfg)),
-            );
-          const uncoveredNeed = uncoveredBranches.length > 0
-            ? simplifyOrConditions(uncoveredBranches)
-            : undefined;
-          // intersect a covering branch of `predProps` with `uncoveredNeed`
-          // (stripping status checks not present in `cand`) so a wider
-          // unrelated listing on `pred` (e.g. `step.if(k)(m1)` merging
-          // `x && k` into `k`) does not demand `k` from `a1` (`x && k`)
-          const narrowToUncovered = (cand: Condition): Condition => {
-            if (uncoveredNeed == null) return cand;
-            const target = !containsStatusCheck(cand) &&
-                containsStatusCheck(uncoveredNeed)
-              ? stripStatusConjuncts(uncoveredNeed)
-              : uncoveredNeed;
-            if (target == null || isDeadCondition(target)) return cand;
-            const intersected = deduplicateAndTerms(cand.and(target));
-            if (
-              isDeadCondition(intersected) ||
-              isContradictoryCondition(intersected)
-            ) {
-              return cand;
-            }
-            return candidateCovers([intersected]) ? intersected : cand;
-          };
-
-          const mergedPred = item.predProps.length > 0
-            ? simplifyOrConditions([...item.predProps])
-            : undefined;
-          const predBranches =
-            mergedPred != null && !isDeadCondition(mergedPred)
-              ? expandOrBranches(mergedPred)
-                .map(deduplicateAndTerms)
-                .filter((b) => !isDeadCondition(b))
+      const unionForwarded = [...curSelfPhase1, ...allForwarded];
+      const extraAbsorptionNonStatus = containsStatusCheck(curNeed)
+        ? collectAbsorptionNonStatus(unionForwarded)
+        : undefined;
+      const cfgAbsorption = extraAbsorptionNonStatus && curCfg != null &&
+          containsStatusCheck(curCfg)
+        ? collectAbsorptionNonStatus(
+          extraAbsorptionNonStatus.flatMap((c) => {
+            const comb = combineAndConditions(c, curCfg);
+            return comb != null && !isDeadCondition(comb)
+              ? [toCondition(comb)]
               : [];
+          }),
+        )
+        : extraAbsorptionNonStatus;
+      if (
+        coversWithConfig(
+          unionForwarded,
+          curNeed,
+          curCfg,
+          extraAbsorptionNonStatus,
+          cfgAbsorption,
+        )
+      ) {
+        // group identical forwarded expressions, then include expanded
+        // `curSelfPhase1` branches as optional item-less units in the
+        // hitting-set search so overlapping contributors (and self-overlaps)
+        // do not drop each other while irrelevant or subsumed contributors
+        // remain excluded
+        const groups: {
+          expr: string;
+          forwarded: Condition[];
+          items: typeof contributing;
+        }[] = [];
+        const groupByExpr = new Map<string, (typeof groups)[number]>();
+        for (const item of contributing) {
+          let g = groupByExpr.get(item.expr);
+          if (!g) {
+            g = { expr: item.expr, forwarded: item.forwarded, items: [] };
+            groupByExpr.set(item.expr, g);
+            groups.push(g);
+          }
+          g.items.push(item);
+        }
 
-          // prune `predProps` directly through `forwardFromPred` so edge-added
-          // status checks never leak into `pred`'s need, and enqueue every
-          // alternative single-branch cover independently of branch order
-          const singleCovers = predBranches.filter((b) => candidateCovers([b]));
-          if (singleCovers.length > 0) {
-            for (const b of singleCovers) {
-              enqueue(item.pred, narrowToUncovered(b));
-            }
-          } else if (predBranches.length > 0 && candidateCovers(predBranches)) {
-            const kept = [...predBranches];
+        const coverUnits: Condition[][] = groups.map((g) => g.forwarded);
+        const seenSelfExprs = new Set<string>();
+        for (const c of curSelfPhase1) {
+          for (const flat of c[internal.flattenOr]()) {
             for (
-              let idx = kept.length - 1;
-              idx >= 0 && kept.length > 1;
-              idx--
+              const dist of distributeStatusDisjuncts(deduplicateAndTerms(flat))
             ) {
-              const without = kept.filter((_, j) => j !== idx);
-              if (candidateCovers(without)) {
-                kept.splice(idx, 1);
+              for (const exp of expandOrBranches(dist)) {
+                const d = deduplicateAndTerms(exp);
+                if (isDeadCondition(d)) continue;
+                const expr = d.toExpression();
+                if (!seenSelfExprs.has(expr)) {
+                  seenSelfExprs.add(expr);
+                  coverUnits.push([d]);
+                }
               }
             }
-            const essential = simplifyOrConditions(kept);
-            const nextNeed = essential != null && !isDeadCondition(essential)
-              ? narrowToUncovered(essential)
-              : curNeed;
-            enqueue(item.pred, nextNeed);
-          } else {
-            const nextNeed = mergedPred != null && !isDeadCondition(mergedPred)
-              ? mergedPred
-              : curNeed;
-            enqueue(item.pred, nextNeed);
+          }
+        }
+
+        const foundCovers = enumerateMinimalCovers(
+          coverUnits.length,
+          (indices) => {
+            const fwds: Condition[] = [];
+            for (const idx of indices) fwds.push(...coverUnits[idx]);
+            return fwds.length > 0 &&
+              coversWithConfig(
+                fwds,
+                curNeed,
+                curCfg,
+                extraAbsorptionNonStatus,
+                cfgAbsorption,
+              );
+          },
+        );
+
+        const seenGroupOthers = new Set<string>();
+        for (const minCover of foundCovers) {
+          for (const gIdx of minCover) {
+            if (gIdx >= groups.length) continue;
+            const otherIds = minCover.filter((o) => o !== gIdx);
+            const pairKey = `${gIdx}:${otherIds.join(",")}`;
+            if (seenGroupOthers.has(pairKey)) continue;
+            seenGroupOthers.add(pairKey);
+
+            const others = otherIds.flatMap((o) => coverUnits[o]);
+            const uncoveredBranches = expandOrBranches(curNeed)
+              .map(deduplicateAndTerms)
+              .filter(
+                (b) =>
+                  !isDeadCondition(b) &&
+                  !(others.length > 0 &&
+                    coversWithConfig(
+                      others,
+                      b,
+                      curCfg,
+                      extraAbsorptionNonStatus,
+                      cfgAbsorption,
+                    )),
+              );
+            const uncoveredNeed = uncoveredBranches.length > 0
+              ? simplifyOrConditions(uncoveredBranches)
+              : undefined;
+
+            for (const item of groups[gIdx].items) {
+              const candidateCovers = (
+                props: readonly Condition[],
+              ): boolean => {
+                const fwd = item.forwardFromPred(props);
+                return fwd.length > 0 &&
+                  coversWithConfig(
+                    [...others, ...fwd],
+                    curNeed,
+                    curCfg,
+                    extraAbsorptionNonStatus,
+                    cfgAbsorption,
+                  );
+              };
+              // intersect a covering branch of `predProps` with `uncoveredNeed`
+              // (stripping status checks not present in `cand`) so a wider
+              // unrelated listing on `pred` (e.g. `step.if(k)(m1)` merging
+              // `x && k` into `k`) does not demand `k` from `a1` (`x && k`)
+              const narrowToUncovered = (cand: Condition): Condition => {
+                if (uncoveredNeed == null) return cand;
+                const target = !containsStatusCheck(cand) &&
+                    containsStatusCheck(uncoveredNeed)
+                  ? stripStatusConjuncts(uncoveredNeed)
+                  : uncoveredNeed;
+                if (target == null || isDeadCondition(target)) return cand;
+                const intersected = deduplicateAndTerms(cand.and(target));
+                if (
+                  isDeadCondition(intersected) ||
+                  isContradictoryCondition(intersected)
+                ) {
+                  return cand;
+                }
+                return candidateCovers([intersected]) ? intersected : cand;
+              };
+
+              const mergedPred = item.predProps.length > 0
+                ? simplifyOrConditions([...item.predProps])
+                : undefined;
+              const predBranches =
+                mergedPred != null && !isDeadCondition(mergedPred)
+                  ? expandOrBranches(mergedPred)
+                    .map(deduplicateAndTerms)
+                    .filter((b) => !isDeadCondition(b))
+                  : [];
+
+              // prune `predProps` directly through `forwardFromPred` so
+              // edge-added status checks never leak into `pred`'s need, and
+              // enumerate all minimal branch covers independently of order
+              if (predBranches.length > 0 && candidateCovers(predBranches)) {
+                const minBranchCovers = predBranches.length === 1
+                  ? [[0]]
+                  : enumerateMinimalCovers(
+                    predBranches.length,
+                    (idxs) => candidateCovers(idxs.map((j) => predBranches[j])),
+                  );
+                for (const idxs of minBranchCovers) {
+                  const essential = idxs.length === 1
+                    ? predBranches[idxs[0]]
+                    : simplifyOrConditions(idxs.map((j) => predBranches[j]));
+                  const nextNeed =
+                    essential != null && !isDeadCondition(essential)
+                      ? narrowToUncovered(essential)
+                      : curNeed;
+                  enqueue(item.pred, nextNeed);
+                }
+              } else {
+                const nextNeed =
+                  mergedPred != null && !isDeadCondition(mergedPred)
+                    ? mergedPred
+                    : curNeed;
+                enqueue(item.pred, nextNeed);
+              }
+            }
           }
         }
       }
@@ -6256,18 +6337,208 @@ function stripStatusConjuncts(cond: Condition): Condition | undefined {
   return simplifyOrConditions(branches);
 }
 
+function enumerateMinimalCovers(
+  count: number,
+  subsetCovers: (indices: readonly number[]) => boolean,
+  maxCovers = 32,
+  maxBranches = 256,
+): number[][] {
+  const findMinimal = (
+    allowed: readonly number[],
+  ): number[] | undefined => {
+    if (!subsetCovers(allowed)) return undefined;
+    const kept = [...allowed];
+    let shrunk = true;
+    while (shrunk) {
+      shrunk = false;
+      for (let idx = kept.length - 1; idx >= 0 && kept.length > 1; idx--) {
+        const removed = kept[idx];
+        kept.splice(idx, 1);
+        if (subsetCovers(kept)) {
+          shrunk = true;
+        } else {
+          kept.splice(idx, 0, removed);
+        }
+      }
+    }
+    return kept;
+  };
+  const found: number[][] = [];
+  const seenForb: number[][] = [[]];
+  const deadForb: number[][] = [];
+  const bfsQueue: number[][] = [seenForb[0]];
+  let truncated = false;
+  for (let qi = 0; qi < bfsQueue.length; qi++) {
+    const forb = bfsQueue[qi];
+    const allowed: number[] = [];
+    for (let i = 0; i < count; i++) {
+      if (!forb.includes(i)) allowed.push(i);
+    }
+    const minCover = findMinimal(allowed);
+    if (!minCover) {
+      deadForb.push(forb);
+      continue;
+    }
+    if (!found.some((f) => sameNumberArray(f, minCover))) {
+      if (found.length >= maxCovers) {
+        truncated = true;
+        break;
+      }
+      found.push(minCover);
+    }
+    for (const i of minCover) {
+      const nextForb = [...forb, i].sort((a, b) => a - b);
+      if (
+        seenForb.some((sf) => sameNumberArray(sf, nextForb)) ||
+        deadForb.some((df) => isNumberArraySubset(df, nextForb))
+      ) {
+        continue;
+      }
+      if (seenForb.length >= maxBranches) {
+        truncated = true;
+        break;
+      }
+      seenForb.push(nextForb);
+      bfsQueue.push(nextForb);
+    }
+    if (truncated) break;
+  }
+  return found;
+}
+
+function collectAbsorptionNonStatus(
+  conds: readonly Condition[],
+): Condition[] {
+  const result: Condition[] = [];
+  const seen = new Set<string>();
+  const add = (c: Condition) => {
+    const d = deduplicateAndTerms(c);
+    if (isDeadCondition(d) || isAlwaysTrue(d) || containsStatusCheck(d)) {
+      return;
+    }
+    const expr = d.toExpression();
+    if (seen.has(expr)) return;
+    seen.add(expr);
+    result.push(d);
+  };
+  for (const raw of conds) {
+    for (const flat of raw[internal.flattenOr]()) {
+      for (const dist of distributeStatusDisjuncts(deduplicateAndTerms(flat))) {
+        add(dist);
+        for (const exp of expandOrBranches(dist)) {
+          add(exp);
+        }
+      }
+    }
+  }
+  // close under non-destructive, non-tautology subsumed-complement resolution
+  // (`(A && L) || (rest && !L)` with `A ⊆ rest` implies `rest`), so greedy
+  // merge order, prior `selfPhase1Contexts` simplification, or early tautology
+  // exits never omit a non-status resolvent
+  const MAX_CLOSED = 128;
+  const termMaps: (Map<string, Condition> | undefined)[] = result.map((c) => {
+    if (hasWrapperOnlySources(c, "&&")) return undefined;
+    const m = new Map<string, Condition>();
+    for (const child of c[internal.flattenAnd]()) {
+      m.set(child.toExpression(), child);
+    }
+    return m;
+  });
+  const addWithTerms = (c: Condition) => {
+    const prevLen = result.length;
+    add(c);
+    if (result.length > prevLen) {
+      const added = result[result.length - 1];
+      if (hasWrapperOnlySources(added, "&&")) {
+        termMaps.push(undefined);
+      } else {
+        const m = new Map<string, Condition>();
+        for (const child of added[internal.flattenAnd]()) {
+          m.set(child.toExpression(), child);
+        }
+        termMaps.push(m);
+      }
+    }
+  };
+  const trySubsumedResolve = (
+    small: ReadonlyMap<string, Condition>,
+    large: ReadonlyMap<string, Condition>,
+  ) => {
+    let diffTerm: Condition | undefined;
+    for (const [expr, term] of small) {
+      if (!large.has(expr)) {
+        if (diffTerm !== undefined) return;
+        diffTerm = term;
+      }
+    }
+    if (diffTerm === undefined) return;
+    let compExpr: string | undefined;
+    for (const [expr, term] of large) {
+      if (!small.has(expr) && areComplements(diffTerm, term)) {
+        compExpr = expr;
+        break;
+      }
+    }
+    if (compExpr === undefined) return;
+    const rest: Condition[] = [];
+    for (const [expr, term] of large) {
+      if (expr !== compExpr) rest.push(term);
+    }
+    if (rest.length === 0) return;
+    let conj = rest[0];
+    for (let k = 1; k < rest.length; k++) {
+      conj = conj.and(rest[k]);
+    }
+    for (const flat of conj[internal.flattenOr]()) {
+      addWithTerms(flat);
+    }
+  };
+  for (let i = 0; i < result.length && result.length < MAX_CLOSED; i++) {
+    const mapI = termMaps[i];
+    if (!mapI) continue;
+    for (let j = 0; j < i && result.length < MAX_CLOSED; j++) {
+      const mapJ = termMaps[j];
+      if (!mapJ) continue;
+      trySubsumedResolve(mapI, mapJ);
+      if (result.length >= MAX_CLOSED) break;
+      trySubsumedResolve(mapJ, mapI);
+    }
+  }
+  return result;
+}
+
+function sameNumberArray(
+  a: readonly number[],
+  b: readonly number[],
+): boolean {
+  return a.length === b.length && a.every((v, idx) => v === b[idx]);
+}
+
+function isNumberArraySubset(
+  sub: readonly number[],
+  sup: readonly number[],
+): boolean {
+  return sub.length <= sup.length && sub.every((v) => sup.includes(v));
+}
+
 function coversWithConfig(
   forwarded: readonly Condition[],
   need: Condition,
   curCfg: Condition | undefined,
+  extraAbsorptionNonStatus?: readonly Condition[],
+  cfgAbsorption?: readonly Condition[],
 ): boolean {
-  if (coversCondition(forwarded, need)) return true;
+  if (coversCondition(forwarded, need, extraAbsorptionNonStatus)) return true;
   if (curCfg == null || forwarded.length === 0) return false;
   const merged = simplifyOrConditions([...forwarded]);
   if (merged == null || isDeadCondition(merged)) return false;
   const combined = combineAndConditions(merged, curCfg);
   if (combined == null || isDeadCondition(combined)) return false;
-  return coversCondition([toCondition(combined)], need);
+  return coversCondition(
+    [toCondition(combined)],
+    need,
+    cfgAbsorption ?? extraAbsorptionNonStatus,
+  );
 }
 
 function restrictNeedToForwarded(
@@ -6343,6 +6614,7 @@ function resolveBranchSenderNeed(
 function coversCondition(
   forwarded: readonly Condition[],
   need: Condition,
+  extraAbsorptionNonStatus?: readonly Condition[],
 ): boolean {
   if (forwarded.length === 0) return false;
   const rawInput = forwarded.flatMap((c) => c[internal.flattenOr]()).map(
@@ -6432,6 +6704,9 @@ function coversCondition(
     for (const c of unexpandedInput) addNonStatus(c);
     for (const c of rawBranches) addNonStatus(c);
     for (const c of expandedInput) addNonStatus(c);
+    if (extraAbsorptionNonStatus) {
+      for (const c of extraAbsorptionNonStatus) addNonStatus(c);
+    }
     const statusConds: Condition[] = [];
     for (const c of mergedBranches) {
       if (!containsStatusCheck(c)) {
