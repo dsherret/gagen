@@ -19,6 +19,7 @@ import {
   literal,
   mergeDuplicateSources,
   mergeMatchingDisjunctiveChildSources,
+  orConditions,
   RawCondition,
   sourcesFrom,
   toJSON,
@@ -2442,5 +2443,161 @@ Deno.test("mergeMatchingDisjunctiveChildSources indexes multi-donor arrays in a 
     const merged = mergeMatchingDisjunctiveChildSources(target, donors);
     assertEquals(merged.sources.has(sChk), true);
     assertEquals(merged.sources.has(sWrap), true);
+  }
+});
+
+Deno.test("deduplicatedLogical transfers matching child sources onto surviving compound covers", () => {
+  const sChk: ExpressionSource = { id: "chk" };
+  const sDrop: ExpressionSource = { id: "drop" };
+  const x = expr("matrix.x").equals("1");
+  const y = expr("matrix.y").equals("1");
+  const z = expr("matrix.z").equals("1");
+  const w = expr("matrix.w").equals("1");
+  const untypedChk = expr("steps.chk.outputs.ok").equals("true");
+  const typedChk = new ExpressionValue("steps.chk.outputs.ok", sChk).equals(
+    "true",
+  );
+  const dropped = new ExpressionValue("steps.drop.outputs.v", sDrop).equals(
+    "1",
+  );
+
+  // 1. plain || subset compound cover
+  const condOr = x
+    .or(untypedChk.and(z))
+    .or(x.and(typedChk).and(z).and(dropped));
+  assertEquals(
+    condOr.toExpression(),
+    "matrix.x == '1' || (steps.chk.outputs.ok == 'true' && matrix.z == '1')",
+  );
+  assertEquals(condOr.sources.has(sChk), true);
+  assertEquals(condOr.sources.has(sDrop), false);
+
+  // 2. status-check || subset compound cover (when survivingHasStatusCheck is true)
+  const condStatus = x
+    .or(untypedChk.and(conditions.status.failure()))
+    .or(x.and(typedChk).and(conditions.status.failure()).and(dropped));
+  assertEquals(
+    condStatus.toExpression(),
+    "matrix.x == '1' || (steps.chk.outputs.ok == 'true' && failure())",
+  );
+  assertEquals(condStatus.sources.has(sChk), true);
+  assertEquals(condStatus.sources.has(sDrop), false);
+
+  // 3. symmetric && subset compound cover
+  const condAnd = x
+    .and(untypedChk.or(z))
+    .and(x.or(typedChk).or(z).or(dropped));
+  assertEquals(
+    condAnd.toExpression(),
+    "matrix.x == '1' && (steps.chk.outputs.ok == 'true' || matrix.z == '1')",
+  );
+  assertEquals(condAnd.sources.has(sChk), true);
+  assertEquals(condAnd.sources.has(sDrop), false);
+
+  // 4. nested opposite-op covers for both || and && (both top-level and
+  //    inside the nested opposite-op child, exercising recursive descent)
+  const nestedOrTop = x
+    .or(untypedChk.and(y.or(w)))
+    .or(x.and(typedChk).and(y).and(dropped));
+  assertEquals(
+    nestedOrTop.toExpression(),
+    "matrix.x == '1' || (steps.chk.outputs.ok == 'true' && (matrix.y == '1' || matrix.w == '1'))",
+  );
+  assertEquals(nestedOrTop.sources.has(sChk), true);
+  assertEquals(nestedOrTop.sources.has(sDrop), false);
+
+  const nestedOrInner = x
+    .or(y.and(untypedChk.or(w)))
+    .or(x.and(y).and(typedChk).and(dropped));
+  assertEquals(
+    nestedOrInner.toExpression(),
+    "matrix.x == '1' || (matrix.y == '1' && (steps.chk.outputs.ok == 'true' || matrix.w == '1'))",
+  );
+  assertEquals(nestedOrInner.sources.has(sChk), true);
+  assertEquals(nestedOrInner.sources.has(sDrop), false);
+
+  const nestedAndTop = x
+    .and(untypedChk.or(y.and(w)))
+    .and(x.or(typedChk).or(y).or(dropped));
+  assertEquals(
+    nestedAndTop.toExpression(),
+    "matrix.x == '1' && (steps.chk.outputs.ok == 'true' || (matrix.y == '1' && matrix.w == '1'))",
+  );
+  assertEquals(nestedAndTop.sources.has(sChk), true);
+  assertEquals(nestedAndTop.sources.has(sDrop), false);
+
+  const nestedAndInner = x
+    .and(y.or(untypedChk.and(w)))
+    .and(x.or(y).or(typedChk).or(dropped));
+  assertEquals(
+    nestedAndInner.toExpression(),
+    "matrix.x == '1' && (matrix.y == '1' || (steps.chk.outputs.ok == 'true' && matrix.w == '1'))",
+  );
+  assertEquals(nestedAndInner.sources.has(sChk), true);
+  assertEquals(nestedAndInner.sources.has(sDrop), false);
+
+  // 5. absorbed donors with nested opposite-op children transfer leaf sources
+  //    for both || and &&
+  const p = expr("matrix.p").equals("1");
+  const sA: ExpressionSource = { id: "a" };
+  const sB: ExpressionSource = { id: "b" };
+  const untypedA = expr("steps.a.outputs.ok").equals("true");
+  const untypedB = expr("steps.b.outputs.ok").equals("true");
+  const typedA = new ExpressionValue("steps.a.outputs.ok", sA).equals("true");
+  const typedB = new ExpressionValue("steps.b.outputs.ok", sB).equals("true");
+
+  const donorOrSingle = x.or(untypedChk).or(x.and(typedChk.or(p)));
+  assertEquals(donorOrSingle.sources.has(sChk), true);
+
+  const donorOrCompound = x
+    .or(untypedChk.and(z))
+    .or(x.and(typedChk.or(p)).and(z).and(dropped));
+  assertEquals(donorOrCompound.sources.has(sChk), true);
+  assertEquals(donorOrCompound.sources.has(sDrop), false);
+
+  const donorOrMulti = x
+    .or(y.and(untypedA.or(untypedB).or(w)))
+    .or(x.and(y).and(typedA.or(typedB)).and(dropped));
+  assertEquals(donorOrMulti.sources.has(sA), true);
+  assertEquals(donorOrMulti.sources.has(sB), true);
+  assertEquals(donorOrMulti.sources.has(sDrop), false);
+
+  const donorAndSingle = x.and(untypedChk).and(x.or(typedChk.and(p)));
+  assertEquals(donorAndSingle.sources.has(sChk), true);
+
+  const donorAndCompound = x
+    .and(untypedChk.or(z))
+    .and(x.or(typedChk.and(p)).or(z).or(dropped));
+  assertEquals(donorAndCompound.sources.has(sChk), true);
+  assertEquals(donorAndCompound.sources.has(sDrop), false);
+
+  const donorAndMulti = x
+    .and(y.or(untypedA.and(untypedB).and(w)))
+    .and(x.or(y).or(typedA.and(typedB)).or(dropped));
+  assertEquals(donorAndMulti.sources.has(sA), true);
+  assertEquals(donorAndMulti.sources.has(sB), true);
+  assertEquals(donorAndMulti.sources.has(sDrop), false);
+
+  // 6. multi-round RawCondition upgrade inside a surviving cover unlocks
+  //    earlier absorbed donor in the per-cover fixed-point loop
+  const rawOr = new RawCondition(untypedChk.or(p).toExpression(), new Set());
+  for (
+    const multiRound of [
+      orConditions([
+        x,
+        y.and(rawOr.or(w)),
+        x.and(y).and(typedChk).and(dropped),
+        x.and(y).and(untypedChk.or(p)).and(z),
+      ]),
+      orConditions([
+        x,
+        y.and(rawOr.or(w)),
+        x.and(y).and(untypedChk.or(p)).and(z),
+        x.and(y).and(typedChk).and(dropped),
+      ]),
+    ]
+  ) {
+    assertEquals(multiRound.sources.has(sChk), true);
+    assertEquals(multiRound.sources.has(sDrop), false);
   }
 });
