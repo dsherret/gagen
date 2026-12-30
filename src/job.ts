@@ -138,6 +138,7 @@ interface DirectContext {
   ambiguous?: boolean;
   /** True for Phase-2 `StepRef.dependencies` deliveries whose context widens `dep`'s Phase-1 `dependsOn` edges. */
   widensDep?: boolean;
+  fromLeaf?: boolean;
 }
 
 /**
@@ -185,6 +186,9 @@ interface GraphEntry {
   afterDeps: Set<Step<string>>;
   /** individual context conditions from each encounter (OR'd together later) */
   contexts: ConditionLike[];
+  /** direct leaf context conditions (used to preserve explicit direct-leaf status checks) */
+  leafContexts?: ConditionLike[];
+  hasUnconditionalLeaf?: boolean;
   hasUnconditionalContext?: boolean;
   /** contexts from direct listing or already-processed upstream steps */
   directContexts?: DirectContext[];
@@ -260,48 +264,128 @@ function recordDepEdge(
 /**
  * Records a context condition for a graph entry. Contexts from multiple
  * encounters are collected and combined later (via combineContexts) to
- * properly factor out shared terms. An undefined context means
- * unconditional and dominates any condition.
+ * properly factor out shared terms.
+ *
+ * A direct unconditional leaf (`isLeaf` with `undefined` or source-free
+ * `conditions.isTrue()`) blocks status-check propagation from `dependsOn` and
+ * Phase-2 condition-source edges, while unconditional `dependsOn` encounters
+ * record `conditions.isTrue()` so they combine with sibling status checks via
+ * `success() || ...`.
  */
 function applyContextCondition(
   entry: GraphEntry,
   context?: ConditionLike,
+  isLeaf = false,
 ): void {
-  if (entry.hasUnconditionalContext) return;
-  if (context == null) {
-    entry.contexts = [];
-    entry.hasUnconditionalContext = true;
-    if (entry.directContexts) {
-      const kept: DirectContext[] = [];
-      for (const dc of entry.directContexts) {
-        pushDirectContextForEntry(
-          kept,
-          dc.cond,
-          dc.roots,
-          true,
-          false,
-          Boolean(dc.ambiguous),
-        );
+  const uncond = isUnconditionalCond(context);
+  if (isLeaf) {
+    if (uncond) {
+      entry.hasUnconditionalLeaf = true;
+      const directStatusLeafs = entry.leafContexts?.filter((c) =>
+        containsStatusCheck(toCondition(c))
+      ) ?? [];
+      if (directStatusLeafs.length === 0) {
+        entry.contexts = [];
+        entry.hasUnconditionalContext = true;
+        if (entry.directContexts) {
+          const kept: DirectContext[] = [];
+          for (const dc of entry.directContexts) {
+            pushDirectContextForEntry(
+              kept,
+              dc.cond,
+              dc.roots,
+              true,
+              false,
+              Boolean(dc.ambiguous),
+              Boolean(dc.fromLeaf),
+            );
+          }
+          entry.directContexts = kept;
+        }
+        if (entry.propagatedDirect) {
+          const kept: DirectContext[] = [];
+          for (const dc of entry.propagatedDirect) {
+            pushDirectContextForEntry(
+              kept,
+              dc.cond,
+              dc.roots,
+              true,
+              true,
+              Boolean(dc.ambiguous),
+            );
+          }
+          entry.propagatedDirect = kept;
+        }
+      } else {
+        entry.hasUnconditionalContext = false;
+        entry.contexts = [conditions.isTrue(), ...directStatusLeafs];
+        if (entry.directContexts) {
+          const kept: DirectContext[] = [];
+          for (const dc of entry.directContexts) {
+            if (dc.fromLeaf) {
+              pushDirectContextForEntry(
+                kept,
+                dc.cond ?? conditions.isTrue(),
+                dc.roots,
+                false,
+                false,
+                Boolean(dc.ambiguous),
+                true,
+              );
+            } else {
+              pushDirectContextForEntry(
+                kept,
+                dc.cond,
+                dc.roots,
+                true,
+                false,
+                Boolean(dc.ambiguous),
+              );
+            }
+          }
+          entry.directContexts = kept;
+        }
+        if (entry.propagatedDirect) {
+          const kept: DirectContext[] = [];
+          for (const dc of entry.propagatedDirect) {
+            pushDirectContextForEntry(
+              kept,
+              dc.cond,
+              dc.roots,
+              true,
+              true,
+              Boolean(dc.ambiguous),
+            );
+          }
+          entry.propagatedDirect = kept;
+        }
       }
-      entry.directContexts = kept;
+      return;
     }
-    if (entry.propagatedDirect) {
-      const kept: DirectContext[] = [];
-      for (const dc of entry.propagatedDirect) {
-        pushDirectContextForEntry(
-          kept,
-          dc.cond,
-          dc.roots,
-          true,
-          true,
-          Boolean(dc.ambiguous),
-        );
+    entry.leafContexts ??= [];
+    entry.leafContexts.push(context!);
+    if (entry.hasUnconditionalLeaf) {
+      if (containsStatusCheck(toCondition(context!))) {
+        if (entry.hasUnconditionalContext) {
+          entry.hasUnconditionalContext = false;
+          entry.contexts = [conditions.isTrue(), context!];
+          if (entry.directContexts) {
+            for (const dc of entry.directContexts) {
+              if (dc.cond == null) dc.cond = conditions.isTrue();
+            }
+          }
+        } else {
+          entry.contexts.push(context!);
+        }
       }
-      entry.propagatedDirect = kept;
+      return;
     }
+    entry.contexts.push(context!);
     return;
   }
-  entry.contexts.push(context);
+
+  if (entry.hasUnconditionalContext || entry.hasUnconditionalLeaf) return;
+  entry.contexts.push(uncond ? conditions.isTrue() : context!);
 }
 
 function recordDepEdgeEntry(
@@ -494,6 +578,7 @@ function pushDirectContext(
   unwidened = false,
   ambiguous = false,
   widensDep = false,
+  fromLeaf = false,
 ): void {
   if (roots.size === 0) return;
   let normalized: Condition | undefined;
@@ -509,6 +594,7 @@ function pushDirectContext(
       if (!unwidened) existing.unwidened = undefined;
       if (ambiguous) existing.ambiguous = true;
       if (widensDep) existing.widensDep = true;
+      if (fromLeaf) existing.fromLeaf = true;
       return;
     }
     if (
@@ -523,6 +609,7 @@ function pushDirectContext(
       if (!unwidened) existing.unwidened = undefined;
       if (ambiguous) existing.ambiguous = true;
       if (widensDep) existing.widensDep = true;
+      if (fromLeaf) existing.fromLeaf = true;
       return;
     }
   }
@@ -530,6 +617,7 @@ function pushDirectContext(
   if (unwidened) dc.unwidened = true;
   if (ambiguous) dc.ambiguous = true;
   if (widensDep) dc.widensDep = true;
+  if (fromLeaf) dc.fromLeaf = true;
   list.push(dc);
 }
 
@@ -540,10 +628,19 @@ function pushDirectContextForEntry(
   dropStatusChecks: boolean,
   unwidened = false,
   ambiguous = false,
+  fromLeaf = false,
 ): void {
   if (roots.size === 0) return;
   if (context == null) {
-    pushDirectContext(list, undefined, roots, unwidened, ambiguous);
+    pushDirectContext(
+      list,
+      undefined,
+      roots,
+      unwidened,
+      ambiguous,
+      false,
+      fromLeaf,
+    );
     return;
   }
   const cond = toCondition(context);
@@ -553,11 +650,19 @@ function pushDirectContextForEntry(
   // conjunctions
   if (dropStatusChecks && containsStatusCheck(cond)) {
     for (const branch of stripUncondStatusBranches(cond)) {
-      pushDirectContext(list, branch, roots, unwidened, ambiguous);
+      pushDirectContext(
+        list,
+        branch,
+        roots,
+        unwidened,
+        ambiguous,
+        false,
+        fromLeaf,
+      );
     }
     return;
   }
-  pushDirectContext(list, cond, roots, unwidened, ambiguous);
+  pushDirectContext(list, cond, roots, unwidened, ambiguous, false, fromLeaf);
 }
 
 function applyDirectContext(
@@ -565,6 +670,7 @@ function applyDirectContext(
   context: ConditionLike | undefined,
   roots: ReadonlySet<Step<string>>,
   ambiguous = false,
+  fromLeaf = false,
 ): void {
   if (roots.size === 0) return;
   entry.directContexts ??= [];
@@ -572,9 +678,13 @@ function applyDirectContext(
     entry.directContexts,
     context,
     roots,
-    Boolean(entry.hasUnconditionalContext),
+    Boolean(
+      entry.hasUnconditionalContext ||
+        (entry.hasUnconditionalLeaf && !fromLeaf),
+    ),
     false,
     ambiguous,
+    fromLeaf,
   );
 }
 
@@ -588,13 +698,19 @@ function recordInitialDepDelivery(
 ): void {
   if (!roots || roots.size === 0) return;
   if (context != null && isAlwaysFalse(toCondition(context))) return;
+  // unconditional dependsOn deliveries propagate isTrue() rather than undefined
+  // so they combine via success() || ... with sibling status checks instead of
+  // acting like a direct unconditional leaf
+  const normalized = isUnconditionalCond(context)
+    ? conditions.isTrue()
+    : context;
   ownerEntry.initialDepDeliveries ??= new Map();
   let list = ownerEntry.initialDepDeliveries.get(dep);
   if (!list) {
     list = [];
     ownerEntry.initialDepDeliveries.set(dep, list);
   }
-  pushDirectContext(list, context, roots, false, ambiguous, widensDep);
+  pushDirectContext(list, normalized, roots, false, ambiguous, widensDep);
 }
 
 function recordUncondTriggerRoot(
@@ -604,7 +720,8 @@ function recordUncondTriggerRoot(
   ambiguous = false,
 ): void {
   if (
-    !targetEntry.hasUnconditionalContext ||
+    (!targetEntry.hasUnconditionalContext &&
+      !targetEntry.hasUnconditionalLeaf) ||
     cond == null ||
     roots.size === 0
   ) {
@@ -742,20 +859,151 @@ function recordPhase1AggregateSplit(
   }
 }
 
+// 3-bit mask over GitHub Actions job status states:
+// bit 0 = success, bit 1 = failure, bit 2 = cancelled
+const STATUS_SUCCESS = 1;
+const STATUS_FAILURE = 2;
+const STATUS_CANCELLED = 4;
+const STATUS_ALL = 7;
+
+function statusTermMask(term: Condition): number | undefined {
+  if (term.sources.size > 0) return undefined;
+  const e = term.toExpression();
+  if (e === "always()") return STATUS_ALL;
+  if (e === "success()") return STATUS_SUCCESS;
+  if (e === "failure()") return STATUS_FAILURE;
+  if (e === "cancelled()") return STATUS_CANCELLED;
+  if (e === "!success()") return STATUS_FAILURE | STATUS_CANCELLED;
+  if (e === "!failure()") return STATUS_SUCCESS | STATUS_CANCELLED;
+  if (e === "!cancelled()") return STATUS_SUCCESS | STATUS_FAILURE;
+  return undefined;
+}
+
+function isUnconditionalCond(cond?: ConditionLike): boolean {
+  if (cond == null) return true;
+  const c = toCondition(cond);
+  return isAlwaysTrue(c) && !containsStatusCheck(c) && c.sources.size === 0;
+}
+
+function stepConfigHasStatus(step: Step<string>): boolean {
+  return step.config.if != null &&
+    containsStatusCheck(toCondition(step.config.if));
+}
+
+/**
+ * Materializes GitHub Actions' implicit `success()` onto non-status step
+ * encounters when ORed with at least one status-check encounter, preventing
+ * non-status encounters from widening to `always()`.
+ */
+function materializeImplicitSuccess(
+  conds: readonly Condition[],
+): Condition[] {
+  return materializeImplicitSuccessForNeed(conds, false);
+}
+
+function materializeImplicitSuccessForNeed(
+  conds: readonly Condition[],
+  needHasStatus: boolean,
+): Condition[] {
+  if (!needHasStatus && !conds.some(containsStatusCheck)) return [...conds];
+  return conds.map((c) => {
+    if (containsStatusCheck(c) || isAlwaysFalse(c)) return c;
+    if (isAlwaysTrue(c)) {
+      return c.sources.size > 0
+        ? conditions.status.success()[internal.withSources](c.sources)
+        : conditions.status.success();
+    }
+    return conditions.status.success().and(c);
+  });
+}
+
+function entryHasUnconditionalNonStatus(entry: GraphEntry): boolean {
+  return Boolean(
+    entry.hasUnconditionalContext ||
+      entry.hasUnconditionalLeaf ||
+      entry.contexts.some(isUnconditionalCond),
+  );
+}
+
+function simplifyEncounterOr(
+  input: readonly Condition[],
+  materializeSuccess = true,
+  tautology?: { hit: boolean },
+  factorBudget?: { remaining: number },
+): Condition | undefined {
+  const prepared = materializeSuccess
+    ? materializeImplicitSuccess(input)
+    : [...input];
+  return simplifyOrConditions(prepared, tautology, factorBudget);
+}
+
+/**
+ * Simplifies forwarded contexts for propagation down `dependsOn` edges without
+ * materializing implicit `success()` onto non-status branches before edge
+ * conditions or downstream `config.if` are applied. When the owner's own
+ * `config.if` has no status check and `input` mixes non-status and
+ * status-bearing branches, simplifies each group separately so non-status
+ * tautologies do not collapse with sibling status checks into `always()`.
+ */
+function simplifyForwardedBranches(
+  input: readonly Condition[],
+  configHasStatus: boolean,
+): Condition[] {
+  if (input.length === 0) return [];
+  const simplifyGroup = (group: readonly Condition[]): Condition[] => {
+    if (group.length === 0) return [];
+    if (group.length === 1) return splitPropagatedOrBranches(group[0]);
+    const merged = simplifyOrConditions([...group]);
+    return merged != null ? splitPropagatedOrBranches(merged) : [];
+  };
+  if (
+    configHasStatus ||
+    !input.some(containsStatusCheck) ||
+    input.every(containsStatusCheck)
+  ) {
+    return simplifyGroup(input);
+  }
+  const nonStatus = input.filter((c) => !containsStatusCheck(c));
+  const withStatus = input.filter(containsStatusCheck);
+  return [...simplifyGroup(nonStatus), ...simplifyGroup(withStatus)];
+}
+
+function simplifyForwardedUnfactored(
+  input: readonly Condition[],
+  configHasStatus: boolean,
+): Condition[] {
+  if (
+    configHasStatus ||
+    !input.some(containsStatusCheck) ||
+    input.every(containsStatusCheck)
+  ) {
+    return simplifyUnfactoredBranches(input);
+  }
+  const nonStatus = input.filter((c) => !containsStatusCheck(c));
+  const withStatus = input.filter(containsStatusCheck);
+  return [
+    ...simplifyUnfactoredBranches(nonStatus),
+    ...simplifyUnfactoredBranches(withStatus),
+  ];
+}
+
 /**
  * Combines the collected context conditions for a graph entry into a single
  * condition. Factors out common AND-terms so that shared conditions (like
  * `!(matrix.skip)`) appear once rather than being duplicated in each OR branch.
  */
-function combineContexts(entry: GraphEntry): Condition | undefined {
+function combineContexts(
+  entry: GraphEntry,
+  configHasStatus = false,
+): Condition | undefined {
   if (entry.hasUnconditionalContext || entry.contexts.length === 0) {
     return undefined;
   }
   if (entry.contexts.length === 1) {
     return toCondition(entry.contexts[0]);
   }
-  const conditions = entry.contexts.map((c) => toCondition(c));
-  return simplifyOrConditions(conditions);
+  const conds = entry.contexts.map((c) => toCondition(c));
+  return simplifyEncounterOr(conds, !configHasStatus);
 }
 
 /** ANDs two optional conditions together (for nesting StepRef conditions). */
@@ -980,16 +1228,24 @@ function propagatableRunCondition(
   }
 
   const childConditions: Condition[] = [];
+  let hasUncondChild = false;
   for (const child of normalized.children) {
     const condition = propagatableRunCondition(
       child,
       forcedDropped,
       contextCondition,
     );
-    if (condition == null) return undefined;
-    childConditions.push(toCondition(condition));
+    if (condition == null) {
+      hasUncondChild = true;
+      childConditions.push(conditions.isTrue());
+    } else {
+      childConditions.push(toCondition(condition));
+    }
   }
-  return simplifyOrConditions(childConditions);
+  if (hasUncondChild && !childConditions.some(containsStatusCheck)) {
+    return undefined;
+  }
+  return simplifyEncounterOr(childConditions);
 }
 
 interface DeferredAfterDep {
@@ -1487,8 +1743,13 @@ function flattenStepLike(
     if (parallelGroup) recordMember(membership, parallelGroup, step);
     if (!hooks?.shouldSkipWiden?.(step, depAncestors)) {
       const leafRoots = isLeaf ? (rootSteps ?? new Set([step])) : rootSteps;
-      applyContextCondition(entry, effectiveCtx);
-      if (isLeaf) applyDirectContext(entry, effectiveCtx, leafRoots!);
+      applyContextCondition(entry, effectiveCtx, isLeaf);
+      if (isLeaf) {
+        const directCtx = isUnconditionalCond(effectiveCtx)
+          ? (entry.hasUnconditionalContext ? undefined : conditions.isTrue())
+          : effectiveCtx;
+        applyDirectContext(entry, directCtx, leafRoots!, false, true);
+      }
       hooks?.onLeafContext?.(step, effectiveCtx);
       // include step's config.if in the dep context. both the context and the
       // config.if are filtered so output-referencing conditions don't propagate
@@ -1570,9 +1831,18 @@ function flattenStepLike(
   if (isLeaf) leafSteps.push(item);
   if (parallelGroup) recordMember(membership, parallelGroup, item);
   if (!hooks?.shouldSkipWiden?.(item, depAncestors)) {
-    applyContextCondition(entry, effectiveCtx);
+    applyContextCondition(entry, effectiveCtx, isLeaf);
     if (isLeaf) {
-      applyDirectContext(entry, effectiveCtx, rootSteps ?? new Set([item]));
+      const directCtx = isUnconditionalCond(effectiveCtx)
+        ? (entry.hasUnconditionalContext ? undefined : conditions.isTrue())
+        : effectiveCtx;
+      applyDirectContext(
+        entry,
+        directCtx,
+        rootSteps ?? new Set([item]),
+        false,
+        true,
+      );
     }
     hooks?.onLeafContext?.(item, effectiveCtx);
   }
@@ -2565,13 +2835,18 @@ function runConditionSourceDeps(
     const targetEntry = graph.get(target);
     if (!targetEntry) return;
     targetEntry.propagatedDirect ??= [];
-    const isUncond = Boolean(targetEntry.hasUnconditionalContext);
+    const isUncond = Boolean(
+      targetEntry.hasUnconditionalContext || targetEntry.hasUnconditionalLeaf,
+    );
+    const nonStatusSubsumed = !isUncond &&
+      entryHasUnconditionalNonStatus(targetEntry) &&
+      (context == null || !containsStatusCheck(toCondition(context)));
     pushDirectContextForEntry(
       targetEntry.propagatedDirect,
       context,
       roots,
       isUncond,
-      unwidened || isUncond,
+      unwidened || isUncond || nonStatusSubsumed,
       ambiguous,
     );
   };
@@ -2624,7 +2899,15 @@ function runConditionSourceDeps(
   const recordPropagated = (target: Step<string>, cond: Condition) => {
     if (isDeadCondition(cond)) return;
     const targetEntry = graph.get(target);
-    if (!targetEntry || targetEntry.hasUnconditionalContext) return;
+    if (
+      !targetEntry ||
+      targetEntry.hasUnconditionalContext ||
+      targetEntry.hasUnconditionalLeaf ||
+      (entryHasUnconditionalNonStatus(targetEntry) &&
+        !containsStatusCheck(cond))
+    ) {
+      return;
+    }
     let extra = propagatedToNode.get(target);
     if (!extra) {
       extra = [];
@@ -2672,15 +2955,24 @@ function runConditionSourceDeps(
         );
         if (subDcs.length === 0) return;
         seenGroups.push(roots);
-        const hasUncond = subDcs.some((other) => other.cond == null);
+        const subEntry: GraphEntry = {
+          deps: entry.deps,
+          depEdgeConditions: entry.depEdgeConditions,
+          afterDeps: entry.afterDeps,
+          contexts: [],
+        };
+        for (const other of subDcs) {
+          if (other.fromLeaf) {
+            applyContextCondition(subEntry, other.cond, true);
+          } else if (other.cond == null) {
+            subEntry.hasUnconditionalContext = true;
+            subEntry.contexts = [];
+          } else {
+            applyContextCondition(subEntry, other.cond, false);
+          }
+        }
         singles.push({
-          entry: {
-            deps: entry.deps,
-            depEdgeConditions: entry.depEdgeConditions,
-            afterDeps: entry.afterDeps,
-            contexts: hasUncond ? [] : subDcs.map((other) => other.cond!),
-            hasUnconditionalContext: hasUncond,
-          },
+          entry: subEntry,
           roots: new Set(roots),
           ambiguous: subDcs.some((other) => other.ambiguous),
         });
@@ -2715,14 +3007,23 @@ function runConditionSourceDeps(
         recordPropagatedDirect(target, branch, roots, false, ambiguous);
       }
     }
-    if (targetEntry.hasUnconditionalContext) return;
+    if (
+      targetEntry.hasUnconditionalContext || targetEntry.hasUnconditionalLeaf
+    ) {
+      return;
+    }
+    const hasUncondNonStatus = entryHasUnconditionalNonStatus(targetEntry);
+    const wideningBranches = hasUncondNonStatus
+      ? branches.filter(containsStatusCheck)
+      : branches;
+    if (wideningBranches.length === 0) return;
 
     let extra = propagatedToNode.get(target);
     if (!extra) {
       extra = [];
       propagatedToNode.set(target, extra);
     }
-    for (const branch of branches) {
+    for (const branch of wideningBranches) {
       applyContextCondition(targetEntry, branch);
       extra.push(branch);
     }
@@ -2816,14 +3117,23 @@ function runConditionSourceDeps(
                   isStepSetSubset(other.roots, roots)
                 );
                 if (subDcs.length === 0) return undefined;
-                const hasUncond = subDcs.some((other) => other.cond == null);
-                return {
+                const subEntry: GraphEntry = {
                   deps: entry.deps,
                   depEdgeConditions: entry.depEdgeConditions,
                   afterDeps: entry.afterDeps,
-                  contexts: hasUncond ? [] : subDcs.map((other) => other.cond!),
-                  hasUnconditionalContext: hasUncond,
+                  contexts: [],
                 };
+                for (const other of subDcs) {
+                  if (other.fromLeaf) {
+                    applyContextCondition(subEntry, other.cond, true);
+                  } else if (other.cond == null) {
+                    subEntry.hasUnconditionalContext = true;
+                    subEntry.contexts = [];
+                  } else {
+                    applyContextCondition(subEntry, other.cond, false);
+                  }
+                }
+                return subEntry;
               };
               const MAX_MIN_SUBSETS = 32;
               const MAX_BRANCHES = 256;
@@ -2852,9 +3162,11 @@ function runConditionSourceDeps(
                       if (!subEntry || subEntry.hasUnconditionalContext) {
                         return undefined;
                       }
-                      const rawCandidateConds = subEntry.contexts.map(
-                        toCondition,
-                      );
+                      const rawCandidateConds = stepConfigHasStatus(step)
+                        ? subEntry.contexts.map(toCondition)
+                        : materializeImplicitSuccess(
+                          subEntry.contexts.map(toCondition),
+                        );
                       const subBranches = simplifyUnfactoredBranches(
                         rawCandidateConds,
                       );
@@ -3312,8 +3624,10 @@ function runConditionSourceDeps(
         // preserving any relative StepRef conditions attached to each target
         const extra = propagatedToNode.get(step);
         if (extra && extra.length > 0 && !isDeadCondition(step.config.if)) {
-          const mergedExtra = simplifyOrConditions(extra)!;
-          const branches = splitPropagatedOrBranches(mergedExtra);
+          const branches = simplifyForwardedBranches(
+            extra,
+            stepConfigHasStatus(step),
+          );
           const cfgIf = propagatableConfigIf(step);
           for (const dep of initialDeps) {
             const depProcessed = processed.has(dep);
@@ -3416,7 +3730,9 @@ function runConditionSourceDeps(
           const propDcs = entry.propagatedDirect;
           if (propDcs && propDcs.length > 0) {
             const cfgIf = propagatableConfigIf(step);
-            const isUncondOwner = Boolean(entry.hasUnconditionalContext);
+            const isUncondOwner = Boolean(
+              entry.hasUnconditionalContext || entry.hasUnconditionalLeaf,
+            );
             // keep entries blocked from widening `contexts` by an unconditional
             // upstream separate so they never inject phantom `directContexts`
             // onto downstream deps and stay tagged `unwidened` across hops
@@ -3580,10 +3896,12 @@ function runConditionSourceDeps(
               const forwardMergedBranch = (b: Condition, bKey: string) => {
                 const condDcs = group.filter((d) => d.cond != null);
                 const condItems = condDcs.map((d) => toCondition(d.cond!));
+                const ownerCfgHasStatus = stepConfigHasStatus(step);
                 const hasBranch = (indices: readonly number[]): boolean => {
                   if (indices.length === 0) return false;
-                  return simplifyUnfactoredBranches(
+                  return simplifyForwardedUnfactored(
                     indices.map((i) => condItems[i]),
+                    ownerCfgHasStatus,
                   ).some((sub) => canonicalAndKey(sub) === bKey);
                 };
                 const findMinimalIdx = (
@@ -3595,7 +3913,10 @@ function runConditionSourceDeps(
                     for (let pass = 0; pass < allowed.length; pass++) {
                       if (kept.length === 0) return undefined;
                       const keptConds = kept.map((i) => condItems[i]);
-                      const mBranches = simplifyUnfactoredBranches(keptConds);
+                      const mBranches = simplifyForwardedUnfactored(
+                        keptConds,
+                        ownerCfgHasStatus,
+                      );
                       if (mBranches.length === 0) return undefined;
                       const statusKeys = new Set<string>();
                       for (const sub of mBranches) {
@@ -3755,7 +4076,12 @@ function runConditionSourceDeps(
               };
               if (!hasUncondProp && mergedPropConds.length > 0) {
                 const seenMergedKeys = new Set<string>();
-                for (const b of simplifyUnfactoredBranches(mergedPropConds)) {
+                for (
+                  const b of simplifyForwardedUnfactored(
+                    mergedPropConds,
+                    stepConfigHasStatus(step),
+                  )
+                ) {
                   const bKey = canonicalAndKey(b);
                   if (
                     !singleDcBranchKeys.has(bKey) &&
@@ -4183,7 +4509,7 @@ function potentialCondStepSources(
       if (isAlwaysFalse(ctx) || isAlwaysTrue(ctx)) continue;
       for (const s of ctx.sources) addSource(s);
     }
-    if (incomingEdgeSources) {
+    if (incomingEdgeSources && !entry.hasUnconditionalLeaf) {
       for (const s of incomingEdgeSources) addSource(s);
     }
   }
@@ -4291,9 +4617,13 @@ function flushStepSourceForCycle(
         deps: existing.deps,
         depEdgeConditions: existing.depEdgeConditions,
         afterDeps: existing.afterDeps,
-        contexts: addedCtx != null && !existing.hasUnconditionalContext
+        contexts: addedCtx != null &&
+            !existing.hasUnconditionalContext &&
+            !existing.hasUnconditionalLeaf
           ? [...existing.contexts, addedCtx]
           : existing.contexts,
+        leafContexts: existing.leafContexts,
+        hasUnconditionalLeaf: existing.hasUnconditionalLeaf,
         hasUnconditionalContext: existing.hasUnconditionalContext,
       }
       : {
@@ -4424,7 +4754,11 @@ function flushStepSourceForCycle(
 
 function splitPropagatedOrBranches(cond: Condition): Condition[] {
   const branches = cond[internal.flattenOr]();
-  if (branches.length > 1 && !hasWrapperOnlySources(cond, "||")) {
+  if (
+    branches.length > 1 &&
+    !hasWrapperOnlySources(cond, "||") &&
+    (!branches.some(containsStatusCheck) || branches.every(containsStatusCheck))
+  ) {
     return branches;
   }
   return [cond];
@@ -4928,7 +5262,7 @@ function simulateSccContexts(
     for (const step of scc) {
       const entry = entries.get(step);
       if (!entry) continue;
-      if (!entry.hasUnconditionalContext) {
+      if (!entry.hasUnconditionalContext && !entry.hasUnconditionalLeaf) {
         const p1Deps = graph.get(step)?.phase1StepDepContexts;
         if (p1Deps) {
           for (const p of p1Deps) {
@@ -4939,7 +5273,13 @@ function simulateSccContexts(
       for (const dep of entry.deps) {
         if (!scc.has(dep) || dep === step) continue;
         const depEntry = entries.get(dep);
-        if (!depEntry || depEntry.hasUnconditionalContext) continue;
+        if (
+          !depEntry ||
+          depEntry.hasUnconditionalContext ||
+          depEntry.hasUnconditionalLeaf
+        ) {
+          continue;
+        }
         const depEdge = entry.depEdgeConditions.get(dep);
         if (!depEdge) continue;
         if (depEdge.live != null) {
@@ -5012,6 +5352,8 @@ function simulateSccContexts(
       depEdgeConditions: cloneDepEdgeConditions(entry.depEdgeConditions),
       afterDeps: entry.afterDeps,
       contexts: [...entry.contexts],
+      leafContexts: entry.leafContexts ? [...entry.leafContexts] : undefined,
+      hasUnconditionalLeaf: entry.hasUnconditionalLeaf,
       hasUnconditionalContext: entry.hasUnconditionalContext,
     });
   }
@@ -5504,13 +5846,24 @@ function isPreservedEdgeAcyclicallyAbsorbed(
       return coversCondition(
         [cfg != null ? toCondition(cfg) : conditions.isTrue()],
         need,
+        undefined,
+        undefined,
+        undefined,
+        !stepConfigHasStatus(sender),
       );
     }
     const eff = effectiveConditionOf(sender, sEntry);
     if (eff == null || isDeadCondition(eff)) return false;
     const prop = propagatableCondition(eff);
     return prop != null && !isDeadCondition(prop) &&
-      coversCondition([toCondition(prop)], need);
+      coversCondition(
+        [toCondition(prop)],
+        need,
+        undefined,
+        undefined,
+        undefined,
+        !stepConfigHasStatus(sender),
+      );
   };
 
   const rootExcluded = new Set<Step<string>>(blockedTargets);
@@ -5935,20 +6288,29 @@ function isPreservedEdgeAcyclicallyAbsorbed(
   };
 
   const fromDcs = graph.get(from)?.directContexts;
-  const keepFromExtraContexts: ConditionLike[] = [];
+  const keepFromExtraContexts: { cond: ConditionLike; fromLeaf?: boolean }[] =
+    [];
   const fromDirectToBranches: {
     cond: Condition;
     roots: ReadonlySet<Step<string>>;
   }[] = [];
   if (fromDcs) {
     for (const dc of fromDcs) {
-      if (dc.cond == null) continue;
+      if (dc.cond == null) {
+        if (dc.fromLeaf) {
+          keepFromExtraContexts.push({
+            cond: conditions.isTrue(),
+            fromLeaf: true,
+          });
+        }
+        continue;
+      }
       for (const branch of splitPropagatedOrBranches(toCondition(dc.cond))) {
         if (isDeadCondition(branch)) continue;
         if (hasLiveToSource(branch)) {
           fromDirectToBranches.push({ cond: branch, roots: dc.roots });
         } else {
-          keepFromExtraContexts.push(branch);
+          keepFromExtraContexts.push({ cond: branch, fromLeaf: dc.fromLeaf });
         }
       }
     }
@@ -6034,7 +6396,7 @@ function isPreservedEdgeAcyclicallyAbsorbed(
   ): boolean => {
     if (isDeadCondition(extraCond)) return false;
     let testEntry: GraphEntry;
-    if (simEntry?.hasUnconditionalContext) {
+    if (simEntry?.hasUnconditionalContext || simEntry?.hasUnconditionalLeaf) {
       testEntry = simEntry;
     } else {
       const contexts: ConditionLike[] = [];
@@ -7003,7 +7365,10 @@ interface DirectSeedConfig {
   /** Restricts seeded direct contexts and dependsOn edges to non-empty subsets of these roots. */
   onlyRoots?: ReadonlySet<Step<string>>;
   /** Additional non-cycle direct contexts retained on `keepFrom`. */
-  keepFromExtraContexts?: readonly ConditionLike[];
+  keepFromExtraContexts?: readonly {
+    cond: ConditionLike;
+    fromLeaf?: boolean;
+  }[];
   /** Verified external `to`-branch expressions to omit when seeding `keepFrom`. */
   skipFromDirectToExprs?: ReadonlySet<string>;
   /** Omits specific `directContexts` / `propagatedDirect` branches on non-`keepFrom` steps (e.g. blocked-target or already-absorbed references). */
@@ -7171,6 +7536,7 @@ function causalStopNodes(
     baseEntry: GraphEntry,
     contexts: readonly ConditionLike[],
     excludeBlocked: boolean,
+    splitForForwarding = false,
   ): Condition[] => {
     if (isDeadCondition(step.config.if)) return [];
     if (baseEntry.hasUnconditionalContext) {
@@ -7193,19 +7559,48 @@ function causalStopNodes(
     }
     const kept = excludeBlocked ? filterNonBlockedContexts(contexts) : contexts;
     if (kept.length === 0) return [];
-    let eff = effectiveConditionOf(step, {
-      ...baseEntry,
-      contexts: [...kept],
-    });
-    if (
-      eff == null ||
-      isDeadCondition(eff) ||
-      isContradictoryCondition(eff)
-    ) {
-      return [];
-    }
-    if (excludeBlocked && hasBlockedTargetSource(eff)) {
-      eff = stripBlockedBranches(eff);
+    const evalGroup = (group: readonly ConditionLike[]): Condition[] => {
+      if (splitForForwarding) {
+        const simplified = simplifyUnfactoredBranches(group.map(toCondition));
+        const out: Condition[] = [];
+        for (const branch of simplified) {
+          if (isDeadCondition(branch) || isContradictoryCondition(branch)) {
+            continue;
+          }
+          const combined = combineAndConditions(branch, step.config.if);
+          if (
+            combined == null ||
+            isDeadCondition(combined) ||
+            isContradictoryCondition(combined)
+          ) {
+            continue;
+          }
+          let eff: Condition | undefined = toCondition(combined);
+          if (excludeBlocked && hasBlockedTargetSource(eff)) {
+            eff = stripBlockedBranches(eff);
+            if (
+              eff == null ||
+              isDeadCondition(eff) ||
+              isContradictoryCondition(eff)
+            ) {
+              continue;
+            }
+          }
+          const prop = propagatableCondition(eff);
+          if (
+            prop != null &&
+            !isDeadCondition(prop) &&
+            !isContradictoryCondition(prop)
+          ) {
+            out.push(toCondition(prop));
+          }
+        }
+        return out;
+      }
+      let eff = effectiveConditionOf(step, {
+        ...baseEntry,
+        contexts: [...group],
+      });
       if (
         eff == null ||
         isDeadCondition(eff) ||
@@ -7213,13 +7608,35 @@ function causalStopNodes(
       ) {
         return [];
       }
+      if (excludeBlocked && hasBlockedTargetSource(eff)) {
+        eff = stripBlockedBranches(eff);
+        if (
+          eff == null ||
+          isDeadCondition(eff) ||
+          isContradictoryCondition(eff)
+        ) {
+          return [];
+        }
+      }
+      const prop = propagatableCondition(eff);
+      return prop != null &&
+          !isDeadCondition(prop) &&
+          !isContradictoryCondition(prop)
+        ? [toCondition(prop)]
+        : [];
+    };
+    if (splitForForwarding && !stepConfigHasStatus(step)) {
+      const nonStatus: ConditionLike[] = [];
+      const withStatus: ConditionLike[] = [];
+      for (const c of kept) {
+        if (containsStatusCheck(toCondition(c))) withStatus.push(c);
+        else nonStatus.push(c);
+      }
+      if (nonStatus.length > 0 && withStatus.length > 0) {
+        return [...evalGroup(nonStatus), ...evalGroup(withStatus)];
+      }
     }
-    const prop = propagatableCondition(eff);
-    return prop != null &&
-        !isDeadCondition(prop) &&
-        !isContradictoryCondition(prop)
-      ? [toCondition(prop)]
-      : [];
+    return evalGroup(kept);
   };
 
   // compute `step`'s own direct/external Phase-1 contexts (excluding in-scope
@@ -7263,6 +7680,7 @@ function causalStopNodes(
       },
       directConds,
       true,
+      true,
     );
   };
 
@@ -7275,7 +7693,7 @@ function causalStopNodes(
       const baseEntry = graph.get(step);
       if (!baseEntry) return [];
       const p1Ctxs = sim.phase1ContextsOf(step) ?? [];
-      return propagatableOfContexts(step, baseEntry, p1Ctxs, false);
+      return propagatableOfContexts(step, baseEntry, p1Ctxs, false, false);
     }
     let cached = phase1PropCache.get(step);
     if (cached) return cached;
@@ -7284,7 +7702,7 @@ function causalStopNodes(
       cached = [];
     } else {
       const p1Ctxs = sim.phase1ContextsOf(step) ?? [];
-      cached = propagatableOfContexts(step, baseEntry, p1Ctxs, true);
+      cached = propagatableOfContexts(step, baseEntry, p1Ctxs, true, true);
     }
     phase1PropCache.set(step, cached);
     return cached;
@@ -7296,7 +7714,7 @@ function causalStopNodes(
     if (cached) return cached;
     const predSim = cleanSim.simEntries.get(step);
     cached = predSim
-      ? propagatableOfContexts(step, predSim, predSim.contexts, true)
+      ? propagatableOfContexts(step, predSim, predSim.contexts, true, true)
       : [];
     predPropCache.set(step, cached);
     return cached;
@@ -7445,12 +7863,20 @@ function causalStopNodes(
     const curCfg = curCfgRaw != null && !isDeadCondition(curCfgRaw)
       ? toCondition(curCfgRaw)
       : undefined;
+    const curCfgHasStatus = curCfg != null && containsStatusCheck(curCfg);
     // when cleanSim keeps blockedTargets active (sender relies on a
     // blockedTarget to cover senderNeed), restrict Phase-1-covered nodes to
     // Phase-1 dependsOn edges so a blockedTarget cannot widen unrelated
     // predecessors in Phase 2
     const phase1Only = !cleanExcludesBlocked &&
-      coversCondition(phase1Propagatable(cur, false), curNeed);
+      coversCondition(
+        phase1Propagatable(cur, false),
+        curNeed,
+        undefined,
+        undefined,
+        undefined,
+        !curCfgHasStatus,
+      );
     const candidates: {
       pred: Step<string>;
       forwarded: Condition[];
@@ -7518,8 +7944,7 @@ function causalStopNodes(
         ...candidates.flatMap((c) => c.forwarded),
       ])
       : undefined;
-    const cfgAbsorption = extraAbsorptionNonStatus && curCfg != null &&
-        containsStatusCheck(curCfg)
+    const cfgAbsorption = extraAbsorptionNonStatus && curCfgHasStatus
       ? collectAbsorptionNonStatus(
         extraAbsorptionNonStatus.flatMap((c) => {
           const comb = combineAndConditions(c, curCfg);
@@ -7936,11 +8361,15 @@ function causalStopNodes(
                   [],
                 );
             },
+            !stepConfigHasStatus(pred),
           )
           : curNeed;
         covering.push({ pred, nextNeed });
       } else {
-        const merged = simplifyOrConditions([...forwarded]);
+        const merged = simplifyEncounterOr(
+          [...forwarded],
+          !(curCfg != null && containsStatusCheck(curCfg)),
+        );
         if (merged != null && !isDeadCondition(merged)) {
           contributing.push({
             pred,
@@ -8320,15 +8749,16 @@ function causalStopNodes(
                 return true;
               };
 
+              const predHasCfgStatus = stepConfigHasStatus(item.pred);
               const mergedPred = item.predProps.length > 0
-                ? simplifyOrConditions([...item.predProps])
+                ? simplifyEncounterOr([...item.predProps], !predHasCfgStatus)
                 : undefined;
-              const predBranches =
-                mergedPred != null && !isDeadCondition(mergedPred)
-                  ? expandOrBranches(mergedPred)
-                    .map(deduplicateAndTerms)
-                    .filter((b) => !isDeadCondition(b))
-                  : [];
+              const predBranches = item.predProps.length > 0
+                ? simplifyForwardedBranches(item.predProps, predHasCfgStatus)
+                  .flatMap((b) => expandOrBranches(b))
+                  .map(deduplicateAndTerms)
+                  .filter((b) => !isDeadCondition(b))
+                : [];
 
               let branchPool: readonly Condition[];
               let requireDirectStatus = false;
@@ -8568,10 +8998,14 @@ function causalStopNodes(
               // via direct outgoing edge/config status without borrowing status
               // from `others`) so a wider unrelated listing on `pred` does not
               // demand unrelated contexts or edge-added status from upstream
-              const narrowToUncovered = (cand: Condition): Condition => {
+              const narrowToUncovered = (
+                cand: Condition,
+                rawNonStatus?: Condition,
+              ): Condition => {
                 if (uncoveredNeed == null) return cand;
                 if (containsStatusCheck(cand)) {
-                  const nonStatusCand = extractNonStatusFromBranch(cand);
+                  const nonStatusCand = rawNonStatus ??
+                    extractNonStatusFromBranch(cand);
                   if (
                     nonStatusCand != null &&
                     !isDeadCondition(nonStatusCand) &&
@@ -8817,8 +9251,9 @@ function causalStopNodes(
                               resolvedPieces.length > 0 &&
                               candidateCovers(resolvedPieces)
                             ) {
-                              const combined = simplifyOrConditions(
+                              const combined = simplifyEncounterOr(
                                 resolvedPieces,
+                                !predHasCfgStatus,
                               );
                               if (
                                 combined != null && !isDeadCondition(combined)
@@ -8962,12 +9397,21 @@ function causalStopNodes(
                   });
                 }
                 for (const idxs of minBranchCovers) {
-                  const essential = idxs.length === 1
-                    ? branchPool[idxs[0]]
-                    : simplifyOrConditions(idxs.map((j) => branchPool[j]));
+                  const chosen = idxs.map((j) => branchPool[j]);
+                  const essential = chosen.length === 1
+                    ? chosen[0]
+                    : simplifyEncounterOr(chosen, !predHasCfgStatus);
+                  const rawNonStatus = !predHasCfgStatus &&
+                      chosen.length > 1 &&
+                      chosen.some((c) => !containsStatusCheck(c)) &&
+                      chosen.some(containsStatusCheck)
+                    ? simplifyOrConditions(
+                      chosen.filter((c) => !containsStatusCheck(c)),
+                    )
+                    : undefined;
                   const nextNeed =
                     essential != null && !isDeadCondition(essential)
-                      ? narrowToUncovered(essential)
+                      ? narrowToUncovered(essential, rawNonStatus)
                       : curNeed;
                   enqueue(item.pred, nextNeed);
                 }
@@ -9266,12 +9710,16 @@ function isNumberArraySubset(
 }
 
 function coversWithConfig(
-  forwarded: readonly Condition[],
+  rawForwarded: readonly Condition[],
   need: Condition,
   curCfg: Condition | undefined,
   extraAbsorptionNonStatus?: readonly Condition[],
   cfgAbsorption?: readonly Condition[],
 ): boolean {
+  const curCfgHasStatus = curCfg != null && containsStatusCheck(curCfg);
+  const forwarded = !curCfgHasStatus
+    ? materializeImplicitSuccessForNeed(rawForwarded, containsStatusCheck(need))
+    : rawForwarded;
   if (coversCondition(forwarded, need, extraAbsorptionNonStatus)) return true;
   if (curCfg == null || forwarded.length === 0) return false;
   const merged = simplifyOrConditions([...forwarded]);
@@ -9384,8 +9832,18 @@ function restrictNeedToForwarded(
     props: readonly Condition[],
     branch: Condition,
   ) => boolean,
+  materializeSuccess = false,
 ): Condition {
-  if (coversCondition(forwarded, need)) return need;
+  const covers = (target: Condition): boolean =>
+    coversCondition(
+      forwarded,
+      target,
+      undefined,
+      undefined,
+      undefined,
+      materializeSuccess,
+    );
+  if (covers(need)) return need;
   const forwardedHasStatus = forwarded.some(containsStatusCheck);
   const sourceBranches: Condition[] = [];
   if (forwardedHasStatus) {
@@ -9458,13 +9916,13 @@ function restrictNeedToForwarded(
       return statusBranchLiteralGroups;
     };
   const tryDirectOrStripStatus = (sub: Condition): Condition | undefined => {
-    if (coversCondition(forwarded, sub)) return sub;
+    if (covers(sub)) return sub;
     const subStripped = stripStatusConjuncts(sub);
     const subStripTarget = subStripped ?? conditions.isTrue();
     if (
       !isDeadCondition(subStripTarget) &&
       !isContradictoryCondition(subStripTarget) &&
-      coversCondition(forwarded, subStripTarget) &&
+      covers(subStripTarget) &&
       canStripStatus?.([subStripTarget], sub) === true
     ) {
       return subStripTarget;
@@ -9671,7 +10129,7 @@ function restrictNeedToForwarded(
   };
   const branches: Condition[] = [];
   for (const nb of sourceBranches) {
-    if (coversCondition(forwarded, nb)) {
+    if (covers(nb)) {
       branches.push(nb);
       continue;
     }
@@ -9686,7 +10144,7 @@ function restrictNeedToForwarded(
       if (
         !isDeadCondition(stripTarget) &&
         !isContradictoryCondition(stripTarget) &&
-        coversCondition(forwarded, stripTarget) &&
+        covers(stripTarget) &&
         (!forwardedHasStatus || canStripStatus?.([stripTarget], nb) === true)
       ) {
         branches.push(stripTarget);
@@ -9728,7 +10186,7 @@ function restrictNeedToForwarded(
       : nb[internal.flattenAnd]();
     const kept: Condition[] = [];
     for (const term of nbTerms) {
-      if (coversCondition(forwarded, term)) {
+      if (covers(term)) {
         kept.push(term);
       } else if (containsStatusCheck(term)) {
         const strippedTerm = stripStatusConjuncts(term);
@@ -9736,7 +10194,7 @@ function restrictNeedToForwarded(
           strippedTerm != null &&
           !isDeadCondition(strippedTerm) &&
           !isContradictoryCondition(strippedTerm) &&
-          coversCondition(forwarded, strippedTerm)
+          covers(strippedTerm)
         ) {
           kept.push(strippedTerm);
         }
@@ -9752,7 +10210,8 @@ function restrictNeedToForwarded(
       branches.push(deduplicateAndTerms(conj));
     }
   }
-  return simplifyOrConditions(branches) ?? conditions.isTrue();
+  return simplifyEncounterOr(branches, materializeSuccess) ??
+    conditions.isTrue();
 }
 
 function stripStatusForSlice(cond: Condition): Condition | undefined {
@@ -10074,13 +10533,17 @@ function narrowSenderNeed(
 }
 
 function coversCondition(
-  forwarded: readonly Condition[],
+  rawForwarded: readonly Condition[],
   need: Condition,
   extraAbsorptionNonStatus?: readonly Condition[],
   statusSource?: readonly Condition[],
   synthesizedDirectExprs?: ReadonlySet<string>,
+  materializeSuccess = false,
 ): boolean {
-  if (forwarded.length === 0) return false;
+  if (rawForwarded.length === 0) return false;
+  const forwarded = materializeSuccess
+    ? materializeImplicitSuccessForNeed(rawForwarded, containsStatusCheck(need))
+    : rawForwarded;
   const hasWrappers = forwarded.some(hasAnyWrapperOnlySources);
   const rawInput = forwarded
     .flatMap((c) =>
@@ -10148,7 +10611,12 @@ function coversCondition(
     term[internal.flattenOr]().some(
       (b) => isAlwaysTrue(b) || b.toExpression() === "always()",
     );
-  const coverEntries: { terms: Set<string>; hasDirectStatus: boolean }[] = [];
+  const coverEntries: {
+    terms: Set<string>;
+    hasDirectStatus: boolean;
+    pureStatusMask?: number;
+    nonStatusTerms: Set<string>;
+  }[] = [];
   const seenCoverExprs = new Set<string>();
   const coverTermConds = new Map<string, Condition>();
   const addCover = (cond: Condition, allowTautologyStatus: boolean) => {
@@ -10157,16 +10625,31 @@ function coversCondition(
     if (seenCoverExprs.has(expr)) return;
     seenCoverExprs.add(expr);
     const terms = new Set<string>();
+    const nonStatusTerms = new Set<string>();
     let hasDirectStatus = false;
+    let statusMask = STATUS_ALL;
+    let hasPureStatus = false;
+    let hasComplexStatus = false;
     for (const child of cond[internal.flattenAnd]()) {
       if (isTautologyConjunct(child)) {
         if (allowTautologyStatus && containsStatusCheck(child)) {
           hasDirectStatus = true;
+          hasPureStatus = true;
         }
         continue;
       }
       const termExpr = child.toExpression();
       terms.add(termExpr);
+      const mask = statusTermMask(child);
+      if (mask !== undefined) {
+        statusMask &= mask;
+        hasPureStatus = true;
+      } else if (containsStatusCheck(child)) {
+        hasComplexStatus = true;
+        nonStatusTerms.add(termExpr);
+      } else {
+        nonStatusTerms.add(termExpr);
+      }
       if (
         containsStatusCheck(child) &&
         (allowTautologyStatus || !containsAlwaysCall(child))
@@ -10180,6 +10663,10 @@ function coversCondition(
     coverEntries.push({
       terms,
       hasDirectStatus,
+      pureStatusMask: hasPureStatus && !hasComplexStatus
+        ? statusMask
+        : undefined,
+      nonStatusTerms,
     });
   };
   for (const c of rawInput) {
@@ -10267,7 +10754,18 @@ function coversCondition(
   ) {
     return true;
   }
-  if (isAlwaysTrue(need)) return false;
+  if (isAlwaysTrue(need)) {
+    let emptyMask = 0;
+    for (const cover of coverEntries) {
+      if (
+        cover.pureStatusMask !== undefined &&
+        cover.nonStatusTerms.size === 0
+      ) {
+        emptyMask |= cover.pureStatusMask;
+      }
+    }
+    return (emptyMask & STATUS_SUCCESS) === STATUS_SUCCESS;
+  }
 
   let complementPairs: [string, string, boolean][] | undefined;
   const getComplementPairs = (): readonly [string, string, boolean][] => {
@@ -10289,15 +10787,84 @@ function coversCondition(
     return complementPairs;
   };
 
+  const statusMaskOfTerms = (
+    nbTerms: ReadonlySet<string>,
+    requireStatus: boolean,
+  ): { mask: number; nonStatus: Set<string> } | undefined => {
+    let mask = STATUS_ALL;
+    let hasPure = false;
+    const nonStatus = new Set<string>();
+    for (const t of nbTerms) {
+      const m = t === "always()"
+        ? STATUS_ALL
+        : t === "success()"
+        ? STATUS_SUCCESS
+        : t === "failure()"
+        ? STATUS_FAILURE
+        : t === "cancelled()"
+        ? STATUS_CANCELLED
+        : t === "!success()"
+        ? STATUS_FAILURE | STATUS_CANCELLED
+        : t === "!failure()"
+        ? STATUS_SUCCESS | STATUS_CANCELLED
+        : t === "!cancelled()"
+        ? STATUS_SUCCESS | STATUS_FAILURE
+        : undefined;
+      if (m !== undefined) {
+        mask &= m;
+        hasPure = true;
+      } else if (
+        /(?:^|[^A-Za-z0-9_.-])(?:always|success|failure|cancelled)\s*\(/i.test(
+          t.replace(/'(?:''|[^'])*'/g, "''"),
+        )
+      ) {
+        return undefined;
+      } else {
+        nonStatus.add(t);
+      }
+    }
+    if (hasPure) return { mask, nonStatus };
+    return {
+      mask: requireStatus ? STATUS_ALL : STATUS_SUCCESS,
+      nonStatus,
+    };
+  };
+
   const termsCoveredDirect = (
     nbTerms: Set<string>,
     requireStatus: boolean,
-  ): boolean =>
-    coverEntries.some(
-      (cover) =>
+  ): boolean => {
+    if (
+      coverEntries.some(
+        (cover) =>
+          (!requireStatus || hasUnabsorbedStatusCover ||
+            cover.hasDirectStatus) &&
+          isSubsetOf(cover.terms, nbTerms),
+      )
+    ) {
+      return true;
+    }
+    const needStatus = statusMaskOfTerms(nbTerms, requireStatus);
+    if (!needStatus || needStatus.mask === 0) return false;
+    let coveredMask = 0;
+    for (const cover of coverEntries) {
+      if (
+        cover.pureStatusMask !== undefined &&
+        cover.pureStatusMask !== 0 &&
         (!requireStatus || hasUnabsorbedStatusCover || cover.hasDirectStatus) &&
-        isSubsetOf(cover.terms, nbTerms),
-    );
+        isSubsetOf(cover.nonStatusTerms, needStatus.nonStatus)
+      ) {
+        if ((cover.pureStatusMask & needStatus.mask) === needStatus.mask) {
+          return true;
+        }
+        if (!requireStatus || hasUnabsorbedStatusCover) {
+          coveredMask |= cover.pureStatusMask;
+          if ((coveredMask & needStatus.mask) === needStatus.mask) return true;
+        }
+      }
+    }
+    return false;
+  };
 
   // resolve subsumed complement splits (e.g. `k || (x && !k)` covering `x`)
   // by case-splitting on complementary literals present in `coverEntries`;
@@ -10307,19 +10874,22 @@ function coversCondition(
   const termsCovered = (
     nbTerms: Set<string>,
     requireStatus: boolean,
-    depth = 2,
+    depth = 3,
   ): boolean => {
     if (termsCoveredDirect(nbTerms, requireStatus)) return true;
     if (depth <= 0 || coverEntries.length < 2) return false;
-    for (const [pos, neg, isStatusPair] of getComplementPairs()) {
+    const pairs = getComplementPairs();
+    const effectiveDepth = pairs.length > 8 ? Math.min(depth, 2) : depth;
+    if (effectiveDepth <= 0) return false;
+    for (const [pos, neg, isStatusPair] of pairs) {
       if (isStatusPair && requireStatus && !hasUnabsorbedStatusCover) continue;
       if (nbTerms.has(pos) || nbTerms.has(neg)) continue;
       const withPos = new Set(nbTerms);
       withPos.add(pos);
-      if (!termsCovered(withPos, requireStatus, depth - 1)) continue;
+      if (!termsCovered(withPos, requireStatus, effectiveDepth - 1)) continue;
       const withNeg = new Set(nbTerms);
       withNeg.add(neg);
-      if (termsCovered(withNeg, requireStatus, depth - 1)) return true;
+      if (termsCovered(withNeg, requireStatus, effectiveDepth - 1)) return true;
     }
     return false;
   };
@@ -10332,8 +10902,7 @@ function coversCondition(
     const check = (children: readonly Condition[]): boolean => {
       if (children.some(isAlwaysFalse)) return true;
       const terms = new Set(children.map((c) => c.toExpression()));
-      const hasStatus = children.some(containsStatusCheck);
-      if (termsCovered(terms, hasStatus)) return true;
+      if (termsCovered(terms, needHasStatus)) return true;
 
       // recursive OR-cover fallback when `nb` stayed unexpanded due to branch cap
       for (const idx of orderedDisjunctIndices(children, coverTermSet)) {
@@ -10828,10 +11397,10 @@ function canReachInSim(
 
   const mergeIncomingBranches = (
     branches: readonly Condition[],
+    configHasStatus: boolean,
   ): Condition[] => {
     if (branches.length === 0) return [];
-    const merged = simplifyOrConditions([...branches]);
-    return merged ? splitPropagatedOrBranches(merged) : [];
+    return simplifyForwardedBranches(branches, configHasStatus);
   };
 
   const getBaseSimContexts = (
@@ -10844,9 +11413,13 @@ function canReachInSim(
     for (const { source } of sim.liveStepSourcesWithContext(step)) {
       liveSources.add(source);
     }
+    const rawContexts = simEntry.contexts.map(toCondition);
+    const preparedContexts = stepConfigHasStatus(step)
+      ? rawContexts
+      : materializeImplicitSuccess(rawContexts);
     const flat: Condition[] = [];
-    for (const ctx of simEntry.contexts) {
-      for (const b of splitPropagatedOrBranches(toCondition(ctx))) {
+    for (const ctx of preparedContexts) {
+      for (const b of splitPropagatedOrBranches(ctx)) {
         if (!isAlwaysFalse(b)) flat.push(deduplicateAndTerms(b));
       }
     }
@@ -10962,7 +11535,9 @@ function canReachInSim(
     }
     if (visitNode(step)) return true;
     const simEntry = sim.simEntries.get(step);
-    if (simEntry?.hasUnconditionalContext) return false;
+    if (simEntry?.hasUnconditionalContext || simEntry?.hasUnconditionalLeaf) {
+      return false;
+    }
 
     let byExpr = seenIncoming.get(step);
     if (!byExpr) {
@@ -11055,12 +11630,13 @@ function canReachInSim(
       const ownerBase = ownerProp ?? [];
       const ownerBranches = ownerByExpr ? [...ownerByExpr.values()] : [];
       const combined = [...ownerBase, ...ownerBranches];
+      const ownerCfgHasStatus = stepConfigHasStatus(owner);
       const toForward = deduplicateConditions([
         ...ownerBranches,
         ...(ownerBranches.length > 1
-          ? mergeIncomingBranches(ownerBranches)
+          ? mergeIncomingBranches(ownerBranches, ownerCfgHasStatus)
           : []),
-        ...mergeIncomingBranches(combined),
+        ...mergeIncomingBranches(combined, ownerCfgHasStatus),
       ]);
       for (const branch of toForward) {
         if (forwardBranchDownEdge(owner, branch, dep, newEdgeConds)) {
@@ -11266,6 +11842,7 @@ function canReachInSim(
       // widening in `simEntry` or earlier incoming branches
       if (
         !simEntry?.hasUnconditionalContext &&
+        !simEntry?.hasUnconditionalLeaf &&
         hasLiveStepSource(branch, forcedDropped)
       ) {
         const basePhase1 = simEntry ? sim.phase1ContextsOf(step) : undefined;
@@ -11282,18 +11859,24 @@ function canReachInSim(
       // forward `branch`, merges among `allIncoming`, and any new branches
       // produced by combining `sim.propagatedOf(step)` with `allIncoming`
       // (mirroring `forwardStep` without re-forwarding unchanged `sim` branches)
+      const stepCfgHasStatus = stepConfigHasStatus(step);
       const forwardList: Condition[] = [branch];
       if (allIncoming.length > 1) {
-        forwardList.push(...mergeIncomingBranches(allIncoming));
+        forwardList.push(
+          ...mergeIncomingBranches(allIncoming, stepCfgHasStatus),
+        );
       }
       const simProp = sim.propagatedOf(step);
       if (simProp && simProp.length > 0) {
         const baseMergedByExpr = new Map<string, Condition>();
-        for (const base of mergeIncomingBranches(simProp)) {
+        for (const base of mergeIncomingBranches(simProp, stepCfgHasStatus)) {
           baseMergedByExpr.set(base.toExpression(), base);
         }
         for (
-          const merged of mergeIncomingBranches([...simProp, ...allIncoming])
+          const merged of mergeIncomingBranches(
+            [...simProp, ...allIncoming],
+            stepCfgHasStatus,
+          )
         ) {
           const basePrev = baseMergedByExpr.get(merged.toExpression());
           if (
@@ -11889,9 +12472,13 @@ function createDependsOnSim(
       step: Step<string>,
       cond: ConditionLike | undefined,
       deliveringStep?: Step<string>,
+      isLeaf = false,
     ): boolean => {
       const base = graph.get(step);
-      const isGlobalUncond = Boolean(base?.hasUnconditionalContext);
+      const isGlobalUncond = Boolean(
+        base?.hasUnconditionalContext ||
+          (base?.hasUnconditionalLeaf && !isLeaf),
+      );
       let branchesToApply: Condition[] | undefined;
       if (cond != null) {
         const c = toCondition(cond);
@@ -11937,14 +12524,24 @@ function createDependsOnSim(
           recordKeepFromBranch(b, deliveringStep);
         }
       }
-      if (simEntry.hasUnconditionalContext) return true;
+      if (
+        simEntry.hasUnconditionalLeaf
+          ? !isLeaf
+          : simEntry.hasUnconditionalContext
+      ) {
+        return true;
+      }
       if (cond == null) {
-        simEntry.hasUnconditionalContext = true;
-        simEntry.contexts = [];
+        if (isLeaf) {
+          applyContextCondition(simEntry, undefined, true);
+        } else {
+          simEntry.hasUnconditionalContext = true;
+          simEntry.contexts = [];
+        }
         return true;
       }
       for (const b of branchesToApply!) {
-        applyContextCondition(simEntry, b);
+        applyContextCondition(simEntry, b, isLeaf);
       }
       return true;
     };
@@ -11952,7 +12549,12 @@ function createDependsOnSim(
     if (onlyRoots) {
       if (directSeed.keepFromExtraContexts) {
         for (const ctx of directSeed.keepFromExtraContexts) {
-          addSeedContext(directSeed.keepFrom, ctx);
+          addSeedContext(
+            directSeed.keepFrom,
+            ctx.cond,
+            undefined,
+            Boolean(ctx.fromLeaf),
+          );
         }
       }
     } else {
@@ -11967,11 +12569,21 @@ function createDependsOnSim(
                 if (
                   !directSeed.skipFromDirectToExprs.has(branch.toExpression())
                 ) {
-                  addSeedContext(directSeed.keepFrom, branch);
+                  addSeedContext(
+                    directSeed.keepFrom,
+                    branch,
+                    undefined,
+                    Boolean(dc.fromLeaf),
+                  );
                 }
               }
             } else {
-              addSeedContext(directSeed.keepFrom, dc.cond);
+              addSeedContext(
+                directSeed.keepFrom,
+                dc.cond,
+                undefined,
+                Boolean(dc.fromLeaf),
+              );
             }
           }
         }
@@ -12016,10 +12628,16 @@ function createDependsOnSim(
               const branch of splitPropagatedOrBranches(toCondition(dc.cond))
             ) {
               if (directSeed.skipDirectBranch(step, branch)) continue;
-              if (addSeedContext(step, branch)) seededAny = true;
+              if (
+                addSeedContext(step, branch, undefined, Boolean(dc.fromLeaf))
+              ) {
+                seededAny = true;
+              }
             }
             if (seededAny) enqueueDelivery(step, dc.roots);
-          } else if (addSeedContext(step, dc.cond)) {
+          } else if (
+            addSeedContext(step, dc.cond, undefined, Boolean(dc.fromLeaf))
+          ) {
             enqueueDelivery(step, dc.roots);
           }
         }
@@ -12040,7 +12658,7 @@ function createDependsOnSim(
       // in-scope dependsOn deliveries so cycle-member deliveries cannot absorb
       // preserved step-source branches
       for (const [step, entry] of simEntries) {
-        if (entry.hasUnconditionalContext) {
+        if (entry.hasUnconditionalContext || entry.hasUnconditionalLeaf) {
           directSeedPhase1Uncond.add(step);
         } else {
           directSeedPhase1Contexts.set(step, [...entry.contexts]);
@@ -12057,7 +12675,8 @@ function createDependsOnSim(
         if (!scope.has(dep)) continue;
         if (dep !== directSeed.keepFrom && excludedSteps?.has(dep)) continue;
         const depIsGlobalUncond = Boolean(
-          graph.get(dep)?.hasUnconditionalContext,
+          graph.get(dep)?.hasUnconditionalContext ||
+            graph.get(dep)?.hasUnconditionalLeaf,
         );
         for (const dc of deliveries) {
           if (!rootsAllowed(dc.roots, dep)) continue;
@@ -12068,7 +12687,8 @@ function createDependsOnSim(
             continue;
           }
           const wasUncond = Boolean(
-            simEntries.get(dep)?.hasUnconditionalContext,
+            simEntries.get(dep)?.hasUnconditionalContext ||
+              simEntries.get(dep)?.hasUnconditionalLeaf,
           );
           const allowUnwidenedDep = Boolean(
             onlyRoots ||
@@ -12138,11 +12758,18 @@ function createDependsOnSim(
     // and skipping `unwidened` entries outside `onlyRoots`)
     for (const step of scope) {
       if (step === directSeed.keepFrom || excludedSteps?.has(step)) continue;
-      if (simEntries.get(step)?.hasUnconditionalContext) continue;
+      if (
+        simEntries.get(step)?.hasUnconditionalContext ||
+        simEntries.get(step)?.hasUnconditionalLeaf
+      ) {
+        continue;
+      }
       const stepEntry = graph.get(step);
       const propDcs = stepEntry?.propagatedDirect;
       if (!propDcs) continue;
-      const isGlobalUncond = Boolean(stepEntry?.hasUnconditionalContext);
+      const isGlobalUncond = Boolean(
+        stepEntry?.hasUnconditionalContext || stepEntry?.hasUnconditionalLeaf,
+      );
       for (const dc of propDcs) {
         if (
           dc.unwidened &&
@@ -12194,6 +12821,8 @@ function createDependsOnSim(
         depEdgeConditions: cloneDepEdgeConditions(entry.depEdgeConditions),
         afterDeps: new Set(),
         contexts: [...entry.contexts],
+        leafContexts: entry.leafContexts ? [...entry.leafContexts] : undefined,
+        hasUnconditionalLeaf: entry.hasUnconditionalLeaf,
         hasUnconditionalContext: entry.hasUnconditionalContext,
       });
       const extra = propagatedToNode.get(step);
@@ -12287,7 +12916,9 @@ function createDependsOnSim(
         !directSeedPhase1Uncond.has(step),
     );
     if (
-      preserved && (!entry.hasUnconditionalContext || bypassUncondPreserved)
+      preserved &&
+      ((!entry.hasUnconditionalContext && !entry.hasUnconditionalLeaf) ||
+        bypassUncondPreserved)
     ) {
       const baseCtxs = phase1Contexts.get(step);
       const excludedForStep = excludedPreserved?.get(step);
@@ -12403,7 +13034,9 @@ function createDependsOnSim(
     if (!scope.has(target) || isDeadCondition(cond)) return false;
     if (isRestrictedTransferBlocked(target, sender)) return false;
     const blockGlobalUncondStatus = Boolean(
-      directSeed && graph.get(target)?.hasUnconditionalContext,
+      directSeed &&
+        (graph.get(target)?.hasUnconditionalContext ||
+          graph.get(target)?.hasUnconditionalLeaf),
     );
     const skipBranch = directSeed?.skipDirectBranch &&
         target !== directSeed.keepFrom
@@ -12421,7 +13054,7 @@ function createDependsOnSim(
       }
     }
     const existing = simEntries.get(target);
-    if (existing?.hasUnconditionalContext) {
+    if (existing?.hasUnconditionalContext || existing?.hasUnconditionalLeaf) {
       if (
         directSeed?.preserveSeedStepSources &&
         !directSeedPhase1Uncond.has(target)
@@ -12532,23 +13165,6 @@ function createDependsOnSim(
     return added;
   };
 
-  const applyUnconditional = (
-    target: Step<string>,
-    sender?: Step<string>,
-  ): boolean => {
-    if (!scope.has(target)) return false;
-    if (isRestrictedTransferBlocked(target, sender)) return false;
-    const entry = ensureSimEntry(target);
-    if (entry.hasUnconditionalContext) return false;
-    entry.hasUnconditionalContext = true;
-    entry.contexts = [];
-    if (!excludedSteps?.has(target)) {
-      unconditionalDirty.add(target);
-      dirty.add(target);
-    }
-    return true;
-  };
-
   const forwardStep = (step: Step<string>): boolean => {
     const entry = simEntries.get(step);
     const hadUncond = unconditionalDirty.delete(step);
@@ -12568,12 +13184,8 @@ function createDependsOnSim(
         if (!scope.has(dep)) continue;
         const edgeConds = entry.depEdgeConditions.get(dep)?.live;
         const forwardUncondEdge = () => {
-          if (cfgIf == null) {
-            if (applyUnconditional(dep, step)) stepChanged = true;
-          } else {
-            const cond = toCondition(cfgIf);
-            if (applyBranch(dep, cond, step, cond)) stepChanged = true;
-          }
+          const cond = cfgIf != null ? toCondition(cfgIf) : conditions.isTrue();
+          if (applyBranch(dep, cond, step, cond)) stepChanged = true;
         };
         if (
           edgeConds == null ||
@@ -12607,8 +13219,10 @@ function createDependsOnSim(
       }
     }
     if (!extra || extra.length === 0) return stepChanged;
-    const mergedExtra = simplifyOrConditions(extra)!;
-    const branches = splitPropagatedOrBranches(mergedExtra);
+    const branches = simplifyForwardedBranches(
+      extra,
+      stepConfigHasStatus(step),
+    );
     for (const dep of entry.deps) {
       if (!scope.has(dep)) continue;
       const edgeConds = entry.depEdgeConditions.get(dep)?.live;
@@ -12747,7 +13361,9 @@ function createDependsOnSim(
           // (recorded during flattening or drained from external widening) so
           // Phase-2 diamond widening checks them via causal-ancestor absorption
           for (const [step, entry] of simEntries) {
-            if (entry.hasUnconditionalContext) continue;
+            if (entry.hasUnconditionalContext || entry.hasUnconditionalLeaf) {
+              continue;
+            }
             const p1Deps = graph.get(step)?.phase1StepDepContexts;
             if (!p1Deps) continue;
             for (const p of p1Deps) {
@@ -12760,7 +13376,13 @@ function createDependsOnSim(
           for (const p of drainedPreserved) {
             if (excludedSteps?.has(p.sender)) continue;
             const targetEntry = simEntries.get(p.target);
-            if (!targetEntry || targetEntry.hasUnconditionalContext) continue;
+            if (
+              !targetEntry ||
+              targetEntry.hasUnconditionalContext ||
+              targetEntry.hasUnconditionalLeaf
+            ) {
+              continue;
+            }
             recordPreservedContext(p.target, p.cond, p.sender, p.senderNeed);
           }
         }
@@ -12851,6 +13473,8 @@ function cloneGraph(
       initialDepDeliveries,
       afterDeps: new Set(entry.afterDeps),
       contexts: [...entry.contexts],
+      leafContexts: entry.leafContexts ? [...entry.leafContexts] : undefined,
+      hasUnconditionalLeaf: entry.hasUnconditionalLeaf,
       hasUnconditionalContext: entry.hasUnconditionalContext,
       directContexts: entry.directContexts
         ? entry.directContexts.map((dc) => {
@@ -12859,6 +13483,7 @@ function cloneGraph(
             roots: new Set(dc.roots),
           };
           if (dc.ambiguous) cloned.ambiguous = true;
+          if (dc.fromLeaf) cloned.fromLeaf = true;
           return cloned;
         })
         : undefined,
@@ -13760,14 +14385,82 @@ function effectiveConditionOf(
   step: Step<string>,
   entry: GraphEntry,
 ): Condition | undefined {
-  const ctx = combineContexts(entry);
   const configIf = step.config.if != null
     ? toCondition(step.config.if)
     : undefined;
+  const configHasStatus = configIf != null && containsStatusCheck(configIf);
+  const ctx = combineContexts(entry, configHasStatus);
   if (ctx != null && configIf != null) {
-    return deduplicateAndTerms(ctx.and(configIf));
+    const simplified = simplifyContextAndConfigIf(ctx, configIf);
+    return deduplicateAndTerms(simplified);
   }
   return ctx ?? configIf;
+}
+
+/**
+ * Drops AND-children of `configIf` (such as `y || (failure() && dep.v)`) that
+ * are already implied by a term shared across every OR-branch of `ctx` (such as
+ * `y || (always() && x && y)`), while preserving status checks and wrapper-only
+ * sources.
+ */
+function simplifyContextAndConfigIf(
+  ctx: Condition,
+  configIf: Condition,
+): Condition {
+  const ctxBranches = ctx[internal.flattenOr]();
+  if (ctxBranches.length <= 1) return ctx.and(configIf);
+
+  const commonCtxTerms = new Set(ctxBranches[0][internal.getAndTerms]());
+  for (let i = 1; i < ctxBranches.length && commonCtxTerms.size > 0; i++) {
+    const terms = new Set(ctxBranches[i][internal.getAndTerms]());
+    for (const t of commonCtxTerms) {
+      if (!terms.has(t)) commonCtxTerms.delete(t);
+    }
+  }
+  if (commonCtxTerms.size === 0) return ctx.and(configIf);
+
+  const configChildren = hasWrapperOnlySources(configIf, "&&")
+    ? [configIf]
+    : configIf[internal.flattenAnd]();
+  const dropped: Condition[] = [];
+  const kept: Condition[] = [];
+  for (const child of configChildren) {
+    const orTerms = !hasWrapperOnlySources(child, "||")
+      ? child[internal.flattenOr]()
+      : [child];
+    const implied = orTerms.some((d) =>
+      isSubsetOf(new Set(d[internal.getAndTerms]()), commonCtxTerms)
+    );
+    const dropsWrapper = hasWrapperOnlySources(child, "||") ||
+      orTerms.some((d) =>
+        hasWrapperOnlySources(d, "&&") ||
+        (hasAnyWrapperOnlySources(d) &&
+          !isSubsetOf(new Set(d[internal.getAndTerms]()), commonCtxTerms)) ||
+        d[internal.flattenAnd]().some(
+          (leaf) =>
+            hasAnyWrapperOnlySources(leaf) &&
+            !commonCtxTerms.has(leaf.toExpression()),
+        )
+      );
+    if (implied && !dropsWrapper) {
+      dropped.push(child);
+    } else {
+      kept.push(child);
+    }
+  }
+  if (dropped.length === 0) return ctx.and(configIf);
+  if (
+    containsStatusCheck(configIf) &&
+    !containsStatusCheck(ctx) &&
+    !kept.some(containsStatusCheck)
+  ) {
+    return ctx.and(configIf);
+  }
+  const updatedCtx = mergeMatchingSubtreeSources(ctx, dropped);
+  if (kept.length === 0) return updatedCtx;
+  let rest = kept[0];
+  for (let i = 1; i < kept.length; i++) rest = rest.and(kept[i]);
+  return updatedCtx.and(mergeMatchingSubtreeSources(rest, dropped));
 }
 
 function isDeadCondition(condition?: ConditionLike): boolean {
@@ -13993,7 +14686,155 @@ function simplifyOrBranches(
   }
 
   // 7. simplify factored subsets when a branch carries a disjunctive AND-child
-  return simplifyFactoredGroups(terms, tautology, factorBudget);
+  const factored = simplifyFactoredGroups(terms, tautology, factorBudget);
+  if (factored !== terms) return factored;
+
+  // 8. prune nested OR disjuncts already covered by a sibling OR branch
+  //    (e.g. `A || (B && (A || C))` -> `A || (B && C)`)
+  const pruned = pruneCoveredNestedOrDisjuncts(terms);
+  if (pruned !== terms && factorBudget.remaining > 0) {
+    factorBudget.remaining--;
+    return simplifyOrBranches(pruned, tautology, factorBudget);
+  }
+  return pruned;
+}
+
+function pruneCoveredNestedOrDisjuncts(terms: Condition[]): Condition[] {
+  if (terms.length < 2) return terms;
+  const result = [...terms];
+  const makeInfo = (cond: Condition) => ({
+    expr: cond.toExpression(),
+    terms: new Set(cond[internal.getAndTerms]()),
+    hasStatus: containsStatusCheck(cond),
+    decomp: decomposeStatusForAbsorption(cond),
+  });
+  const info = result.map(makeInfo);
+  let changed = false;
+
+  for (let j = 0; j < result.length; j++) {
+    if (hasWrapperOnlySources(result[j], "&&")) continue;
+    const andChildren = result[j][internal.flattenAnd]();
+    let updatedChildren: Condition[] | undefined;
+
+    for (let k = 0; k < andChildren.length; k++) {
+      const child = updatedChildren ? updatedChildren[k] : andChildren[k];
+      const disjuncts = child[internal.flattenOr]();
+      if (disjuncts.length <= 1 || hasWrapperOnlySources(child, "||")) continue;
+
+      const curChildren = updatedChildren ?? andChildren;
+      const restChildren = curChildren.filter((_, idx) => idx !== k);
+      const kept: Condition[] = [];
+      const dropped: {
+        disjunct: Condition;
+        donors: Condition[];
+        coverIdx: number;
+      }[] = [];
+
+      for (const d of disjuncts) {
+        if (hasWrapperOnlySources(d, "&&")) {
+          kept.push(d);
+          continue;
+        }
+        const dChildren = d[internal.flattenAnd]();
+        const branchChildren = dedupAndChildren([
+          ...restChildren,
+          ...dChildren,
+        ]);
+        const branchTerms = new Set(
+          branchChildren.map((c) => c.toExpression()),
+        );
+        const dHasStatus = containsStatusCheck(d);
+        let dj: AbsorptionStatusDecomp | undefined;
+        let coverIdx = -1;
+
+        for (let i = 0; i < result.length; i++) {
+          if (i === j) continue;
+          const ti = info[i];
+          const exactMatch = (!dHasStatus || ti.hasStatus) &&
+            (isSubsetOf(ti.terms, branchTerms) || branchTerms.has(ti.expr));
+          let statusMatch = false;
+          if (
+            !exactMatch && ti.decomp.mask !== undefined && ti.decomp.mask !== 0
+          ) {
+            dj ??= decomposeChildrenForAbsorption(branchChildren);
+            if (ti.decomp.mask === STATUS_ALL) {
+              statusMatch = isSubsetOf(
+                ti.decomp.nonStatusTerms,
+                dj.nonStatusTerms,
+              );
+            } else if (
+              !dj.isBareNonStatus &&
+              dj.mask !== undefined &&
+              dj.mask !== 0 &&
+              (ti.decomp.mask & dj.mask) === dj.mask
+            ) {
+              statusMatch = isSubsetOf(
+                ti.decomp.nonStatusTerms,
+                dj.nonStatusTerms,
+              );
+            }
+          }
+          if (!exactMatch && !statusMatch) continue;
+          const dropsWrapper = statusMatch
+            ? dChildren.some(
+              (c) =>
+                !ti.decomp.nonStatusTerms.has(c.toExpression()) &&
+                hasAnyWrapperOnlySources(c),
+            )
+            : dChildren.some(
+              (c) =>
+                !ti.terms.has(c.toExpression()) &&
+                c.toExpression() !== ti.expr &&
+                hasAnyWrapperOnlySources(c),
+            );
+          if (!dropsWrapper) {
+            coverIdx = i;
+            break;
+          }
+        }
+
+        if (coverIdx !== -1) {
+          dropped.push({ disjunct: d, donors: branchChildren, coverIdx });
+        } else {
+          kept.push(d);
+        }
+      }
+
+      if (dropped.length > 0 && kept.length > 0) {
+        const droppedDisjuncts = dropped.map((item) => item.disjunct);
+        for (const item of dropped) {
+          result[item.coverIdx] = mergeMatchingAndChildSources(
+            result[item.coverIdx],
+            item.donors,
+          );
+          info[item.coverIdx] = makeInfo(result[item.coverIdx]);
+        }
+        const mergedKept = kept.map((c) =>
+          mergeMatchingSubtreeSources(c, droppedDisjuncts)
+        );
+        const rebuiltOr = mergedKept.length === 1
+          ? mergedKept[0]
+          : orConditions(mergedKept);
+        updatedChildren = curChildren.map((c, idx) =>
+          idx === k
+            ? rebuiltOr
+            : mergeMatchingSubtreeSources(c, droppedDisjuncts)
+        );
+      }
+    }
+
+    if (updatedChildren) {
+      let rebuilt = updatedChildren[0];
+      for (let k = 1; k < updatedChildren.length; k++) {
+        rebuilt = rebuilt.and(updatedChildren[k]);
+      }
+      result[j] = deduplicateAndTerms(rebuilt);
+      info[j] = makeInfo(result[j]);
+      changed = true;
+    }
+  }
+
+  return changed ? result : terms;
 }
 
 /**
@@ -14308,6 +15149,62 @@ function applyAbsorption(terms: Condition[]): Condition[] {
   return pass1;
 }
 
+interface AbsorptionStatusDecomp {
+  mask: number | undefined;
+  isBareNonStatus: boolean;
+  hasComplexStatus: boolean;
+  nonStatusTerms: Set<string>;
+}
+
+function decomposeChildrenForAbsorption(
+  children: readonly Condition[],
+): AbsorptionStatusDecomp {
+  if (!children.some(containsStatusCheck)) {
+    return {
+      mask: undefined,
+      isBareNonStatus: true,
+      hasComplexStatus: false,
+      nonStatusTerms: new Set(children.map((c) => c.toExpression())),
+    };
+  }
+  let mask = STATUS_ALL;
+  let hasPure = false;
+  let hasComplexStatus = false;
+  const nonStatusTerms = new Set<string>();
+  for (const child of children) {
+    const m = statusTermMask(child);
+    if (m !== undefined) {
+      mask &= m;
+      hasPure = true;
+    } else if (containsStatusCheck(child)) {
+      hasComplexStatus = true;
+      nonStatusTerms.add(child.toExpression());
+    } else {
+      nonStatusTerms.add(child.toExpression());
+    }
+  }
+  return {
+    mask: hasPure && !hasComplexStatus ? mask : undefined,
+    isBareNonStatus: false,
+    hasComplexStatus,
+    nonStatusTerms,
+  };
+}
+
+function decomposeStatusForAbsorption(
+  cond: Condition,
+): AbsorptionStatusDecomp {
+  if (!containsStatusCheck(cond)) {
+    return {
+      mask: undefined,
+      isBareNonStatus: true,
+      hasComplexStatus: false,
+      nonStatusTerms: new Set(cond[internal.getAndTerms]()),
+    };
+  }
+  return decomposeChildrenForAbsorption(cond[internal.flattenAnd]());
+}
+
 function runAbsorptionPass(
   baseTermSets: readonly { condition: Condition; terms: Set<string> }[],
   preserveStatusChecks: boolean,
@@ -14325,6 +15222,37 @@ function runAbsorptionPass(
       (c) => !coverTerms.has(c.toExpression()) && hasAnyWrapperOnlySources(c),
     );
 
+  const statusDecomps = termSets.map(({ condition }) =>
+    decomposeStatusForAbsorption(condition)
+  );
+
+  const statusSubsumes = (i: number, j: number): boolean => {
+    const di = statusDecomps[i];
+    const dj = statusDecomps[j];
+    if (di.mask === undefined || di.mask === 0) return false;
+    if (di.mask === STATUS_ALL) {
+      if (!isSubsetOf(di.nonStatusTerms, dj.nonStatusTerms)) return false;
+      const strictlyStronger =
+        di.nonStatusTerms.size < dj.nonStatusTerms.size ||
+        dj.isBareNonStatus ||
+        dj.hasComplexStatus ||
+        dj.mask !== STATUS_ALL;
+      return strictlyStronger &&
+        !hasWrapperOnlySources(termSets[j].condition, "&&") &&
+        !dropsNestedWrapper(termSets[j].condition, di.nonStatusTerms);
+    }
+    if (dj.isBareNonStatus || dj.mask === undefined || dj.mask === 0) {
+      return false;
+    }
+    if ((di.mask & dj.mask) !== dj.mask) return false;
+    if (!isSubsetOf(di.nonStatusTerms, dj.nonStatusTerms)) return false;
+    const strictlyStronger = di.mask !== dj.mask ||
+      di.nonStatusTerms.size < dj.nonStatusTerms.size;
+    return strictlyStronger &&
+      !hasWrapperOnlySources(termSets[j].condition, "&&") &&
+      !dropsNestedWrapper(termSets[j].condition, di.nonStatusTerms);
+  };
+
   const absorbed = new Set<number>();
   for (let i = 0; i < termSets.length; i++) {
     if (absorbed.has(i)) continue;
@@ -14339,10 +15267,11 @@ function runAbsorptionPass(
         continue;
       }
       if (
-        termSets[i].terms.size < termSets[j].terms.size &&
-        isSubsetOf(termSets[i].terms, termSets[j].terms) &&
-        !hasWrapperOnlySources(termSets[j].condition, "&&") &&
-        !dropsNestedWrapper(termSets[j].condition, termSets[i].terms)
+        (termSets[i].terms.size < termSets[j].terms.size &&
+          isSubsetOf(termSets[i].terms, termSets[j].terms) &&
+          !hasWrapperOnlySources(termSets[j].condition, "&&") &&
+          !dropsNestedWrapper(termSets[j].condition, termSets[i].terms)) ||
+        statusSubsumes(i, j)
       ) {
         absorbed.add(j);
       }
@@ -14366,9 +15295,10 @@ function runAbsorptionPass(
           continue;
         }
         if (
-          termSets[i].terms.size < termSets[j].terms.size &&
-          isSubsetOf(termSets[i].terms, termSets[j].terms) &&
-          !dropsNestedWrapper(termSets[j].condition, termSets[i].terms)
+          (termSets[i].terms.size < termSets[j].terms.size &&
+            isSubsetOf(termSets[i].terms, termSets[j].terms) &&
+            !dropsNestedWrapper(termSets[j].condition, termSets[i].terms)) ||
+          statusSubsumes(i, j)
         ) {
           hasSurvivingCover = true;
           break;
@@ -14393,18 +15323,30 @@ function runAbsorptionPass(
   type DonorGroup = {
     terms: ReadonlySet<string>;
     donors: readonly Condition[];
+    status: AbsorptionStatusDecomp;
+  };
+
+  const donorGroupOf = (donors: readonly Condition[]): DonorGroup => {
+    const terms = new Set(donors.map((d) => d.toExpression()));
+    const status = donors.some(containsStatusCheck)
+      ? decomposeChildrenForAbsorption(donors)
+      : {
+        mask: undefined,
+        isBareNonStatus: true,
+        hasComplexStatus: false,
+        nonStatusTerms: terms,
+      };
+    return { terms, donors, status };
   };
 
   const conditionDonorGroups = (cond: Condition): DonorGroup[] => {
     const groups: DonorGroup[] = [{
       terms: new Set(cond[internal.getAndTerms]()),
       donors: [cond],
+      status: decomposeStatusForAbsorption(cond),
     }];
     for (const branchDonors of expandDonorBranches(cond, MAX_OR_COVER_STEPS)) {
-      groups.push({
-        terms: new Set(branchDonors.map((d) => d.toExpression())),
-        donors: branchDonors,
-      });
+      groups.push(donorGroupOf(branchDonors));
     }
     return groups;
   };
@@ -14452,11 +15394,23 @@ function runAbsorptionPass(
     for (let i = 0; i < termSets.length; i++) {
       if (absorbed.has(i)) continue;
       const coverExpr = termSets[i].condition.toExpression();
+      const di = decomposeStatusForAbsorption(termSets[i].condition);
       const matchingDonors: Condition[] = [];
       for (const group of groups) {
+        const dg = group.status;
+        const statusSubsumed = di.mask !== undefined &&
+          di.mask !== 0 &&
+          di.nonStatusTerms.size > 0 &&
+          isSubsetOf(di.nonStatusTerms, dg.nonStatusTerms) &&
+          (di.mask === STATUS_ALL ||
+            (!dg.isBareNonStatus &&
+              dg.mask !== undefined &&
+              dg.mask !== 0 &&
+              (di.mask & dg.mask) === dg.mask));
         if (
           isSubsetOf(termSets[i].terms, group.terms) ||
-          group.terms.has(coverExpr)
+          group.terms.has(coverExpr) ||
+          statusSubsumed
         ) {
           matchingDonors.push(...group.donors);
         }
@@ -14499,15 +15453,18 @@ function runAbsorptionPass(
       phaseBChanged = false;
       for (let j = 0; j < termSets.length; j++) {
         if (absorbed.has(j)) continue;
-        const cover = findOrCover(j, termSets, absorbed, preserveStatusChecks);
+        const cover = findOrCover(
+          j,
+          termSets,
+          absorbed,
+          preserveStatusChecks,
+          false,
+        );
         if (!cover) continue;
         absorbed.add(j);
         phaseBChanged = true;
         for (const { donors } of cover) {
-          donorGroups.push({
-            terms: new Set(donors.map((d) => d.toExpression())),
-            donors,
-          });
+          donorGroups.push(donorGroupOf(donors));
         }
         donorGroups.push(...conditionDonorGroups(termSets[j].condition));
         mergeDirectDonors(donorGroups);
@@ -14584,6 +15541,35 @@ function runAbsorptionPass(
       mergeDirectDonors(donorGroups);
       propagateDonorsToFixedPoint(donorGroups);
       passChanged = true;
+    } else {
+      // disjunctive OR-cover runs after Phase C reaches a fixed point so direct
+      // disjunctive covers still batch before any RawCondition upgrade alters
+      // outer parenthesization
+      const usedAsCover = new Set<number>();
+      let phaseDChanged = false;
+      for (let j = 0; j < termSets.length; j++) {
+        if (absorbed.has(j) || usedAsCover.has(j)) continue;
+        const cover = findOrCover(
+          j,
+          termSets,
+          absorbed,
+          preserveStatusChecks,
+          true,
+        );
+        if (!cover) continue;
+        absorbed.add(j);
+        phaseDChanged = true;
+        for (const { donors, coverIndices } of cover) {
+          for (const ci of coverIndices) usedAsCover.add(ci);
+          donorGroups.push(donorGroupOf(donors));
+        }
+        donorGroups.push(...conditionDonorGroups(termSets[j].condition));
+      }
+      if (phaseDChanged) {
+        mergeDirectDonors(donorGroups);
+        propagateDonorsToFixedPoint(donorGroups);
+        passChanged = true;
+      }
     }
   }
 
@@ -14615,6 +15601,7 @@ function findOrCover(
   termSets: readonly { condition: Condition; terms: Set<string> }[],
   absorbed: ReadonlySet<number>,
   preserveStatusChecks: boolean,
+  allowDisjunctive = false,
 ): { donors: Condition[]; coverIndices: number[] }[] | undefined {
   const jCond = termSets[j].condition;
   const rootChildren = dedupAndChildren(jCond[internal.flattenAnd]());
@@ -14624,9 +15611,24 @@ function findOrCover(
 
   const budget = { remaining: MAX_OR_COVER_STEPS };
   const siblingTermSet = new Set<string>();
+  const addKnownAtoms = (cond: Condition) => {
+    siblingTermSet.add(cond.toExpression());
+    const ors = cond[internal.flattenOr]();
+    if (ors.length > 1) {
+      for (const o of ors) addKnownAtoms(o);
+      return;
+    }
+    const ands = cond[internal.flattenAnd]();
+    if (ands.length > 1) {
+      for (const a of ands) addKnownAtoms(a);
+    }
+  };
+  const siblingDecomps = termSets.map(({ condition }) =>
+    decomposeStatusForAbsorption(condition)
+  );
   for (let i = 0; i < termSets.length; i++) {
     if (i === j || absorbed.has(i)) continue;
-    siblingTermSet.add(termSets[i].condition.toExpression());
+    addKnownAtoms(termSets[i].condition);
     for (const t of termSets[i].terms) siblingTermSet.add(t);
   }
 
@@ -14636,20 +15638,49 @@ function findOrCover(
   ): { coverIndices: number[]; hasStatusCheck: boolean } => {
     const coverIndices: number[] = [];
     let hasStatusCheck = false;
+    let subDecomp: AbsorptionStatusDecomp | undefined;
+    const getSubDecomp = () =>
+      subDecomp ??= decomposeChildrenForAbsorption(children);
     for (let i = 0; i < termSets.length; i++) {
       if (i === j || absorbed.has(i)) continue;
       const coverExpr = termSets[i].condition.toExpression();
-      const isMatch = isSubsetOf(termSets[i].terms, terms) ||
+      const exactMatch = isSubsetOf(termSets[i].terms, terms) ||
         terms.has(coverExpr);
-      if (
-        isMatch &&
-        !children.some(
+      const di = siblingDecomps[i];
+      let statusMatch = false;
+      if (!exactMatch && di.mask !== undefined && di.mask !== 0) {
+        const dj = getSubDecomp();
+        if (di.mask === STATUS_ALL) {
+          statusMatch = isSubsetOf(di.nonStatusTerms, dj.nonStatusTerms);
+        } else if (
+          !dj.isBareNonStatus &&
+          dj.mask !== undefined &&
+          dj.mask !== 0 &&
+          (di.mask & dj.mask) === dj.mask
+        ) {
+          statusMatch = isSubsetOf(di.nonStatusTerms, dj.nonStatusTerms);
+        }
+      }
+      const disjMatch = allowDisjunctive &&
+        !exactMatch &&
+        !statusMatch &&
+        disjunctiveImplies(termSets[i].condition, terms, {
+          remaining: MAX_OR_COVER_STEPS,
+        });
+      if (!exactMatch && !statusMatch && !disjMatch) continue;
+      const dropsWrapper = statusMatch
+        ? children.some(
+          (c) =>
+            !di.nonStatusTerms.has(c.toExpression()) &&
+            hasAnyWrapperOnlySources(c),
+        )
+        : children.some(
           (c) =>
             !termSets[i].terms.has(c.toExpression()) &&
             c.toExpression() !== coverExpr &&
             hasAnyWrapperOnlySources(c),
-        )
-      ) {
+        );
+      if (!dropsWrapper) {
         coverIndices.push(i);
         if (containsStatusCheck(termSets[i].condition)) {
           hasStatusCheck = true;

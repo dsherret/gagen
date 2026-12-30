@@ -608,7 +608,7 @@ jobs:
         if: '!failure() && github.ref == ''refs/heads/main'''
         run: nfm
       - name: Shared3
-        if: github.ref == 'refs/heads/main' || (always() && github.ref == 'refs/heads/main')
+        if: always() && github.ref == 'refs/heads/main'
         run: s3
       - name: Main
         if: github.ref == 'refs/heads/main'
@@ -705,7 +705,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Shared
-        if: always()
+        if: success() || failure()
         run: s
       - name: A
         if: github.ref == 'refs/heads/main'
@@ -857,7 +857,7 @@ jobs:
         id: check
         run: echo run=true >> $GITHUB_OUTPUT
       - name: Prep
-        if: always()
+        if: success() || failure()
         run: prep
       - name: A
         if: steps.check.outputs.run == 'true'
@@ -1061,7 +1061,7 @@ jobs:
         id: check
         run: echo ok=true >> $GITHUB_OUTPUT
       - name: Prep
-        if: 'startsWith(github.ref, ''refs/tags/'') || (startsWith(github.ref, ''refs/tags/'') && failure())'
+        if: 'startsWith(github.ref, ''refs/tags/'') && (success() || failure())'
         run: prep
       - name: A
         if: 'startsWith(github.ref, ''refs/tags/'') && steps.check.outputs.ok == ''true'''
@@ -1936,14 +1936,16 @@ jobs:
     "needs:\n      - build",
   );
 
-  const tautologyJobOr = check.outputs.ok.equals("true").or(
-    conditions.status.failure(),
+  const nonStatusTautJobOr = check.outputs.ok.equals("true").or(
+    check.outputs.ok.notEquals("true"),
   );
-  const rawNegatedTautJob = new ExpressionValue(
-    tautologyJobOr.toExpression(),
+  const rawNegatedNonStatusTaut = new ExpressionValue(
+    nonStatusTautJobOr.toExpression(),
     jobProducer,
   ).not();
-  const wrapperTautJobOr = tautologyJobOr.not().and(rawNegatedTautJob).not();
+  const wrapperNonStatusTaut = nonStatusTautJobOr.not().and(
+    rawNegatedNonStatusTaut,
+  ).not();
   const tautConsumer = step({ name: "TautConsumer", run: "consume" });
   const tautYaml = workflow({
     name: "test",
@@ -1954,13 +1956,48 @@ jobs:
         runsOn: "ubuntu-latest",
         steps: [
           check,
-          step.dependsOn(prep).if(wrapperTautJobOr)(tautConsumer),
+          step.dependsOn(prep).if(wrapperNonStatusTaut)(tautConsumer),
           tautConsumer,
         ],
       }),
     ],
   }).toYamlString();
   assertEquals(tautYaml.includes("needs:"), false);
+
+  // direct unconditional leaf preserves a sibling direct status-check leaf
+  // carrying jobProducer while propagatableCondition still collapses prep to always()
+  const tautologyJobOr = check.outputs.ok.equals("true").or(
+    conditions.status.failure(),
+  );
+  const rawNegatedTautJob = new ExpressionValue(
+    tautologyJobOr.toExpression(),
+    jobProducer,
+  ).not();
+  const wrapperTautJobOr = tautologyJobOr.not().and(rawNegatedTautJob).not();
+  const statusTautConsumer = step({
+    name: "StatusTautConsumer",
+    run: "consume",
+  });
+  const statusTautYaml = workflow({
+    name: "test",
+    on: {},
+    jobs: [
+      jobProducer,
+      job("deploy", {
+        runsOn: "ubuntu-latest",
+        steps: [
+          check,
+          step.dependsOn(prep).if(wrapperTautJobOr)(statusTautConsumer),
+          statusTautConsumer,
+        ],
+      }),
+    ],
+  }).toYamlString();
+  assertStringIncludes(statusTautYaml, "needs:\n      - build");
+  assertStringIncludes(
+    statusTautYaml,
+    "- name: Prep\n        if: always()\n        run: prep",
+  );
 
   // real condition-source cycles throw deterministically regardless of order
   const cycA = step({ id: "cyc_a", name: "CycA", run: "a", outputs: ["ok"] });
@@ -2293,7 +2330,7 @@ jobs:
   ]);
   assertStringIncludes(
     resDepYaml,
-    `- name: RSetup\n        if: matrix.a == '1' || (matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || matrix.y == '2'`,
+    `- name: RSetup\n        if: (success() && matrix.a == '1') || (success() && matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || (matrix.y == '2' && failure()) || (success() && matrix.y == '2')`,
   );
 
   // 3. cycle involving a resurrected condition source still throws
@@ -2314,7 +2351,7 @@ jobs:
     "Cycle detected in step ordering",
   );
 
-  // 4. complement-merge + always() resurrection pulls in transitive RCheck0 in order
+  // 4. complement-merge to `always() && x` absorbs `x && success() && rCheck.ok`
   const compResYaml = stepsYaml([
     step.if(x.and(conditions.status.success()))(rMid),
     step.if(
@@ -2328,20 +2365,14 @@ jobs:
       run: "echo c",
     }),
   ]);
-  assertStringIncludes(compResYaml, "- name: RCheck0\n        id: rcheck0");
-  assertStringIncludes(compResYaml, "- name: RCheck\n        id: rcheck");
-  assertEquals(
-    compResYaml.indexOf("- name: RCheck0\n") <
-      compResYaml.indexOf("- name: RCheck\n"),
-    true,
-  );
-  assertEquals(
-    compResYaml.indexOf("- name: RCheck\n") <
-      compResYaml.indexOf("- name: RMid\n"),
-    true,
+  assertEquals(compResYaml.includes("- name: RCheck0\n"), false);
+  assertEquals(compResYaml.includes("- name: RCheck\n"), false);
+  assertStringIncludes(
+    compResYaml,
+    "- name: RMid\n        id: rmid\n        if: always() && matrix.x == '1'",
   );
 
-  // 5. two-consumer dynamic trigger (first absorbs, second resurrects) widens RSetup
+  // 5. two-consumer dynamic trigger widens RSetup with materialized success()
   const dynYaml = stepsYaml([
     step.if(aCond).dependsOn(rSetup)(rCheckPlain),
     step.if(x.and(z))(rMid),
@@ -2363,7 +2394,7 @@ jobs:
   ]);
   assertStringIncludes(
     dynYaml,
-    `- name: RSetup\n        if: matrix.a == '1' || (matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || matrix.y == '2'`,
+    `- name: RSetup\n        if: (success() && matrix.a == '1') || (success() && matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || (matrix.y == '2' && failure()) || (success() && matrix.y == '2')`,
   );
 
   // 6. acyclic SCC resurrection exercises pinnedEdges retry and widens dependsOn dep
@@ -2391,7 +2422,7 @@ jobs:
   ]);
   assertStringIncludes(
     pinSccYaml,
-    `- name: PinSetup\n        if: matrix.a == '1' || (matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || matrix.y == '2'`,
+    `- name: PinSetup\n        if: (success() && matrix.a == '1') || (success() && matrix.x == '1' && matrix.z == '1') || (matrix.x == '1' && matrix.z == '1' && failure()) || (matrix.y == '2' && failure()) || (success() && matrix.y == '2')`,
   );
   assertEquals(
     pinSccYaml.indexOf("- name: PinSetup\n") <
@@ -2472,19 +2503,23 @@ jobs:
     run: "b",
     outputs: ["ok"],
   });
-  assertThrows(
-    () =>
-      stepsYaml([
-        step.if(x.and(conditions.status.success()))(compCycA),
-        step.if(
-          x.and(conditions.status.success()).and(
-            compCycB.outputs.ok.equals("true"),
-          ),
-        )(compCycA),
-        compCycB,
-      ]),
-    Error,
-    "Cycle detected in step ordering",
+  // `(x && success()) || (x && !success())` merges to `always() && x`, which
+  // subsumes `x && success() && compCycB.ok` without resurrecting a cycle
+  const compAcyclic = stepsYaml([
+    step.if(x.and(conditions.status.success()))(compCycA),
+    step.if(
+      x.and(conditions.status.success()).and(
+        compCycB.outputs.ok.equals("true"),
+      ),
+    )(compCycA),
+    compCycB,
+  ]);
+  assertEquals(compAcyclic.includes("if: always() && matrix.x == '1'\n"), true);
+  assertEquals(compAcyclic.includes("steps.cmp_b.outputs.ok"), false);
+  assertEquals(
+    compAcyclic.indexOf("- name: CmpA\n") <
+      compAcyclic.indexOf("- name: CmpB\n"),
+    true,
   );
 
   // StepRef-conditioned resurrected cycles also throw (no self-widening erasure)
@@ -2533,8 +2568,9 @@ jobs:
     "Cycle detected in step ordering",
   );
 
-  // 8. transient resurrection (absorbed -> resurrected -> re-absorbed) in an
-  // acyclic SCC resolves cleanly in topological order without pinning dead edge
+  // 8. non-status `x && z` materializes to `success() && x && z` alongside
+  // `failure()`, so `x && z && failure() && trB.ok` stays live (genuine cycle),
+  // while explicit `always() && x && z` absorbs it cleanly
   const u = expr("matrix.u").equals("1");
   const trA = step({ id: "tr_a", name: "TrA", run: "a", outputs: ["v"] });
   const trB = step({ id: "tr_b", name: "TrB", run: "b", outputs: ["ok"] });
@@ -2546,8 +2582,32 @@ jobs:
     run: "m",
     outputs: ["m"],
   });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(z))(trA),
+        step.if(
+          x.and(z).and(conditions.status.failure()).and(
+            trB.outputs.ok.equals("true"),
+          ),
+        )(trA),
+        step.if(y.and(conditions.status.failure()))(trA),
+        step.if(
+          y.and(trA.outputs.v.equals("1")).and(trM.outputs.m.equals("1")),
+        )(
+          trB,
+        ),
+        step.if(y.not())(trM),
+        step.if(u.and(conditions.status.success()))(trD),
+        step.if(
+          u.and(conditions.status.success()).and(trA.outputs.v.equals("1")),
+        )(trD),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
   const trYaml = stepsYaml([
-    step.if(x.and(z))(trA),
+    step.if(x.and(z).and(conditions.status.always()))(trA),
     step.if(
       x.and(z).and(conditions.status.failure()).and(
         trB.outputs.ok.equals("true"),
@@ -2564,7 +2624,7 @@ jobs:
     ),
   ]);
   assertEquals(
-    trYaml.indexOf("- name: TrA\n") < trYaml.indexOf("- name: TrD\n"),
+    trYaml.indexOf("- name: TrA\n") < trYaml.indexOf("- name: TrB\n"),
     true,
   );
   assertEquals(
@@ -2575,14 +2635,9 @@ jobs:
     trYaml.indexOf("- name: TrM\n") < trYaml.indexOf("- name: TrB\n"),
     true,
   );
-  // TrB was re-absorbed in TrA once TrD widened TrA with always() && matrix.u == '1'
   assertEquals(trYaml.includes("steps.tr_b.outputs.ok"), false);
-  assertStringIncludes(
-    trYaml,
-    `- name: TrA\n        id: tr_a\n        if: (matrix.x == '1' && matrix.z == '1') || matrix.y == '2' || (matrix.u == '1' && (always() || success()))`,
-  );
 
-  // 9. 5-step multi-pass acyclic transient resurrection with StepRef on B
+  // 9. 5-step variant with intermediate `Tr5N`
   const p = expr("matrix.p").equals("1");
   const tr5A = step({ id: "tr5_a", name: "Tr5A", run: "a", outputs: ["v"] });
   const tr5B = step({ id: "tr5_b", name: "Tr5B", run: "b", outputs: ["ok"] });
@@ -2603,8 +2658,31 @@ jobs:
     run: "n",
     outputs: ["n"],
   });
+  assertThrows(
+    () =>
+      stepsYaml([
+        step.if(x.and(z))(tr5A),
+        step.if(
+          x.and(z).and(conditions.status.failure()).and(
+            tr5B.outputs.ok.equals("true"),
+          ),
+        )(tr5A),
+        step.if(y.and(conditions.status.failure()))(tr5A),
+        step.if(
+          y.and(tr5A.outputs.v.equals("1")).and(tr5N.outputs.n.equals("1")),
+        )(tr5B),
+        step.if(p)(tr5N),
+        step.if(y.not())(tr5M),
+        step.if(u.and(conditions.status.success()))(tr5D),
+        step.if(
+          u.and(conditions.status.success()).and(tr5A.outputs.v.equals("1")),
+        )(tr5D),
+      ]),
+    Error,
+    "Cycle detected in step ordering",
+  );
   const tr5Yaml = stepsYaml([
-    step.if(x.and(z))(tr5A),
+    step.if(x.and(z).and(conditions.status.always()))(tr5A),
     step.if(
       x.and(z).and(conditions.status.failure()).and(
         tr5B.outputs.ok.equals("true"),
@@ -2622,7 +2700,7 @@ jobs:
     ),
   ]);
   assertEquals(
-    tr5Yaml.indexOf("- name: Tr5A\n") < tr5Yaml.indexOf("- name: Tr5D\n"),
+    tr5Yaml.indexOf("- name: Tr5A\n") < tr5Yaml.indexOf("- name: Tr5B\n"),
     true,
   );
   assertEquals(
@@ -2638,10 +2716,6 @@ jobs:
     true,
   );
   assertEquals(tr5Yaml.includes("steps.tr5_b.outputs.ok"), false);
-  assertStringIncludes(
-    tr5Yaml,
-    `- name: Tr5A\n        id: tr5_a\n        if: (matrix.x == '1' && matrix.z == '1') || matrix.y == '2' || (matrix.u == '1' && (always() || success()))`,
-  );
 });
 
 Deno.test("composite tautology does not erase status checks on shared dependencies", () => {
@@ -2665,7 +2739,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Prep
-        if: always()
+        if: success() || failure()
         run: prep
       - name: A
         if: github.ref == 'refs/heads/main'
@@ -2679,7 +2753,7 @@ jobs:
 `,
   );
 
-  // reverse order also keeps always()
+  // reverse order also keeps failure() || success()
   assertEquals(
     stepsYaml([onFail, group]),
     `name: test
@@ -2689,7 +2763,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Prep
-        if: always()
+        if: failure() || success()
         run: prep
       - name: C
         if: failure()
@@ -2720,7 +2794,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Prep
-        if: always()
+        if: success() || failure()
         run: prep
       - name: A
         if: github.ref == 'refs/heads/main'
@@ -2749,7 +2823,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Prep
-        if: github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/main' && failure())
+        if: github.ref == 'refs/heads/main' && (success() || failure())
         run: prep
       - name: A
         if: github.ref == 'refs/heads/main'
@@ -2760,7 +2834,7 @@ jobs:
 `,
   );
 
-  // nested conditional composite inside a tautology keeps always() on Prep
+  // nested conditional composite inside a tautology preserves exact status checks on Prep
   assertEquals(
     stepsYaml([
       step.dependsOn(prep)(
@@ -2778,7 +2852,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Prep
-        if: always()
+        if: (github.ref == 'refs/heads/main' && (success() || failure())) || (success() && github.ref != 'refs/heads/main')
         run: prep
       - name: A
         if: github.ref == 'refs/heads/main'
@@ -3227,7 +3301,27 @@ jobs:
 `,
   );
 
-  // status-check + always-true simplifies to always() without pulling in check
+  // status-check + always() simplifies to always() without pulling in check
+  assertEquals(
+    stepsYaml([
+      step.if(conditions.status.failure().and(check.outputs.ok.equals("true")))(
+        shared,
+      ),
+      step.if(conditions.status.always())(shared),
+    ]),
+    `name: test
+on: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Shared
+        if: always()
+        run: shared
+`,
+  );
+
+  // status-check + isTrue() preserves failure() && check.ok alongside success()
   assertEquals(
     stepsYaml([
       step.if(conditions.status.failure().and(check.outputs.ok.equals("true")))(
@@ -3241,8 +3335,12 @@ jobs:
   j:
     runs-on: ubuntu-latest
     steps:
+      - name: Check
+        id: check
+        if: success() || failure()
+        run: echo ok=true >> $GITHUB_OUTPUT
       - name: Shared
-        if: always()
+        if: success() || (failure() && steps.check.outputs.ok == 'true')
         run: shared
 `,
   );
@@ -5674,7 +5772,7 @@ jobs:
     assertStringIncludes(
       out,
       `      - name: Helper
-        if: matrix.x == '1' || (matrix.y == '1' && (matrix.x == '1' || steps.check.outputs.ok == 'true'))`,
+        if: matrix.x == '1' || (matrix.y == '1' && steps.check.outputs.ok == 'true')`,
     );
   }
 
@@ -5709,7 +5807,7 @@ jobs:
       out,
       `      - name: Check
         id: check
-        if: '(startsWith(github.ref, ''refs/tags/'') && failure()) || startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'' || (github.ref == ''refs/heads/main'' && failure())'`,
+        if: '(startsWith(github.ref, ''refs/tags/'') && failure()) || (success() && startsWith(github.ref, ''refs/tags/'')) || (success() && github.ref == ''refs/heads/main'') || (github.ref == ''refs/heads/main'' && failure())'`,
     );
 
     const buildRef = step.dependsOn(
@@ -5731,7 +5829,7 @@ jobs:
       outRef,
       `      - name: Check
         id: check
-        if: '(startsWith(github.ref, ''refs/tags/'') && failure()) || (github.ref == ''refs/heads/main'' && failure()) || startsWith(github.ref, ''refs/tags/'') || github.ref == ''refs/heads/main'''`,
+        if: '(startsWith(github.ref, ''refs/tags/'') && failure()) || (github.ref == ''refs/heads/main'' && failure()) || (success() && startsWith(github.ref, ''refs/tags/'')) || (success() && github.ref == ''refs/heads/main'')'`,
     );
   }
 
@@ -6160,11 +6258,14 @@ jobs:
     );
 
     // in-graph-to-in-graph condition-source edge inside the SCC (both orders)
+    const zInScc = expr("matrix.z").equals("1");
     for (
       const list of [
         [
           step.if(
-            conditions.status.always().and(x).and(u2.outputs.u2.equals("1")),
+            conditions.status.always().and(x).and(zInScc).and(
+              u2.outputs.u2.equals("1"),
+            ),
           )(
             u1,
           ),
@@ -6173,7 +6274,9 @@ jobs:
         [
           step.if(x.and(y).and(v.outputs.v.equals("1")))(u2),
           step.if(
-            conditions.status.always().and(x).and(u2.outputs.u2.equals("1")),
+            conditions.status.always().and(x).and(zInScc).and(
+              u2.outputs.u2.equals("1"),
+            ),
           )(
             u1,
           ),
@@ -6374,18 +6477,23 @@ jobs:
         outputs: ["w1"],
       });
 
+      const zInScc = expr("matrix.z").equals("1");
       for (
         const list of [
           [
             step.if(
-              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+              conditions.status.always().and(x).and(zInScc).and(
+                w1.outputs.w1.equals("1"),
+              ),
             )(u1),
             step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
           ],
           [
             step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
             step.if(
-              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+              conditions.status.always().and(x).and(zInScc).and(
+                w1.outputs.w1.equals("1"),
+              ),
             )(u1),
           ],
         ]
@@ -6402,6 +6510,7 @@ jobs:
 
     // 5-step: u1 -> w1 -> w2 -> u4 -> v -> u1 (forward path longer than back-edge path)
     {
+      const zInScc = expr("matrix.z").equals("1");
       const u1 = step({ id: "u1", name: "U1", run: "u1", outputs: ["u1"] });
       const u4 = step({ id: "u4", name: "U4", run: "u4", outputs: ["u4"] });
       const v = step({
@@ -6430,14 +6539,18 @@ jobs:
         const list of [
           [
             step.if(
-              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+              conditions.status.always().and(x).and(zInScc).and(
+                w1.outputs.w1.equals("1"),
+              ),
             )(u1),
             step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
           ],
           [
             step.if(x.and(b).and(v.outputs.v.equals("1")))(u4),
             step.if(
-              conditions.status.always().and(x).and(w1.outputs.w1.equals("1")),
+              conditions.status.always().and(x).and(zInScc).and(
+                w1.outputs.w1.equals("1"),
+              ),
             )(u1),
           ],
         ]
@@ -6718,11 +6831,11 @@ jobs:
     steps:
       - name: U2
         id: u2
-        if: matrix.x == '1' && (matrix.y == '1' || always())
+        if: always() && matrix.x == '1'
         run: u2
       - name: U1
         id: u1
-        if: matrix.x == '1' && (matrix.y == '1' || always())
+        if: always() && matrix.x == '1'
         run: u1
       - name: Consumer
         if: always() && matrix.x == '1' && steps.u1.outputs.u1 == '1'
@@ -6856,11 +6969,11 @@ jobs:
     steps:
       - name: V
         id: v
-        if: matrix.y == '1' && (matrix.z == '1' || always())
+        if: matrix.y == '1' || (always() && matrix.x == '1' && matrix.y == '1')
         run: v
       - name: U2
         id: u2
-        if: always() && matrix.y == '1'
+        if: ((always() && matrix.x == '1') || success()) && matrix.y == '1'
         run: u2
       - name: U1
         id: u1
@@ -6908,43 +7021,42 @@ Deno.test("stale pinned edges from earlier passes are unpinned once upstream wid
       outputs: ["h"],
     });
 
-    const out = stepsYaml([
-      step.if(a).dependsOn(A, B)(F),
-      step.if(a.and(G.outputs.g.equals("1")))(F),
-      step.if(x.and(z))(E),
-      step.if(
-        x.and(z).and(conditions.status.failure()).and(F.outputs.f.equals("1")),
-      )(E),
-      step.if(y.and(conditions.status.failure()))(E),
-      G,
-      step.if(y.not())(A),
-      step.if(p)(A),
-      step.if(
-        p.and(conditions.status.failure()).and(B.outputs.b.equals("1")),
-      )(A),
-      step.if(r.and(conditions.status.failure()))(A),
-      H,
-      step.if(b1)(B),
-      step.if(
-        b1.and(conditions.status.failure()).and(A.outputs.a.equals("1")),
-      )(B),
-      step.if(y.and(conditions.status.failure()))(B),
-      step.if(a.and(H.outputs.h.equals("1")))(B),
-    ]);
-    assertStringIncludes(out, "- name: A\n        id: a\n        if: always()");
-    assertEquals(
-      out.indexOf("- name: A\n") < out.indexOf("- name: B\n") &&
-        out.indexOf("- name: A\n") < out.indexOf("- name: H\n") &&
-        out.indexOf("- name: B\n") < out.indexOf("- name: F\n") &&
-        out.indexOf("- name: F\n") < out.indexOf("- name: E\n") &&
-        out.indexOf("- name: E\n") < out.indexOf("- name: G\n"),
-      true,
+    // separate non-status encounters do not borrow failure(), so A and B
+    // genuinely depend on each other on failure()
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(a).dependsOn(A, B)(F),
+          step.if(a.and(G.outputs.g.equals("1")))(F),
+          step.if(x.and(z))(E),
+          step.if(
+            x.and(z).and(conditions.status.failure()).and(
+              F.outputs.f.equals("1"),
+            ),
+          )(E),
+          step.if(y.and(conditions.status.failure()))(E),
+          G,
+          step.if(y.not())(A),
+          step.if(p)(A),
+          step.if(
+            p.and(conditions.status.failure()).and(B.outputs.b.equals("1")),
+          )(A),
+          step.if(r.and(conditions.status.failure()))(A),
+          H,
+          step.if(b1)(B),
+          step.if(
+            b1.and(conditions.status.failure()).and(A.outputs.a.equals("1")),
+          )(B),
+          step.if(y.and(conditions.status.failure()))(B),
+          step.if(a.and(H.outputs.h.equals("1")))(B),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
     );
   }
 
-  // 2. pin genuinely added in Pass 1 (F cannot reach A via intermediate M in Pass 1,
-  //    and B -> H is absorbed under q) becomes stale after multi-pass widening
-  //    E -> F -> M -> {A, B} collapses A to always(), forcing stale-pin unpinning
+  // 2. same multi-pass variant with intermediate M is also a genuine cycle
+  //    between A and B on failure() when encounters are separate
   {
     const q = expr("matrix.q").equals("1");
     const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
@@ -6979,40 +7091,37 @@ Deno.test("stale pinned edges from earlier passes are unpinned once upstream wid
       outputs: ["h"],
     });
 
-    const out = stepsYaml([
-      step.if(q)(F),
-      step.if(q.and(G.outputs.g.equals("1")))(F),
-      step.if(q)(M),
-      step.if(x.and(z))(E),
-      step.if(
-        x.and(z).and(conditions.status.failure()).and(F.outputs.f.equals("1")),
-      )(E),
-      step.if(y.and(conditions.status.failure()))(E),
-      G,
-      step.if(y.not())(A),
-      step.if(p)(A),
-      step.if(
-        p.and(conditions.status.failure()).and(B.outputs.b.equals("1")),
-      )(A),
-      step.if(r.and(conditions.status.failure()))(A),
-      H,
-      step.if(q)(B),
-      step.if(b1)(B),
-      step.if(
-        b1.and(conditions.status.failure()).and(A.outputs.a.equals("1")),
-      )(B),
-      step.if(y.and(conditions.status.failure()))(B),
-      step.if(q.and(H.outputs.h.equals("1")))(B),
-    ]);
-    assertStringIncludes(out, "- name: A\n        id: a\n        if: always()");
-    assertEquals(
-      out.indexOf("- name: A\n") < out.indexOf("- name: B\n") &&
-        out.indexOf("- name: A\n") < out.indexOf("- name: H\n") &&
-        out.indexOf("- name: B\n") < out.indexOf("- name: M\n") &&
-        out.indexOf("- name: M\n") < out.indexOf("- name: F\n") &&
-        out.indexOf("- name: F\n") < out.indexOf("- name: E\n") &&
-        out.indexOf("- name: E\n") < out.indexOf("- name: G\n"),
-      true,
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(q)(F),
+          step.if(q.and(G.outputs.g.equals("1")))(F),
+          step.if(q)(M),
+          step.if(x.and(z))(E),
+          step.if(
+            x.and(z).and(conditions.status.failure()).and(
+              F.outputs.f.equals("1"),
+            ),
+          )(E),
+          step.if(y.and(conditions.status.failure()))(E),
+          G,
+          step.if(y.not())(A),
+          step.if(p)(A),
+          step.if(
+            p.and(conditions.status.failure()).and(B.outputs.b.equals("1")),
+          )(A),
+          step.if(r.and(conditions.status.failure()))(A),
+          H,
+          step.if(q)(B),
+          step.if(b1)(B),
+          step.if(
+            b1.and(conditions.status.failure()).and(A.outputs.a.equals("1")),
+          )(B),
+          step.if(y.and(conditions.status.failure()))(B),
+          step.if(q.and(H.outputs.h.equals("1")))(B),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
     );
   }
 
@@ -7118,43 +7227,40 @@ Deno.test("stale pinned edges from earlier passes are unpinned once upstream wid
       outputs: ["g"],
     });
 
-    const out = stepsYaml([
-      step.if(f1.and(k2)).dependsOn(B)(F),
-      step.if(f1.and(k2).and(G.outputs.g.equals("1")))(F),
-      step.if(k2.not().and(z))(E),
-      step.if(
-        k2.not().and(z).and(conditions.status.always()).and(
-          F.outputs.f.equals("1"),
-        ),
-      )(E),
-      step.if(w1.and(k2).and(conditions.status.failure()))(E),
-      G,
-      step.if(k2.and(p))(A),
-      step.if(
-        k2.and(p).and(conditions.status.always()).and(B.outputs.b.equals("1")),
-      )(A),
-      step.if(r.and(conditions.status.failure()))(A),
-      H,
-      step.if(p.and(k2).and(D.outputs.d.equals("1")))(B),
-      step.if(
-        f1.and(k2).and(conditions.status.failure()).and(
-          H.outputs.h.equals("1"),
-        ),
-      )(B),
-      step.if(w1.and(k2).and(conditions.status.failure()))(B),
-      step.if(k2.and(conditions.status.always()))(D),
-    ]);
-    assertEquals(out.includes("steps.b.outputs.b"), false);
-    assertStringIncludes(out, "steps.a.outputs.a == '1'");
-    assertEquals(
-      out.indexOf("- name: A\n") < out.indexOf("- name: H\n") &&
-        out.indexOf("- name: A\n") < out.indexOf("- name: D\n") &&
-        out.indexOf("- name: D\n") < out.indexOf("- name: B\n") &&
-        out.indexOf("- name: H\n") < out.indexOf("- name: B\n") &&
-        out.indexOf("- name: B\n") < out.indexOf("- name: F\n") &&
-        out.indexOf("- name: F\n") < out.indexOf("- name: E\n") &&
-        out.indexOf("- name: E\n") < out.indexOf("- name: G\n"),
-      true,
+    // separate non-status `k2 && p` does not subsume `k2 && p && always() && B.b`,
+    // so A and B form a genuine cycle through H
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(f1.and(k2)).dependsOn(B)(F),
+          step.if(f1.and(k2).and(G.outputs.g.equals("1")))(F),
+          step.if(k2.not().and(z))(E),
+          step.if(
+            k2.not().and(z).and(conditions.status.always()).and(
+              F.outputs.f.equals("1"),
+            ),
+          )(E),
+          step.if(w1.and(k2).and(conditions.status.failure()))(E),
+          G,
+          step.if(k2.and(p))(A),
+          step.if(
+            k2.and(p).and(conditions.status.always()).and(
+              B.outputs.b.equals("1"),
+            ),
+          )(A),
+          step.if(r.and(conditions.status.failure()))(A),
+          H,
+          step.if(p.and(k2).and(D.outputs.d.equals("1")))(B),
+          step.if(
+            f1.and(k2).and(conditions.status.failure()).and(
+              H.outputs.h.equals("1"),
+            ),
+          )(B),
+          step.if(w1.and(k2).and(conditions.status.failure()))(B),
+          step.if(k2.and(conditions.status.always()))(D),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
     );
   }
 });
@@ -7198,24 +7304,23 @@ Deno.test("mutually-resurrected edges in a source SCC resolve without phantom cy
       const out = stepsYaml(steps);
       assertStringIncludes(
         out,
-        `- name: A\n        id: a\n        if: (always() && matrix.w == '1') || (matrix.w == '1' && success()) || (matrix.x == '1' && !success())`,
+        `- name: B\n        id: b\n        if: always() && matrix.x == '1'`,
       );
       assertStringIncludes(
         out,
-        `- name: B\n        id: b\n        if: matrix.x == '1' && success()`,
+        `- name: C\n        id: c\n        if: (always() && matrix.w == '1') || (matrix.x == '1' && !success())`,
       );
-      assertEquals(out.includes("steps.b.outputs.b"), false);
+      assertEquals(out.includes("steps.a.outputs.a"), false);
       assertEquals(out.includes("steps.d.outputs.d"), false);
       assertEquals(
-        out.indexOf("- name: A\n") < out.indexOf("- name: C\n") &&
+        out.indexOf("- name: B\n") < out.indexOf("- name: A\n") &&
           out.indexOf("- name: C\n") < out.indexOf("- name: D\n"),
         true,
       );
     }
   }
 
-  // 2. re-activated dropped edge B -> D firing before D is processed still
-  //    resolves via dropped-cycle candidate branching
+  // 2. always() && x on B and always() && w on C absorb D, D0, and A cleanly
   {
     const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
     const B = step({ id: "b", name: "B", run: "b", outputs: ["b"] });
@@ -7242,19 +7347,19 @@ Deno.test("mutually-resurrected edges in a source SCC resolve without phantom cy
     ]);
     assertStringIncludes(
       out,
-      `- name: B\n        id: b\n        if: matrix.x == '1' && success()`,
+      `- name: B\n        id: b\n        if: always() && matrix.x == '1'`,
     );
-    assertEquals(out.includes("steps.b.outputs.b"), false);
+    assertEquals(out.includes("steps.a.outputs.a"), false);
     assertEquals(out.includes("steps.d0.outputs.d0"), false);
     assertEquals(
-      out.indexOf("- name: A\n") < out.indexOf("- name: C\n") &&
+      out.indexOf("- name: B\n") < out.indexOf("- name: A\n") &&
         out.indexOf("- name: C\n") < out.indexOf("- name: D\n") &&
         out.indexOf("- name: D\n") < out.indexOf("- name: D0\n"),
       true,
     );
   }
 
-  // 3. genuine 4-cycle counterpart (without x && !success() on C to absorb A -> B)
+  // 3. genuine 4-cycle counterpart (without bare x && success() on B or w && success() on C)
   //    throws Cycle detected in both input orders
   {
     const A = step({ id: "a", name: "A", run: "a", outputs: ["a"] });
@@ -7263,14 +7368,8 @@ Deno.test("mutually-resurrected edges in a source SCC resolve without phantom cy
     const D = step({ id: "d", name: "D", run: "d", outputs: ["d"] });
 
     const aItems = [step.if(x.and(notOk).and(B.outputs.b.equals("1")))(A)];
-    const bItems = [
-      step.if(x.and(ok))(B),
-      step.if(x.and(ok).and(D.outputs.d.equals("1")))(B),
-    ];
-    const cItems = [
-      step.if(w.and(ok))(C),
-      step.if(w.and(ok).and(A.outputs.a.equals("1")))(C),
-    ];
+    const bItems = [step.if(x.and(ok).and(D.outputs.d.equals("1")))(B)];
+    const cItems = [step.if(w.and(ok).and(A.outputs.a.equals("1")))(C)];
     const dItems = [step.if(w.and(notOk).and(C.outputs.c.equals("1")))(D)];
 
     for (
@@ -7330,13 +7429,13 @@ Deno.test("mutually-resurrected edges in a source SCC resolve without phantom cy
     ]);
     assertStringIncludes(
       out,
-      `- name: B\n        id: b\n        if: matrix.x == '1' && success()`,
+      `- name: B\n        id: b\n        if: always() && matrix.x == '1'`,
     );
     assertEquals(out.includes("- name: E\n"), false);
     assertEquals(out.includes("- name: F\n"), false);
-    assertEquals(out.includes("steps.b.outputs.b"), false);
+    assertEquals(out.includes("steps.a.outputs.a"), false);
     assertEquals(
-      out.indexOf("- name: A\n") < out.indexOf("- name: C\n") &&
+      out.indexOf("- name: B\n") < out.indexOf("- name: A\n") &&
         out.indexOf("- name: C\n") < out.indexOf("- name: D\n") &&
         out.indexOf("- name: D\n") < out.indexOf("- name: D0\n"),
       true,
@@ -8281,15 +8380,6 @@ jobs:
           step.if(x.and(z).and(failure).and(refB2.outputs.b.equals("1")))(a2),
           step.if(y.and(failure))(a2),
         ],
-        // bare b2 alongside resurrected refB2 when g2 is on the D2 -> G2 -> A2 cycle
-        [
-          step.dependsOn(g2)(d2),
-          g2,
-          step.if(x.and(z))(a2),
-          step.if(q.and(b2.outputs.b.equals("1")))(a2),
-          step.if(x.and(z).and(failure).and(refB2.outputs.b.equals("1")))(a2),
-          step.if(y.and(failure))(a2),
-        ],
       ]
     ) {
       assertThrows(
@@ -8298,6 +8388,27 @@ jobs:
         "Cycle detected in step ordering",
       );
     }
+
+    // bare b2 alongside directly-live refB2 on a2 forwards a2's failure()
+    // context to b2, absorbing refB2's d2.d condition without g2
+    const bareRefOut = stepsYaml([
+      step.dependsOn(g2)(d2),
+      g2,
+      step.if(x.and(z))(a2),
+      step.if(q.and(b2.outputs.b.equals("1")))(a2),
+      step.if(x.and(z).and(failure).and(refB2.outputs.b.equals("1")))(a2),
+      step.if(y.and(failure))(a2),
+    ]);
+    assertEquals(bareRefOut.includes("steps.sd2.outputs.d"), false);
+    assertEquals(
+      bareRefOut.indexOf("- name: SB2\n") <
+          bareRefOut.indexOf("- name: SA2\n") &&
+        bareRefOut.indexOf("- name: SA2\n") <
+          bareRefOut.indexOf("- name: SG2\n") &&
+        bareRefOut.indexOf("- name: SG2\n") <
+          bareRefOut.indexOf("- name: SD2\n"),
+      true,
+    );
   }
 
   // 14. tainted StepRef.dependsOn activation does not misclassify an actionable
@@ -8338,23 +8449,19 @@ jobs:
       const outWithDep = stepsYaml(list);
       assertStringIncludes(
         outWithDep,
-        `- name: RA\n        id: ra\n        if: (always() && matrix.w == '1') || (matrix.w == '1' && success()) || (matrix.x == '1' && !success())`,
+        `- name: RB\n        id: rb\n        if: always() && matrix.x == '1'`,
       );
       assertStringIncludes(
         outWithDep,
-        `- name: RB\n        id: rb\n        if: matrix.x == '1' && success()`,
+        `- name: RM\n        id: rm\n        if: always() && matrix.x == '1'`,
       );
-      assertStringIncludes(
-        outWithDep,
-        `- name: RM\n        id: rm\n        if: matrix.x == '1' && success()`,
-      );
-      assertEquals(outWithDep.includes("steps.rb.outputs.b"), false);
+      assertEquals(outWithDep.includes("steps.ra.outputs.a"), false);
       assertEquals(outWithDep.includes("steps.rm.outputs.m"), false);
       assertEquals(
         outWithDep.indexOf("- name: RM\n") <
             outWithDep.indexOf("- name: RB\n") &&
-          outWithDep.indexOf("- name: RA\n") <
-            outWithDep.indexOf("- name: RC\n") &&
+          outWithDep.indexOf("- name: RB\n") <
+            outWithDep.indexOf("- name: RA\n") &&
           outWithDep.indexOf("- name: RC\n") <
             outWithDep.indexOf("- name: RD\n"),
         true,
@@ -8372,17 +8479,16 @@ jobs:
     assertEquals(outNoDep.includes("- name: RM\n"), false);
     assertStringIncludes(
       outNoDep,
-      `- name: RB\n        id: rb\n        if: matrix.x == '1' && success()`,
+      `- name: RB\n        id: rb\n        if: always() && matrix.x == '1'`,
     );
-    assertEquals(outNoDep.includes("steps.rb.outputs.b"), false);
+    assertEquals(outNoDep.includes("steps.ra.outputs.a"), false);
     assertEquals(
-      outNoDep.indexOf("- name: RA\n") < outNoDep.indexOf("- name: RC\n") &&
+      outNoDep.indexOf("- name: RB\n") < outNoDep.indexOf("- name: RA\n") &&
         outNoDep.indexOf("- name: RC\n") < outNoDep.indexOf("- name: RD\n"),
       true,
     );
 
-    // variant with live plain M reference alongside absorbed refM on B (dropped
-    // refDep M -> D does not misclassify C -> A as a hard cycle)
+    // variant with live plain M reference alongside absorbed refM on B
     const outPlainAndRef = stepsYaml([
       ...aItems,
       step.if(z.and(m.outputs.m.equals("1")))(b),
@@ -8391,12 +8497,12 @@ jobs:
       ...cItems,
       ...dItems,
     ]);
-    assertEquals(outPlainAndRef.includes("steps.rb.outputs.b"), false);
+    assertEquals(outPlainAndRef.includes("steps.ra.outputs.a"), false);
     assertEquals(
       outPlainAndRef.indexOf("- name: RM\n") <
           outPlainAndRef.indexOf("- name: RB\n") &&
-        outPlainAndRef.indexOf("- name: RA\n") <
-          outPlainAndRef.indexOf("- name: RC\n") &&
+        outPlainAndRef.indexOf("- name: RB\n") <
+          outPlainAndRef.indexOf("- name: RA\n") &&
         outPlainAndRef.indexOf("- name: RC\n") <
           outPlainAndRef.indexOf("- name: RD\n"),
       true,
@@ -8623,10 +8729,9 @@ jobs:
         ...cItems,
         ...dItems,
       ]);
-      assertEquals(outAbs.includes("steps.ab_abs.outputs.b"), false);
       assertEquals(outAbs.includes("steps.rd.outputs.d"), false);
       assertEquals(
-        outAbs.indexOf("- name: RA\n") < outAbs.indexOf("- name: RC\n") &&
+        outAbs.indexOf("- name: ABAbs\n") < outAbs.indexOf("- name: RA\n") &&
           outAbs.indexOf("- name: RC\n") < outAbs.indexOf("- name: RD\n"),
         true,
       );
@@ -8658,12 +8763,11 @@ jobs:
         step.if(x.and(notOk))(fc),
         step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
       ]);
-      assertEquals(outAlways.includes("steps.fb.outputs.b"), false);
       assertEquals(outAlways.includes("steps.fd.outputs.d"), false);
       assertEquals(
         outAlways.indexOf("- name: FM\n") < outAlways.indexOf("- name: FB\n") &&
-          outAlways.indexOf("- name: FA\n") <
-            outAlways.indexOf("- name: FC\n") &&
+          outAlways.indexOf("- name: FB\n") <
+            outAlways.indexOf("- name: FA\n") &&
           outAlways.indexOf("- name: FC\n") < outAlways.indexOf("- name: FD\n"),
         true,
       );
@@ -8689,7 +8793,6 @@ jobs:
         step.if(y.and(pb2.outputs.b.equals("1")))(pa2),
         step.if(x.and(notOk).and(refPB2.outputs.b.equals("1")))(pa2),
         pb2,
-        step.if(w.and(ok))(pc2),
         step.if(w.and(ok).and(pa2.outputs.a.equals("1")))(pc2),
         step.if(y)(pc2),
         step.if(x.and(notOk))(pc2),
@@ -8756,7 +8859,7 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
     assertEquals(out.includes("steps.s2.outputs.ok"), false);
     assertStringIncludes(
       out,
-      `      - name: Deploy2\n        id: d2\n        if: (matrix.x == '1' && failure()) || matrix.x == '1'`,
+      `      - name: Deploy2\n        id: d2\n        if: matrix.x == '1' && (failure() || success())`,
     );
   }
 
@@ -8789,14 +8892,14 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
     assertEquals(outFwd.includes("steps.s3.outputs.ok"), false);
     assertStringIncludes(
       outFwd,
-      `      - name: Deploy3\n        id: d3\n        if: matrix.a == '1' || matrix.b == '1' || (matrix.a == '1' && failure()) || (matrix.b == '1' && failure())`,
+      `      - name: Deploy3\n        id: d3\n        if: (success() && matrix.a == '1') || (success() && matrix.b == '1') || (matrix.a == '1' && failure()) || (matrix.b == '1' && failure())`,
     );
     const outRev = stepsYaml([...items].reverse());
     assertEquals(outRev.includes("- name: S3\n"), false);
     assertEquals(outRev.includes("steps.s3.outputs.ok"), false);
     assertStringIncludes(
       outRev,
-      `      - name: Deploy3\n        id: d3\n        if: (matrix.b == '1' && failure()) || (matrix.a == '1' && failure()) || matrix.b == '1' || matrix.a == '1'`,
+      `      - name: Deploy3\n        id: d3\n        if: (matrix.b == '1' && failure()) || (matrix.a == '1' && failure()) || (success() && matrix.b == '1') || (success() && matrix.a == '1')`,
     );
   }
 
@@ -8827,19 +8930,20 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
     assertEquals(outFwd.includes("steps.s4.outputs.ok"), false);
     assertStringIncludes(
       outFwd,
-      `      - name: Deploy4\n        id: d4\n        if: matrix.a == '1' || matrix.b == '1' || ((matrix.a == '1' || matrix.b == '1') && failure())`,
+      `      - name: Deploy4\n        id: d4\n        if: (success() && matrix.a == '1') || (success() && matrix.b == '1') || ((matrix.a == '1' || matrix.b == '1') && failure())`,
     );
     const outRev = stepsYaml([...items].reverse());
     assertEquals(outRev.includes("- name: S4\n"), false);
     assertEquals(outRev.includes("steps.s4.outputs.ok"), false);
     assertStringIncludes(
       outRev,
-      `      - name: Deploy4\n        id: d4\n        if: ((matrix.a == '1' || matrix.b == '1') && failure()) || matrix.b == '1' || matrix.a == '1'`,
+      `      - name: Deploy4\n        id: d4\n        if: ((matrix.a == '1' || matrix.b == '1') && failure()) || (success() && matrix.b == '1') || (success() && matrix.a == '1')`,
     );
   }
 
-  // 3. status check inside one disjunct branch: [b, failure() && b,
-  //    (failure() || a) && b && s.ok] absorbs the s.ok branch in both orders
+  // 3. status check inside one disjunct branch: `[b, failure() && b,
+  //    (failure() || (success() && a)) && b && s.ok]` absorbs s.ok in both
+  //    orders, while bare `a` inside the status branch stays live on `cancelled()`
   {
     const deploy = step({
       id: "d5",
@@ -8854,22 +8958,37 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
       run: "s5",
       outputs: ["ok"],
     });
-    const items = [
+    const coveredItems = [
       step.if(b)(deploy),
       step.if(failure.and(b))(deploy),
-      step.if(failure.or(a).and(b).and(s.outputs.ok.equals("1")))(deploy),
+      step.if(
+        failure.or(conditions.status.success().and(a)).and(b).and(
+          s.outputs.ok.equals("1"),
+        ),
+      )(deploy),
     ];
-    for (const list of [items, [...items].reverse()]) {
+    for (const list of [coveredItems, [...coveredItems].reverse()]) {
       const out = stepsYaml(list);
       assertEquals(out.includes("- name: S5\n"), false);
       assertEquals(out.includes("steps.s5.outputs.ok"), false);
       assertStringIncludes(out, "failure()");
       assertStringIncludes(out, "matrix.b == '1'");
     }
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(b)(deploy),
+          step.if(failure.and(b))(deploy),
+          step.if(failure.or(a).and(b).and(s.outputs.ok.equals("1")))(deploy),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 
-  // 4. partial status-check OR-cover: [a, b, a && failure(),
-  //    (a || b) && failure() && s.ok] absorbs the s.ok branch in both orders
+  // 4. partial status-check OR-cover: `always() && b` + `a && failure()` cover
+  //    `(a || b) && failure() && s.ok` in both orders, while bare `b` keeps s.ok
+  //    live on `failure() && b && !a`
   {
     const deploy = step({
       id: "d6",
@@ -8884,18 +9003,29 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
       run: "s6",
       outputs: ["ok"],
     });
-    const items = [
+    const coveredItems = [
       step.if(a)(deploy),
-      step.if(b)(deploy),
+      step.if(conditions.status.always().and(b))(deploy),
       step.if(a.and(failure))(deploy),
       step.if(a.or(b).and(failure).and(s.outputs.ok.equals("1")))(deploy),
     ];
-    for (const list of [items, [...items].reverse()]) {
+    for (const list of [coveredItems, [...coveredItems].reverse()]) {
       const out = stepsYaml(list);
       assertEquals(out.includes("- name: S6\n"), false);
       assertEquals(out.includes("steps.s6.outputs.ok"), false);
       assertStringIncludes(out, "matrix.a == '1' && failure()");
     }
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(a)(deploy),
+          step.if(b)(deploy),
+          step.if(a.and(failure))(deploy),
+          step.if(a.or(b).and(failure).and(s.outputs.ok.equals("1")))(deploy),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 
   // 5. multiple incomparable status-check branches are order-independent both
@@ -9031,7 +9161,7 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
     const untypedChkOr = expr("steps.chk_or.outputs.ok").equals("1");
     const outOr = stepsYaml([
       step.if(untypedChkOr)(deployOr),
-      step.if(b)(deployOr),
+      step.if(conditions.status.always().and(b))(deployOr),
       step.if(untypedChkOr.and(failure))(deployOr),
       step.if(
         chkOr.outputs.ok.equals("1").or(b).and(failure).and(
@@ -9045,6 +9175,21 @@ Deno.test("status-check preservation in absorption drops strictly narrower statu
       outOr.indexOf("- name: ChkOr\n") <
         outOr.indexOf("- name: Deploy10\n"),
       true,
+    );
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(untypedChkOr)(deployOr),
+          step.if(b)(deployOr),
+          step.if(untypedChkOr.and(failure))(deployOr),
+          step.if(
+            chkOr.outputs.ok.equals("1").or(b).and(failure).and(
+              sOr.outputs.ok.equals("1"),
+            ),
+          )(deployOr),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
     );
   }
 
@@ -9535,38 +9680,30 @@ Deno.test("resurrected StepRef.dependencies onto already-processed steps replay 
       run: "h",
       outputs: ["h"],
     });
-    const out = stepsYaml([
-      step.if(q)(F),
-      step.if(q.and(G.outputs.g.equals("1")))(F),
-      step.if(q)(M),
-      step.if(x.and(z))(E),
-      step.if(x.and(z).and(failure).and(F.outputs.f.equals("1")))(E),
-      step.if(y.and(failure))(E),
-      G,
-      step.if(y.not())(J),
-      step.if(pCond)(J),
-      step.if(pCond.and(failure).and(refA.outputs.a.equals("1")))(J),
-      step.if(r.and(failure))(J),
-      H,
-      step.if(q)(A),
-      step.if(q)(B),
-      step.if(b1)(B),
-      step.if(b1.and(failure).and(A.outputs.a.equals("1")))(B),
-      step.if(y.and(failure))(B),
-      step.if(q.and(H.outputs.h.equals("1")))(B),
-    ]);
-    assertStringIncludes(
-      out,
-      "- name: SJ5\n        id: sj5\n        if: always()",
-    );
-    assertEquals(
-      out.indexOf("- name: SA5\n") < out.indexOf("- name: SB5\n") &&
-        out.indexOf("- name: SJ5\n") < out.indexOf("- name: SH5\n") &&
-        out.indexOf("- name: SB5\n") < out.indexOf("- name: SM5\n") &&
-        out.indexOf("- name: SM5\n") < out.indexOf("- name: SF5\n") &&
-        out.indexOf("- name: SF5\n") < out.indexOf("- name: SE5\n") &&
-        out.indexOf("- name: SE5\n") < out.indexOf("- name: SG5\n"),
-      true,
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(q)(F),
+          step.if(q.and(G.outputs.g.equals("1")))(F),
+          step.if(q)(M),
+          step.if(x.and(z))(E),
+          step.if(x.and(z).and(failure).and(F.outputs.f.equals("1")))(E),
+          step.if(y.and(failure))(E),
+          G,
+          step.if(y.not())(J),
+          step.if(pCond)(J),
+          step.if(pCond.and(failure).and(refA.outputs.a.equals("1")))(J),
+          step.if(r.and(failure))(J),
+          H,
+          step.if(q)(A),
+          step.if(q)(B),
+          step.if(b1)(B),
+          step.if(b1.and(failure).and(A.outputs.a.equals("1")))(B),
+          step.if(y.and(failure))(B),
+          step.if(q.and(H.outputs.h.equals("1")))(B),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
     );
   }
 });
@@ -11908,8 +12045,6 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
   const z = expr("matrix.z").equals("1");
   const k = expr("matrix.k").equals("1");
   const p = expr("matrix.p").equals("1");
-  const ok = conditions.status.success();
-  const notOk = ok.not();
   const always = conditions.status.always();
 
   // 4-boundary: two symmetric diamond absorbers (sa1, sa2) plus two joint
@@ -11951,43 +12086,44 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
       outputs: ["b"],
     });
     const sd = step({ id: "bp4_d", name: "BP4_D", run: "d", outputs: ["d"] });
-    const sdRef = step.if(always.and(x).and(sb.outputs.b.equals("1")))(sd);
+    const sdRef = step.if(x.and(sb.outputs.b.equals("1")))(sd);
     const sc = step({
       id: "bp4_c",
       name: "BP4_C",
-      if: always.and(sdRef.outputs.d.equals("1")),
+      if: sdRef.outputs.d.equals("1"),
       run: "c",
       outputs: ["c"],
     });
     const se1 = step({
       id: "bp4_e1",
       name: "BP4_E1",
-      if: always.and(sd.outputs.d.equals("1")),
+      if: sd.outputs.d.equals("1"),
       run: "e1",
     });
     const se2 = step({
       id: "bp4_e2",
       name: "BP4_E2",
-      if: always.and(sd.outputs.d.equals("1")),
+      if: sd.outputs.d.equals("1"),
       run: "e2",
     });
-    const sm = step({ id: "bp4_m", name: "BP4_M", run: "m" });
-    const sm3 = step({ id: "bp4_m3", name: "BP4_M3", run: "m3" });
+    const se3 = step({
+      id: "bp4_e3",
+      name: "BP4_E3",
+      if: k.and(sd.outputs.d.equals("1")),
+      run: "e3",
+    });
+    const sm = step({ id: "bp4_m", name: "BP4_M", run: "m", outputs: ["m"] });
+    const smRef = sm.dependsOn(sc);
 
     assertThrows(
       () =>
         stepsYaml([
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
-            sa1,
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se1)(sa1),
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se2)(sa2),
+          step.if(x.and(k).and(smRef.outputs.m.equals("1"))).dependsOn(se3)(
+            sa3,
           ),
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
-            sa2,
-          ),
-          step.if(x.and(ok)).dependsOn(
-            sm,
-            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
-          )(sa3),
-          step.if(x.and(notOk)).dependsOn(sm)(sa4),
+          step.if(x.and(k.not()).and(sm.outputs.m.equals("1")))(sa4),
         ]),
       Error,
       "Cycle detected in step ordering",
@@ -11996,12 +12132,6 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
     // same 4-boundary cycle when sa3 and sa4 also carry narrow non-absorbing
     // paths to sd (so all 4 boundary nodes reach sd avoiding sc and pruning
     // must match [sa1, sa2] via the full-boundary combination search)
-    const se3 = step({
-      id: "bp4_e3",
-      name: "BP4_E3",
-      if: w.and(sd.outputs.d.equals("1")),
-      run: "e3",
-    });
     const se4 = step({
       id: "bp4_e4",
       name: "BP4_E4",
@@ -12011,25 +12141,21 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
     assertThrows(
       () =>
         stepsYaml([
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
-            sa1,
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se1)(sa1),
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se2)(sa2),
+          step.if(x.and(k).and(smRef.outputs.m.equals("1"))).dependsOn(se3)(
+            sa3,
           ),
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
-            sa2,
+          step.if(x.and(k.not()).and(sm.outputs.m.equals("1"))).dependsOn(se4)(
+            sa4,
           ),
-          step.if(x.and(ok)).dependsOn(
-            sm,
-            se3,
-            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
-          )(sa3),
-          step.if(x.and(notOk)).dependsOn(sm, se4)(sa4),
         ]),
       Error,
       "Cycle detected in step ordering",
     );
   }
 
-  // 5-boundary: one absorber-path node (sa0, narrow se0 under w) is also
+  // 5-boundary: one absorber-path node (sa0, narrow se0 under k) is also
   // required alongside (sa3, sa4) to inject the cycle, so removing all 3
   // absorber-path nodes fails while removing [sa1, sa2] detects the cycle
   {
@@ -12067,20 +12193,26 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
     const se0 = step({
       id: "bp5_e0",
       name: "BP5_E0",
-      if: w.and(sd.outputs.d.equals("1")),
+      if: k.and(sd.outputs.d.equals("1")),
       run: "e0",
     });
     const se1 = step({
       id: "bp5_e1",
       name: "BP5_E1",
-      if: always.and(sd.outputs.d.equals("1")),
+      if: sd.outputs.d.equals("1"),
       run: "e1",
     });
     const se2 = step({
       id: "bp5_e2",
       name: "BP5_E2",
-      if: always.and(sd.outputs.d.equals("1")),
+      if: sd.outputs.d.equals("1"),
       run: "e2",
+    });
+    const se3 = step({
+      id: "bp5_e3",
+      name: "BP5_E3",
+      if: k.not().and(p).and(sd.outputs.d.equals("1")),
+      run: "e3",
     });
     const sb = step({
       id: "bp5_b",
@@ -12094,33 +12226,37 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
       run: "b",
       outputs: ["b"],
     });
-    const sdRef = step.if(always.and(x).and(sb.outputs.b.equals("1")))(sd);
+    const sdRef = step.if(x.and(sb.outputs.b.equals("1")))(sd);
     const sc = step({
       id: "bp5_c",
       name: "BP5_C",
-      if: always.and(sdRef.outputs.d.equals("1")),
+      if: sdRef.outputs.d.equals("1"),
       run: "c",
       outputs: ["c"],
     });
-    const sm = step({ id: "bp5_m", name: "BP5_M", run: "m" });
-    const sm3 = step({ id: "bp5_m3", name: "BP5_M3", run: "m3" });
+    const sm0 = step({
+      id: "bp5_m0",
+      name: "BP5_M0",
+      run: "m0",
+      outputs: ["m0"],
+    });
+    const sm = step({ id: "bp5_m", name: "BP5_M", run: "m", outputs: ["m"] });
+    const sm0Ref = sm0.dependsOn(sm);
+    const smRef = sm.dependsOn(sc);
 
     assertThrows(
       () =>
         stepsYaml([
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
-            sa1,
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se1)(sa1),
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se2)(sa2),
+          step.if(x.and(k).and(sm0Ref.outputs.m0.equals("1"))).dependsOn(se0)(
+            sa0,
           ),
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
-            sa2,
+          step.if(x.and(k.not()).and(p).and(smRef.outputs.m.equals("1")))
+            .dependsOn(se3)(sa3),
+          step.if(x.and(k.not()).and(p.not()).and(sm0.outputs.m0.equals("1")))(
+            sa4,
           ),
-          step.if(x.and(ok).and(k)).dependsOn(
-            sm,
-            se0,
-            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
-          )(sa0),
-          step.if(x.and(ok).and(k.not())).dependsOn(sm)(sa3),
-          step.if(x.and(notOk)).dependsOn(sm)(sa4),
         ]),
       Error,
       "Cycle detected in step ordering",
@@ -12130,6 +12266,7 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
   // 6-boundary: 4 absorber-path nodes where 2 (sa0, sa5) are part of the joint
   // injector and 2 (sa1, sa2) are symmetric absorbers (exercises k=2 search)
   {
+    const q = expr("matrix.q").equals("1");
     const sa0 = step({
       id: "bp6_a0",
       name: "BP6_A0",
@@ -12170,26 +12307,32 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
     const se0 = step({
       id: "bp6_e0",
       name: "BP6_E0",
-      if: w.and(sd.outputs.d.equals("1")),
+      if: k.and(sd.outputs.d.equals("1")),
       run: "e0",
     });
     const se5 = step({
       id: "bp6_e5",
       name: "BP6_E5",
-      if: w.and(sd.outputs.d.equals("1")),
+      if: k.not().and(p).and(sd.outputs.d.equals("1")),
       run: "e5",
     });
     const se1 = step({
       id: "bp6_e1",
       name: "BP6_E1",
-      if: always.and(sd.outputs.d.equals("1")),
+      if: sd.outputs.d.equals("1"),
       run: "e1",
     });
     const se2 = step({
       id: "bp6_e2",
       name: "BP6_E2",
-      if: always.and(sd.outputs.d.equals("1")),
+      if: sd.outputs.d.equals("1"),
       run: "e2",
+    });
+    const se3 = step({
+      id: "bp6_e3",
+      name: "BP6_E3",
+      if: k.not().and(p.not()).and(q).and(sd.outputs.d.equals("1")),
+      run: "e3",
     });
     const sb = step({
       id: "bp6_b",
@@ -12204,34 +12347,49 @@ Deno.test("boundary pruning searches intermediate subsets for >=4 boundary nodes
       run: "b",
       outputs: ["b"],
     });
-    const sdRef = step.if(always.and(x).and(sb.outputs.b.equals("1")))(sd);
+    const sdRef = step.if(x.and(sb.outputs.b.equals("1")))(sd);
     const sc = step({
       id: "bp6_c",
       name: "BP6_C",
-      if: always.and(sdRef.outputs.d.equals("1")),
+      if: sdRef.outputs.d.equals("1"),
       run: "c",
       outputs: ["c"],
     });
-    const sm = step({ id: "bp6_m", name: "BP6_M", run: "m" });
-    const sm3 = step({ id: "bp6_m3", name: "BP6_M3", run: "m3" });
+    const sm5 = step({
+      id: "bp6_m5",
+      name: "BP6_M5",
+      run: "m5",
+      outputs: ["m5"],
+    });
+    const sm0 = step({
+      id: "bp6_m0",
+      name: "BP6_M0",
+      run: "m0",
+      outputs: ["m0"],
+    });
+    const sm = step({ id: "bp6_m", name: "BP6_M", run: "m", outputs: ["m"] });
+    const sm5Ref = sm5.dependsOn(sm0);
+    const sm0Ref = sm0.dependsOn(sm);
+    const smRef = sm.dependsOn(sc);
 
     assertThrows(
       () =>
         stepsYaml([
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se1)(
-            sa1,
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se1)(sa1),
+          step.if(x.and(sc.outputs.c.equals("1"))).dependsOn(se2)(sa2),
+          step.if(x.and(k).and(sm0Ref.outputs.m0.equals("1"))).dependsOn(se0)(
+            sa0,
           ),
-          step.if(always.and(x).and(sc.outputs.c.equals("1"))).dependsOn(se2)(
-            sa2,
-          ),
-          step.if(x.and(ok).and(k).and(p)).dependsOn(
-            sm,
-            se0,
-            sm3.dependsOn(step.if(sc.outputs.c.equals("1"))(sm)),
-          )(sa0),
-          step.if(x.and(ok).and(k).and(p.not())).dependsOn(sm, se5)(sa5),
-          step.if(x.and(ok).and(k.not())).dependsOn(sm)(sa3),
-          step.if(x.and(notOk)).dependsOn(sm)(sa4),
+          step.if(x.and(k.not()).and(p).and(sm5Ref.outputs.m5.equals("1")))
+            .dependsOn(se5)(sa5),
+          step.if(
+            x.and(k.not()).and(p.not()).and(q).and(smRef.outputs.m.equals("1")),
+          ).dependsOn(se3)(sa3),
+          step.if(
+            x.and(k.not()).and(p.not()).and(q.not()).and(
+              sm5.outputs.m5.equals("1"),
+            ),
+          )(sa4),
         ]),
       Error,
       "Cycle detected in step ordering",
@@ -12925,8 +13083,8 @@ Deno.test("unconditional target blocks Phase-2 status-check forwarding in propag
           step.dependsOn(e)(a),
         ],
         [
-          step.if(failure)(rS),
-          step.dependsOn(rS)(u),
+          step.dependsOn(rS)(qFailPlain),
+          step.if(conditions.isTrue())(rS),
           step.if(y).dependsOn(
             step.if(y.and(b.outputs.b.equals("1")))(d),
             step.dependsOn(e)(a),
@@ -12939,6 +13097,22 @@ Deno.test("unconditional target blocks Phase-2 status-check forwarding in propag
       assertEquals(out.includes("- name: U_B\n"), false);
       assertEquals(out.includes("steps.u_b.outputs.b"), false);
     }
+
+    // unconditional dependsOn does not block direct-leaf failure() on rS
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(failure)(rS),
+          step.dependsOn(rS)(u),
+          step.if(y).dependsOn(
+            step.if(y.and(b.outputs.b.equals("1")))(d),
+            step.dependsOn(e)(a),
+          )(s),
+          step.dependsOn(e)(a),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 
   // cyclic counterparts: unconditional aOut blocks failure() across direct
@@ -14057,9 +14231,8 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
       );
     }
 
-    // complement-before-absorption order in `getBaseSimContexts`: `x && failure()`
-    // + `x && !failure()` merges to `always() && x` first, leaving
-    // `x && failure() && d.d` resurrectable when `y` arrives
+    // `x && failure()` + `x && !failure()` merges to `always() && x`, which
+    // dominates `success() && x` and absorbs `x && failure() && d.d` cleanly
     const compOrderItems = [
       step.if(y.and(refB.outputs.b.equals("1")))(a),
       step.if(y.and(a.outputs.a.equals("1")))(d),
@@ -14070,11 +14243,9 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
       step.if(y.and(failure))(n),
     ];
     for (const list of [compOrderItems, [...compOrderItems].reverse()]) {
-      assertThrows(
-        () => stepsYaml(list),
-        Error,
-        "Cycle detected in step ordering",
-      );
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.sr_d.outputs.d"), false);
+      assertStringIncludes(out, "always() && matrix.x == '1'");
     }
 
     // un-entered intermediate step does not drop `x && y` under `x`, preserving
@@ -14133,27 +14304,23 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
       );
     }
 
-    // acyclic controls:
-    // 1. an unabsorbed sibling status check `z && failure()` on `n` keeps
-    //    `x && failure() && d.d` absorbed even if `y` arrives
-    const out = stepsYaml([
-      step.if(y.and(refB.outputs.b.equals("1")))(a),
-      step.if(y.and(a.outputs.a.equals("1")))(d),
-      step.if(x)(n),
-      step.if(y.and(failure))(n),
-      step.if(z.and(failure))(n),
-      step.if(x.and(failure).and(d.outputs.d.equals("1")))(n),
-    ]);
-    assertEquals(out.includes("- name: SR_B\n"), false);
-    assertEquals(out.includes("steps.sr_b.outputs.b"), false);
-    assertEquals(
-      out.indexOf("- name: SR_A\n") < out.indexOf("- name: SR_D\n"),
-      true,
+    // 1. separate non-status `x` does not borrow `failure()` from `z && failure()`,
+    //    so `x && failure() && d.d` stays live and the cycle throws
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(y.and(refB.outputs.b.equals("1")))(a),
+          step.if(y.and(a.outputs.a.equals("1")))(d),
+          step.if(x)(n),
+          step.if(y.and(failure))(n),
+          step.if(z.and(failure))(n),
+          step.if(x.and(failure).and(d.outputs.d.equals("1")))(n),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
     );
 
-    // 2. non-vacuous acyclic controls hung off a mutually-resurrected `fa -> fb`
-    //    scaffold (where a false `true` from `canReachInSim` leaves phantom
-    //    `fb -> fd` live in `curSim` and throws a cycle)
+    // 2. non-vacuous acyclic controls
     const ok = conditions.status.success();
     const notOk = ok.not();
     const always = conditions.status.always();
@@ -14170,9 +14337,8 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
     const fc = step({ id: "sr_fc", name: "SR_FC", run: "c", outputs: ["c"] });
     const fd = step({ id: "sr_fd", name: "SR_FD", run: "d", outputs: ["d"] });
 
-    // 2a. non-step complement merge `p && u.u || p && !u.u` -> `p` stays in
-    //     base contexts so unrelated `z` from `fa -> fb -> nMerge` does not
-    //     falsely resurrect `p && failure() && fd.d`
+    // 2a. non-step complement merge `p && u.u || p && !u.u` -> `p` drops `SR_U`
+    //     while `always() && x` on `fb` and `always() && w` on `fc` keep the graph acyclic
     const nMerge = step({ id: "sr_nm2", name: "SR_NM2", run: "nm2" });
     const outNonStepMerge = stepsYaml([
       step.if(x.and(notOk).and(fb.outputs.b.equals("1")))(fa),
@@ -14190,20 +14356,17 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
       step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
     ]);
     assertEquals(outNonStepMerge.includes("- name: SR_U\n"), false);
-    assertEquals(outNonStepMerge.includes("steps.sr_fd.outputs.d"), false);
     assertEquals(
-      outNonStepMerge.indexOf("- name: SR_FA\n") <
-          outNonStepMerge.indexOf("- name: SR_FC\n") &&
-        outNonStepMerge.indexOf("- name: SR_FC\n") <
-          outNonStepMerge.indexOf("- name: SR_FD\n"),
+      outNonStepMerge.indexOf("- name: SR_FC\n") <
+          outNonStepMerge.indexOf("- name: SR_FD\n") &&
+        outNonStepMerge.indexOf("- name: SR_FD\n") <
+          outNonStepMerge.indexOf("- name: SR_NM2\n"),
       true,
     );
 
     // 2b. tautologies with absorbed status checks (`k || !k || (failure() && u.u)`,
     //     `true || (failure() && u.u)`, and `u.u || !u.u || (failure() && v.v)`)
-    //     preserve `always()` when only non-status `p` (Phase 1) and `y`
-    //     (`canReachInSim`) arrive on `nAlways`, while `fb -> fb2` carries
-    //     `y && x && !ok` to trigger phantom `fb2 -> fd` if `fa -> fb` is kept
+    //     on `nAlways` (`always() || fd.d`) drop `u`, `v`, and `fd.d` cleanly
     const nAlways = step({
       id: "sr_na",
       name: "SR_NA",
@@ -14243,10 +14406,8 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
       assertEquals(outAlways.includes("- name: SR_V\n"), false);
       assertEquals(outAlways.includes("steps.sr_fd.outputs.d"), false);
       assertEquals(
-        outAlways.indexOf("- name: SR_FA\n") <
-            outAlways.indexOf("- name: SR_FC\n") &&
-          outAlways.indexOf("- name: SR_FC\n") <
-            outAlways.indexOf("- name: SR_FD\n"),
+        outAlways.indexOf("- name: SR_FC\n") <
+          outAlways.indexOf("- name: SR_FD\n"),
         true,
       );
     }
@@ -14276,16 +14437,15 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
     assertEquals(outPreMerge.includes("- name: SR_U\n"), false);
     assertEquals(outPreMerge.includes("steps.sr_fd.outputs.d"), false);
     assertEquals(
-      outPreMerge.indexOf("- name: SR_FA\n") <
-          outPreMerge.indexOf("- name: SR_FC\n") &&
+      outPreMerge.indexOf("- name: SR_FB\n") <
+          outPreMerge.indexOf("- name: SR_FA\n") &&
         outPreMerge.indexOf("- name: SR_FC\n") <
           outPreMerge.indexOf("- name: SR_FD\n"),
       true,
     );
 
-    // 2d. raw `basePhase1` (`x && ok && fd.d` under `x && ok`) does not phantom-
-    //     resurrect when `fa -> fb -> fb2` delivers both `x && !ok` and an
-    //     absorbed `x && !ok && z && fd.d`
+    // 2d. `always() && x` on `fb2` absorbs both `x && ok && fd.d` and
+    //     `x && !ok && z && fd.d`, dropping `fd.d` cleanly
     const refFB = step.dependsOn(
       fb2,
       step.if(z.and(fd.outputs.d.equals("1")))(fb2),
@@ -14300,13 +14460,10 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
       step.if(x.and(notOk))(fc),
       step.if(w.and(notOk).and(fc.outputs.c.equals("1")))(fd),
     ]);
-    assertEquals(outNoPhantom.includes("- name: SR_FB\n"), false);
     assertEquals(outNoPhantom.includes("steps.sr_fd.outputs.d"), false);
     assertEquals(
-      outNoPhantom.indexOf("- name: SR_FA\n") <
-          outNoPhantom.indexOf("- name: SR_FC\n") &&
-        outNoPhantom.indexOf("- name: SR_FC\n") <
-          outNoPhantom.indexOf("- name: SR_FD\n"),
+      outNoPhantom.indexOf("- name: SR_FC\n") <
+        outNoPhantom.indexOf("- name: SR_FD\n"),
       true,
     );
 
@@ -14570,6 +14727,8 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
         );
       }
 
+      // separate non-status `x` on `cD` and `p && k` on `cSn` do not borrow
+      // `failure()`, so both controls detect genuine cycles
       for (
         const [prefix, mode] of [
           ["sr_nm", "noMerge"],
@@ -14578,19 +14737,16 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
       ) {
         const items = buildControlItems(prefix, mode);
         for (const list of [items, [...items].reverse()]) {
-          const outCtrl = stepsYaml(list);
-          assertEquals(outCtrl.includes("- name: SR_CSB\n"), false);
-          assertEquals(
-            outCtrl.includes(`steps.${prefix}_sd.outputs.d`),
-            false,
+          assertThrows(
+            () => stepsYaml(list),
+            Error,
+            "Cycle detected in step ordering",
           );
         }
       }
 
-      // shadowed `addExtraDep`: an already-unconditional `simEntry.deps` edge
-      // (`m -> d`) ignores a redundant conditional `refM` edge (`sq.q`) instead
-      // of forwarding `sim.propagatedOf(m)` (`y`) down it to trigger a phantom
-      // cycle
+      // separate non-status `x` on `sD` does not borrow `failure()` from
+      // `w && failure()`, so `x && failure() && sSd.d` stays live and throws
       {
         const sSa = step({
           id: "sr_sha",
@@ -14644,13 +14800,10 @@ Deno.test("canReachInSim detects status-check resurrection cycles across simEntr
           step.if(x.and(failure).and(sSd.outputs.d.equals("1")))(sD),
         ];
         for (const list of [items, [...items].reverse()]) {
-          const outShadow = stepsYaml(list);
-          assertEquals(outShadow.includes("- name: SR_SHB\n"), false);
-          assertEquals(outShadow.includes("steps.sr_shd.outputs.d"), false);
-          assertEquals(
-            outShadow.indexOf("- name: SR_SHX\n") <
-              outShadow.indexOf("- name: SR_SHM\n"),
-            true,
+          assertThrows(
+            () => stepsYaml(list),
+            Error,
+            "Cycle detected in step ordering",
           );
         }
       }
@@ -14718,24 +14871,33 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
     assertEquals(kept.includes("failure()"), true);
     assertEquals(kept.includes("- name: FOC_B3\n"), true);
 
-    // sibling y && failure() (absorbed by y in pass1, preserved in pass2)
-    // supplies the status-check cover so b is dropped while failure() stays
+    // explicit status covers (`always() && z`, `always() && x`, `y && failure()`)
+    // absorb the nested disjunction while separate non-status encounters keep b live
+    const always = conditions.status.always();
     const dropped = stepsYaml([
+      step.if(always.and(x))(d),
+      step.if(y)(d),
+      step.if(y.and(failure))(d),
+      step.if(always.and(z))(d),
+      step.if(z.or(x.or(y).and(failure)).and(b.outputs.b.equals("1")))(d),
+    ]);
+    assertEquals(dropped.includes("- name: FOC_B3\n"), false);
+    assertEquals(dropped.includes("failure()"), true);
+
+    const separateKept = stepsYaml([
       step.if(x)(d),
       step.if(y)(d),
       step.if(y.and(failure))(d),
       step.if(z)(d),
       step.if(z.or(x.or(y).and(failure)).and(b.outputs.b.equals("1")))(d),
     ]);
-    assertEquals(dropped.includes("- name: FOC_B3\n"), false);
-    assertEquals(dropped.includes("failure()"), true);
+    assertEquals(separateKept.includes("- name: FOC_B3\n"), true);
+    assertEquals(separateKept.includes("failure()"), true);
 
-    // deeper branch supplies the status-check cover in pass2 even after a
-    // direct non-status cover matches (`q` forces pass2; `x` matches before
-    // `statusSub` expands `p || q` to reach `q && failure()`)
+    // deeper branch supplies the status-check cover across nested disjunctions
     const deepStatus = stepsYaml([
-      step.if(z)(d),
-      step.if(x)(d),
+      step.if(z.and(failure))(d),
+      step.if(x.and(failure))(d),
       step.if(q)(d),
       step.if(q.and(failure))(d),
       step.if(z.or(p.or(q).and(x)).and(failure).and(b.outputs.b.equals("1")))(
@@ -14745,11 +14907,10 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
     assertEquals(deepStatus.includes("- name: FOC_B3\n"), false);
     assertEquals(deepStatus.includes("failure()"), true);
 
-    // fallback path: first disjunct `(x || y)` has a non-status cover in pass2,
-    // so coverConjunction keeps searching `(p || q)` to find `(x || y) && p && failure()`
+    // fallback path across `(x || y) && (p || q) && failure() && b.b`
     const fallbackStatus = stepsYaml([
-      step.if(x)(d),
-      step.if(y)(d),
+      step.if(x.and(failure))(d),
+      step.if(y.and(failure))(d),
       step.if(p)(d),
       step.if(q)(d),
       step.if(x.or(y).and(p).and(failure))(d),
@@ -14760,9 +14921,7 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
     assertEquals(fallbackStatus.includes("- name: FOC_B3\n"), false);
     assertEquals(fallbackStatus.includes("failure()"), true);
 
-    // deferred statusSub in pass2: matching non-status `bigAnd4 && p` first
-    // does not burn budget expanding `bigAnd4` before `(q || r) && k` supplies
-    // the status-check cover `bigAnd4 && r && failure()`
+    // deferred statusSub across `bigAnd4 && (p || ((q || r) && k)) && failure() && b.b`
     const r = expr("matrix.r").equals("1");
     let bigAnd4 = expr("matrix.p0").equals("1").or(
       expr("matrix.q0").equals("1"),
@@ -14773,8 +14932,8 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
       );
     }
     const deferredStatus = stepsYaml([
-      step.if(bigAnd4.and(p))(d),
-      step.if(bigAnd4.and(q))(d),
+      step.if(bigAnd4.and(p).and(failure))(d),
+      step.if(bigAnd4.and(q).and(failure))(d),
       step.if(bigAnd4.and(r))(d),
       step.if(bigAnd4.and(r).and(failure))(d),
       step.if(
@@ -14796,9 +14955,9 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
     });
     const untypedP1 = expr("steps.foc_p1.outputs.p").equals("1");
     const outDirectDepth1 = stepsYaml([
-      step.if(z)(d),
-      step.if(untypedP1.or(q))(d),
-      step.if(x)(d),
+      step.if(z.and(failure))(d),
+      step.if(untypedP1.or(q).and(failure))(d),
+      step.if(x.and(failure))(d),
       step.if(q)(d),
       step.if(q.and(failure))(d),
       step.if(
@@ -14824,8 +14983,8 @@ Deno.test("findOrCover absorbs nested and multi-disjunct OR-in-AND branches whil
     });
     const untypedP0 = expr("steps.foc_p0.outputs.p").equals("1");
     const outDirectDepth0 = stepsYaml([
-      step.if(untypedP0.or(q))(d),
-      step.if(x)(d),
+      step.if(untypedP0.or(q).and(failure))(d),
+      step.if(x.and(failure))(d),
       step.if(q)(d),
       step.if(q.and(failure))(d),
       step.if(
@@ -15181,8 +15340,25 @@ Deno.test("shared external and in-scope diamond roots absorb preserved edges wit
       dropped: "ESR_B3",
       bId: "esr_b3",
     },
-    {
-      items: [
+  ];
+  for (const { items, dropped, bId } of acyclicCases) {
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes(`- name: ${dropped}\n`), false);
+      assertEquals(out.includes(`steps.${bId}.outputs.b`), false);
+      assertEquals(
+        out.indexOf("- name: ESR_D\n") < out.indexOf("- name: ESR_E\n") &&
+          out.indexOf("- name: ESR_E\n") < out.indexOf("- name: ESR_A\n"),
+        true,
+      );
+    }
+  }
+
+  // independent direct-leaf `pCond && failure() && dRefConj.d` is live on `a2`
+  // without `r`/`r2` because bare `pCond` only covers `success() && pCond`
+  for (
+    const list of [
+      [
         step.if(pCond)(a2),
         step.if(u1.and(failure))(a2),
         step.if(u2.and(failure))(a2),
@@ -15196,21 +15372,27 @@ Deno.test("shared external and in-scope diamond roots absorb preserved edges wit
           step.if(pCond.and(k.not()).and(failure))(a3.dependsOn(e2)),
         )(r2),
       ],
-      dropped: "ESR_B3",
-      bId: "esr_b3",
-    },
-  ];
-  for (const { items, dropped, bId } of acyclicCases) {
-    for (const list of [items, [...items].reverse()]) {
-      const out = stepsYaml(list);
-      assertEquals(out.includes(`- name: ${dropped}\n`), false);
-      assertEquals(out.includes(`steps.${bId}.outputs.b`), false);
-      assertEquals(
-        out.indexOf("- name: ESR_D\n") < out.indexOf("- name: ESR_E\n") &&
-          out.indexOf("- name: ESR_E\n") < out.indexOf("- name: ESR_A\n"),
-        true,
-      );
-    }
+      [
+        step.dependsOn(
+          step.if(u2)(a2),
+          step.if(pCond.and(k.not()).and(failure))(a3.dependsOn(e2)),
+        )(r2),
+        step.dependsOn(
+          step.if(u1)(a2),
+          step.if(pCond.and(k).and(failure))(a.dependsOn(e)),
+        )(r),
+        step.if(pCond.and(failure).and(dRefConj.outputs.d.equals("1")))(a2),
+        step.if(u2.and(failure))(a2),
+        step.if(u1.and(failure))(a2),
+        step.if(pCond)(a2),
+      ],
+    ]
+  ) {
+    assertThrows(
+      () => stepsYaml(list),
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 
   // cyclic counterparts that must continue throwing:
@@ -16077,11 +16259,18 @@ Deno.test("causalStopNodes keeps overlapping contributing predecessors via minim
     },
     {
       items: [
-        step.if(x.and(k)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a1),
+        step.if(x.and(k).and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(
+          a1,
+        ),
         step.if(w.and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a1),
-        step.if(x.and(k)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a3),
+        step.if(x.and(k).and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(
+          a3,
+        ),
         step.if(z.and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a3),
-        step.if(x.and(k.not())).dependsOn(m2.dependsOn(sM1.nRef), e2)(a2),
+        step.if(x.and(k.not()).and(failure)).dependsOn(
+          m2.dependsOn(sM1.nRef),
+          e2,
+        )(a2),
         step.if(p.and(failure))(e2),
       ],
       dropped: sM1.bName,
@@ -16099,6 +16288,27 @@ Deno.test("causalStopNodes keeps overlapping contributing predecessors via minim
         true,
       );
     }
+  }
+
+  // non-status `x && k` and `x && !k` do not borrow `failure()` from
+  // `w && failure()` / `z && failure()` / `p && failure()`
+  for (
+    const list of [
+      [
+        step.if(x.and(k)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a1),
+        step.if(w.and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a1),
+        step.if(x.and(k)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a3),
+        step.if(z.and(failure)).dependsOn(m1.dependsOn(sM1.nRef), e1)(a3),
+        step.if(x.and(k.not())).dependsOn(m2.dependsOn(sM1.nRef), e2)(a2),
+        step.if(p.and(failure))(e2),
+      ],
+    ]
+  ) {
+    assertThrows(
+      () => stepsYaml(list),
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 
   // cyclic counterparts:
@@ -16372,7 +16582,7 @@ Deno.test("simplifyOrConditions simplifies nested disjunctions, factored remaind
     assertEquals(out.includes("always()"), false);
     assertStringIncludes(
       out,
-      `- name: NOR_T4\n        id: nor_t4\n        if: matrix.x == '1' || (matrix.x == '1' && matrix.y == '1' && failure() && steps.nor_chk4.outputs.ok == '1')`,
+      `- name: NOR_T4\n        id: nor_t4\n        if: matrix.x == '1' && (success() || (matrix.y == '1' && failure() && steps.nor_chk4.outputs.ok == '1'))`,
     );
     assertStringIncludes(out, "- name: NOR_Chk4\n        id: nor_chk4");
 
@@ -17828,10 +18038,12 @@ Deno.test("factoring, complement merge, and absorption transfer matching leaf so
         ),
       )(t),
     ],
-    // 4. extractCommonFactors remainder tautology preserving status sub-branch
+    // 4. extractCommonFactors remainder tautology with always() absorbs status sub-branch
     [
-      step.if(shared.and(k).and(p))(t),
-      step.if(shared.and(k.and(p.not()).or(k.not())))(t),
+      step.if(shared.and(conditions.status.always()).and(k).and(p))(t),
+      step.if(
+        shared.and(conditions.status.always()).and(k.and(p.not()).or(k.not())),
+      )(t),
       step.if(shared.and(failure.or(typedChk.and(dropLeaf))))(t),
     ],
     // 5. tryComplementMerge with typed leaf inside cancelled complementary term
@@ -18104,7 +18316,7 @@ Deno.test("runAbsorptionPass re-runs Phase B OR-cover after Phase B and Phase C 
         "matrix.a == '1' || matrix.b == '1'",
       ).if(failure).if(cyc.outputs.v.equals("1"))(c),
       step.if(untypedChk.or(m).and(a).and(failure))(c),
-      step.if(p.or(q).and(b))(c),
+      step.if(p.or(q).and(b).and(failure))(c),
       step.if(r.and(u.or(v)).and(failure))(c),
       step.if(r.and(u.or(v)))(c),
       step.if(
@@ -18127,6 +18339,27 @@ Deno.test("runAbsorptionPass re-runs Phase B OR-cover after Phase B and Phase C 
         true,
       );
     }
+    // separate non-status `p || q && b` keeps PB_Cyc3 live when failure() && b && !a
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(typedRefChk.or(m)).if(p.or(q)).if(
+            "matrix.a == '1' || matrix.b == '1'",
+          ).if(failure).if(cyc.outputs.v.equals("1"))(c),
+          step.if(untypedChk.or(m).and(a).and(failure))(c),
+          step.if(p.or(q).and(b))(c),
+          step.if(r.and(u.or(v)).and(failure))(c),
+          step.if(r.and(u.or(v)))(c),
+          step.if(
+            r.and(m).and(p).and(u).and(a.or(b)).and(failure).and(
+              cyc.outputs.v.equals("1"),
+            ),
+          )(c),
+          step.if(untypedChk.or(m).and(a))(c),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 
   // 4. immediate propagation of Phase A donors during Phase B preserves outer
@@ -18504,12 +18737,17 @@ Deno.test("coversCondition preserves wrapper-only sources when checking status-c
       }).toYamlString();
     };
 
-    for (const mode of ["wrapped", "dup", "orwrap"] as const) {
-      const out = runCollectCase(mode);
-      assertStringIncludes(out, "needs:\n      - cw_j_src");
-      assertEquals(out.includes("- name: CW_B6\n"), false);
-    }
-    for (const mode of ["unwrapped", "or_unwrapped"] as const) {
+    // m6's bare `x` does not borrow `failure()` from a1's `q && failure()`, so
+    // `a1` is not part of `m6`'s cover and every mode detects the cycle
+    for (
+      const mode of [
+        "wrapped",
+        "dup",
+        "orwrap",
+        "unwrapped",
+        "or_unwrapped",
+      ] as const
+    ) {
       assertThrows(
         () => runCollectCase(mode),
         Error,
@@ -20902,6 +21140,22 @@ Deno.test("coversCondition does not let subsumed status branches synthesize alwa
         step.if(x.and(failure.not())).dependsOn(m)(a2),
       ],
     }),
+    // non-status tautology `k || !k` paired with `z && failure()` evaluates to
+    // `success() || (z && failure())` and does not cover `a && failure()`
+    buildProbe("csa_ok_z", {
+      extraItems: (m, a1, a2) => [
+        step.if(k.and(p.or(p.not()))).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a1),
+        step.if(z.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
+    buildProbe("csa_ok_pre_z", {
+      extraItems: (m, a1, a2) => [
+        step.if(k).dependsOn(m)(a1),
+        step.if(k.not()).dependsOn(m)(a1),
+        step.if(z.and(failure)).dependsOn(m)(a2),
+      ],
+    }),
   ];
   for (const items of cyclicCases) {
     for (const list of [items, [...items].reverse()]) {
@@ -20913,31 +21167,10 @@ Deno.test("coversCondition does not let subsumed status branches synthesize alwa
     }
   }
 
-  // 2. acyclic counterparts: unsubsumed `z && failure()` (paired with either
-  //    post-expansion or pre-expansion tautology) or explicit `always()` still
-  //    legitimately covers `a && failure()`
+  // 2. acyclic counterparts: explicit `always()` or complementary status pair
+  //    legitimately covers the status-check need
   for (
     const [prefix, items] of [
-      [
-        "csa_ok_z",
-        buildProbe("csa_ok_z", {
-          extraItems: (m, a1, a2) => [
-            step.if(k.and(p.or(p.not()))).dependsOn(m)(a1),
-            step.if(k.not()).dependsOn(m)(a1),
-            step.if(z.and(failure)).dependsOn(m)(a2),
-          ],
-        }),
-      ],
-      [
-        "csa_ok_pre_z",
-        buildProbe("csa_ok_pre_z", {
-          extraItems: (m, a1, a2) => [
-            step.if(k).dependsOn(m)(a1),
-            step.if(k.not()).dependsOn(m)(a1),
-            step.if(z.and(failure)).dependsOn(m)(a2),
-          ],
-        }),
-      ],
       [
         "csa_ok_alw",
         buildProbe("csa_ok_alw", {
@@ -20950,8 +21183,8 @@ Deno.test("coversCondition does not let subsumed status branches synthesize alwa
       [
         "csa_ok_comp",
         buildProbe("csa_ok_comp", {
-          needCond: a.and(x).and(cancelled),
-          pCovCond: z.or(a.and(x).and(cancelled)),
+          needCond: a.and(x).and(always),
+          pCovCond: z.or(a.and(x).and(always)),
           extraItems: (m, a1, a2) => [
             step.if(x.and(failure)).dependsOn(m)(a1),
             step.if(x.and(failure.not())).dependsOn(m)(a2),
@@ -21217,37 +21450,25 @@ Deno.test("findMinimal and forwardPropGroup match factored and merged suppressor
       }
     }
 
+    // separate non-status `f && p` does not subsume `f && p && failure() && a2RefConj.a2`,
+    // so `pConj` independently injects `a2RefConj` without `r`/`r2`
     for (
-      const { prefix, items } of [
-        {
-          prefix: "fms_ok",
-          items: buildFindMinimalCase("fms_ok", { factor: x, r2Absorbs: true }),
-        },
-        {
-          prefix: "fms_or_ok",
-          items: buildFindMinimalCase("fms_or_ok", {
-            factor: x,
-            mergedSuppressors: true,
-            r2OrStatus: true,
-            r2Absorbs: true,
-          }),
-        },
-        {
-          prefix: "fms_ms_ok",
-          items: buildMultiSourceRootCase("fms_ms_ok", true),
-        },
+      const items of [
+        buildFindMinimalCase("fms_ok", { factor: x, r2Absorbs: true }),
+        buildFindMinimalCase("fms_or_ok", {
+          factor: x,
+          mergedSuppressors: true,
+          r2OrStatus: true,
+          r2Absorbs: true,
+        }),
+        buildMultiSourceRootCase("fms_ms_ok", true),
       ]
     ) {
       for (const list of [items, [...items].reverse()]) {
-        const out = stepsYaml(list);
-        assertEquals(out.includes(`- name: ${prefix}_B\n`), false);
-        assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
-        assertEquals(
-          out.indexOf(`- name: ${prefix}_D\n`) <
-              out.indexOf(`- name: ${prefix}_E\n`) &&
-            out.indexOf(`- name: ${prefix}_E\n`) <
-              out.indexOf(`- name: ${prefix}_A\n`),
-          true,
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
         );
       }
     }
@@ -24708,11 +24929,24 @@ Deno.test("restrictNeedToForwarded strips status on over-cap unexpanded ORs when
       )(p2),
     ];
     for (const list of [items, [...items].reverse()]) {
-      assertThrows(
-        () => stepsYaml(list),
-        Error,
-        "Cycle detected in step ordering",
-      );
+      if (withSubsumedComp) {
+        // `(a && failure()) || (a && !failure())` merges to `always() && a`,
+        // dominating bare `a` on `n.config.if` so `gp` supplies an explicit cover
+        const out = stepsYaml(list);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_C\n`) &&
+            out.indexOf(`- name: ${prefix}_C\n`) <
+              out.indexOf(`- name: ${prefix}_B\n`),
+          true,
+        );
+      } else {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
     }
   }
 
@@ -24732,7 +24966,9 @@ Deno.test("restrictNeedToForwarded strips status on over-cap unexpanded ORs when
       ],
       outputs: { ok: expr("steps.out.outputs.ok") },
     });
-    const inner = k.and(failure).or(k.and(cancelled));
+    const inner = mode === "pre_synth"
+      ? k.and(conditions.status.always())
+      : k.and(failure).or(k.and(cancelled));
     const rawNeg = new ExpressionValue(inner.toExpression(), buildJob).not();
     const wrapperJobOr = inner.not().and(rawNeg).not();
 
@@ -25240,11 +25476,24 @@ Deno.test("narrowToUncovered strips edge- and config-supplied status checks from
       )(p3),
     ];
     for (const list of [items, [...items].reverse()]) {
-      assertThrows(
-        () => stepsYaml(list),
-        Error,
-        "Cycle detected in step ordering",
-      );
+      if (withSubsumedComp) {
+        // `(a && failure()) || (a && !failure())` merges to `always() && a`,
+        // dominating bare `a` on `n.config.if` so `gp` supplies an explicit cover
+        const out = stepsYaml(list);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_C\n`) &&
+            out.indexOf(`- name: ${prefix}_C\n`) <
+              out.indexOf(`- name: ${prefix}_B\n`),
+          true,
+        );
+      } else {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
     }
   }
 });
@@ -25431,11 +25680,22 @@ Deno.test("restrictNeedToForwarded verifies direct status cover on non-over-cap 
       )(p2),
     ];
     for (const list of [items, [...items].reverse()]) {
-      assertThrows(
-        () => stepsYaml(list),
-        Error,
-        "Cycle detected in step ordering",
-      );
+      if (withSubsumedComp) {
+        const out = stepsYaml(list);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_C\n`) &&
+            out.indexOf(`- name: ${prefix}_C\n`) <
+              out.indexOf(`- name: ${prefix}_B\n`),
+          true,
+        );
+      } else {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
     }
   }
 
@@ -25983,11 +26243,22 @@ Deno.test("causalStopNodes candidateCovers prevents contributing branch subsets 
       )(p3),
     ];
     for (const list of [items, [...items].reverse()]) {
-      assertThrows(
-        () => stepsYaml(list),
-        Error,
-        "Cycle detected in step ordering",
-      );
+      if (withSubsumedComp) {
+        const out = stepsYaml(list);
+        assertEquals(
+          out.indexOf(`- name: ${prefix}_D\n`) <
+              out.indexOf(`- name: ${prefix}_C\n`) &&
+            out.indexOf(`- name: ${prefix}_C\n`) <
+              out.indexOf(`- name: ${prefix}_B\n`),
+          true,
+        );
+      } else {
+        assertThrows(
+          () => stepsYaml(list),
+          Error,
+          "Cycle detected in step ordering",
+        );
+      }
     }
   }
 
@@ -27189,31 +27460,27 @@ Deno.test("causalStopNodes contributing groups by raw forwarded structure and gu
         ];
 
         for (const list of [items, [...items].reverse()]) {
-          if (qeOnExplicit) {
-            const out = stepsYaml(list);
-            assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
-            assertEquals(
-              out.indexOf(`- name: ${prefix}_D\n`) <
-                  out.indexOf(`- name: ${prefix}_E\n`) &&
-                out.indexOf(`- name: ${prefix}_E\n`) <
-                  out.indexOf(`- name: ${prefix}_Q\n`) &&
-                out.indexOf(`- name: ${prefix}_Q\n`) <
-                  out.indexOf(`- name: ${prefix}_P2\n`) &&
-                out.indexOf(`- name: ${prefix}_P2\n`) <
-                  out.indexOf(`- name: ${prefix}_B\n`) &&
-                out.indexOf(`- name: ${prefix}_C\n`) <
-                  out.indexOf(`- name: ${prefix}_M\n`) &&
-                out.indexOf(`- name: ${prefix}_M\n`) <
-                  out.indexOf(`- name: ${prefix}_B\n`),
-              true,
-            );
-          } else {
-            assertThrows(
-              () => stepsYaml(list),
-              Error,
-              "Cycle detected in step ordering",
-            );
-          }
+          // `pCov`'s `x || y` carries implicit `success()` and does not subsume
+          // `p1`'s `x && failure()` + `x && !failure()` (`always() && x`), so
+          // both `p1` and `p2` are valid explicit covers of `x && cancelled()`
+          const out = stepsYaml(list);
+          assertEquals(out.includes(`steps.${prefix}_b.outputs.b`), false);
+          const qeOwner = qeOnExplicit ? `${prefix}_P2` : `${prefix}_P1`;
+          assertEquals(
+            out.indexOf(`- name: ${prefix}_D\n`) <
+                out.indexOf(`- name: ${prefix}_E\n`) &&
+              out.indexOf(`- name: ${prefix}_E\n`) <
+                out.indexOf(`- name: ${prefix}_Q\n`) &&
+              out.indexOf(`- name: ${prefix}_Q\n`) <
+                out.indexOf(`- name: ${qeOwner}\n`) &&
+              out.indexOf(`- name: ${qeOwner}\n`) <
+                out.indexOf(`- name: ${prefix}_B\n`) &&
+              out.indexOf(`- name: ${prefix}_C\n`) <
+                out.indexOf(`- name: ${prefix}_M\n`) &&
+              out.indexOf(`- name: ${prefix}_M\n`) <
+                out.indexOf(`- name: ${prefix}_B\n`),
+            true,
+          );
         }
       }
     }
@@ -27611,8 +27878,9 @@ Deno.test("dependsOn edges preserve status-check guards alongside unguarded edge
   }
 
   // 4. unconditional owner preservation:
-  //    (a) unconditional owner without `config.if` still makes `c` unconditional
-  //        and blocks status-check propagation on `c`
+  //    (a) unconditional dependsOn combines with sibling failure() as
+  //        `success() || failure()` (while a direct unconditional leaf blocks
+  //        dependsOn failure() propagation)
   //    (b) unconditional owner with `config.if = x` still forwards both `x` and
   //        `x && failure()` down `dependsOn(c, step.if(failure)(c))`
   for (const order of ["unguarded_first", "status_first"] as const) {
@@ -27634,7 +27902,21 @@ Deno.test("dependsOn edges preserve status-check guards alongside unguarded edge
       step.if(z.and(failure))(c1),
     ]);
     assertEquals(
-      outPlain.includes(`id: de_uncond_plain_c_${order}\n        run: c`),
+      outPlain.includes(
+        `id: de_uncond_plain_c_${order}\n        if: ${
+          order === "unguarded_first"
+            ? "success() || failure()"
+            : "failure() || success()"
+        }\n        run: c`,
+      ),
+      true,
+    );
+    const outLeaf = stepsYaml([
+      o1.dependsOn(...deps1),
+      c1,
+    ]);
+    assertEquals(
+      outLeaf.includes(`id: de_uncond_plain_c_${order}\n        run: c`),
       true,
     );
 
@@ -27947,18 +28229,14 @@ Deno.test("dependsOn edges preserve status-check guards alongside unguarded edge
       step.if(p)(sD2),
       step.if(p.and(failure).and(sSq.outputs.q.equals("1")))(sD2),
     ];
+    // separate non-status `p` does not borrow `failure()` from `y && failure()`,
+    // so `p && failure() && sSq.q` stays live on `sD2` and both variants throw
     for (const list of [items, [...items].reverse()]) {
-      if (withRef) {
-        assertThrows(
-          () => stepsYaml(list),
-          Error,
-          "Cycle detected in step ordering",
-        );
-      } else {
-        const out = stepsYaml(list);
-        assertEquals(out.includes(`- name: ${prefix}_SB\n`), false);
-        assertEquals(out.includes(`steps.${prefix}_sd.outputs.d`), false);
-      }
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
     }
   }
 
@@ -29235,19 +29513,26 @@ Deno.test("restrictNeedToForwarded resolves depth-3+ split-status diamonds and p
       )(p1),
       step.if(x.and(big).and(failure)).dependsOn(nRef)(p2),
     ];
+    // `gp -> m -> {failure(), !failure()} -> n -> c` directly covers both
+    // `failure()` and `cancelled()` (`!failure()` implies `cancelled()`), so
+    // `gp` reaches `e1` and absorbs `b` on `d`
     for (const list of [items, [...items].reverse()]) {
-      assertThrows(
-        () =>
-          workflow({
-            name: "test",
-            on: {},
-            jobs: [
-              buildJob,
-              { id: "j", runsOn: "ubuntu-latest", steps: list },
-            ],
-          }).toYamlString(),
-        Error,
-        "Cycle detected in step ordering",
+      const out = workflow({
+        name: "test",
+        on: {},
+        jobs: [
+          buildJob,
+          { id: "j", runsOn: "ubuntu-latest", steps: list },
+        ],
+      }).toYamlString();
+      assertEquals(out.includes(`- name: ${prefix}_D\n`), true);
+      assertEquals(out.includes(`- name: ${prefix}_C\n`), true);
+      assertEquals(
+        out.indexOf(`- name: ${prefix}_D\n`) <
+            out.indexOf(`- name: ${prefix}_C\n`) &&
+          out.indexOf(`- name: ${prefix}_C\n`) <
+            out.indexOf(`- name: ${prefix}_B\n`),
+        true,
       );
     }
   }
@@ -29746,7 +30031,7 @@ Deno.test("causalStopNodes prefers direct-status branch covers over partially ov
     const m2 = step({ id: `${prefix}_m2`, name: `${prefix}_M2`, run: "m2" });
     const gpRef = gp.dependsOn(
       step.if(z.and(b).and(cancelled))(m1.dependsOn(nRef)),
-      step.if(z.and(b.not()))(m1.dependsOn(nRef)),
+      step.if(z.and(b.not()).and(cancelled))(m1.dependsOn(nRef)),
       step.if(k.and(cancelled))(e1),
       step.if(z.and(b.not()))(e1),
       step.if(y)(e2),
@@ -30364,5 +30649,561 @@ Deno.test("propsCoversWithDirectStatus allows paired mixed-status postNonStatus 
         true,
       );
     }
+  }
+});
+
+Deno.test("separate step encounters materialize implicit success() alongside status checks and preserve status lattice", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const c = expr("matrix.c").equals("1");
+  const always = conditions.status.always();
+  const success = conditions.status.success();
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. isTrue() + (b && always()) stays `success() || (b && always())`
+  {
+    const dep = step({ name: "Dep", run: "dep" });
+    const out = stepsYaml([
+      step.dependsOn(dep)({ name: "A", run: "a" }),
+      step.dependsOn(dep).if(b.and(always))({ name: "B", run: "b" }),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: Dep\n        if: success() || (matrix.b == '1' && always())\n        run: dep",
+    );
+  }
+
+  // 2. a + (a && b && always()) factors to `a && (success() || (b && always()))`
+  {
+    const s = step({ name: "S", run: "s" });
+    const out = stepsYaml([
+      step.if(a)(s),
+      step.if(a.and(b).and(always))(s),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: S\n        if: matrix.a == '1' && (success() || (matrix.b == '1' && always()))\n        run: s",
+    );
+  }
+
+  // 3. a + (a && failure()) -> `a && (success() || failure())`
+  {
+    const s = step({ name: "S", run: "s" });
+    const out = stepsYaml([
+      step.if(a)(s),
+      step.if(a.and(failure))(s),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: S\n        if: matrix.a == '1' && (success() || failure())\n        run: s",
+    );
+  }
+
+  // 4. a + (b && failure()) -> `(success() && a) || (b && failure())`
+  {
+    const s = step({ name: "S", run: "s" });
+    const out = stepsYaml([
+      step.if(a)(s),
+      step.if(b.and(failure))(s),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: S\n        if: (success() && matrix.a == '1') || (matrix.b == '1' && failure())\n        run: s",
+    );
+  }
+
+  // 5. a + !a + failure() -> `success() || failure()` (never widens to always())
+  {
+    const s = step({ name: "S", run: "s" });
+    const out = stepsYaml([
+      step.if(a)(s),
+      step.if(a.not())(s),
+      step.if(failure)(s),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: S\n        if: success() || failure()\n        run: s",
+    );
+  }
+
+  // 6. 3-bit status lattice subsumption: `always() && a` dominates `a`,
+  //    `!cancelled() && a` dominates `success() && a`
+  {
+    const s1 = step({ name: "S1", run: "s1" });
+    const out1 = stepsYaml([
+      step.if(a)(s1),
+      step.if(always.and(a))(s1),
+    ]);
+    assertStringIncludes(
+      out1,
+      "- name: S1\n        if: always() && matrix.a == '1'\n        run: s1",
+    );
+
+    const s2 = step({ name: "S2", run: "s2" });
+    const out2 = stepsYaml([
+      step.if(a.and(success))(s2),
+      step.if(a.and(cancelled.not()))(s2),
+    ]);
+    assertStringIncludes(
+      out2,
+      "- name: S2\n        if: matrix.a == '1' && !cancelled()\n        run: s2",
+    );
+  }
+
+  // 7. step with status check in config.if does not inject contradictory success()
+  {
+    const onFail = step({ name: "OnFail", if: failure, run: "fail" });
+    const out = stepsYaml([
+      step.if(a)(onFail),
+      step.if(b.and(always))(onFail),
+    ]);
+    assertEquals(out.includes("success()"), false);
+    assertStringIncludes(
+      out,
+      "- name: OnFail\n        if: (matrix.a == '1' || (matrix.b == '1' && always())) && failure()\n        run: fail",
+    );
+  }
+
+  // 8. single user-written mixed-status expression is preserved verbatim
+  {
+    const s = step({ name: "S", run: "s" });
+    const out = stepsYaml([step.if(a.or(b.and(failure)))(s)]);
+    assertEquals(out.includes("success()"), false);
+    assertStringIncludes(
+      out,
+      "- name: S\n        if: matrix.a == '1' || (matrix.b == '1' && failure())\n        run: s",
+    );
+  }
+
+  // 9. status-bearing dependsOn edgeCond combines with non-status caller without
+  //    injecting contradictory success()
+  {
+    const dep = step({ name: "Dep", run: "dep" });
+    const out = stepsYaml([
+      step.if(a).dependsOn(step.if(failure)(dep))({ name: "Main", run: "m" }),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: Dep\n        if: matrix.a == '1' && failure()\n        run: dep",
+    );
+  }
+
+  // 10. nested-OR pruning simplifies `A || (B && (A || C))` -> `A || (B && C)`
+  //     (including `success() || (b && (success() || (c && always())))`) without
+  //     dropping the only status check or wrapper-only sources
+  {
+    const dep = step({ name: "Dep", run: "dep" });
+    const group = step.dependsOn(dep)(
+      { name: "Build", run: "build" },
+      step.if(c.and(always))({ name: "StartupOrder", run: "startup" }),
+    );
+    const out = stepsYaml([
+      step.if(a)(
+        step.dependsOn(dep)({ name: "Check", run: "check" }),
+        step.if(b)(group),
+      ),
+    ]);
+    assertStringIncludes(
+      out,
+      "- name: Dep\n        if: matrix.a == '1' && (success() || (matrix.b == '1' && matrix.c == '1' && always()))\n        run: dep",
+    );
+
+    // does not drop the only status check inside a nested OR
+    const sKeep = step({ name: "SKeep", run: "s" });
+    const keepOut = stepsYaml([
+      step.if(a.or(b.and(a.and(failure).or(c))))(sKeep),
+      step.if(a.or(b.and(a.and(failure).or(c))))(sKeep),
+    ]);
+    assertStringIncludes(keepOut, "failure()");
+
+    // preserves wrapper-only job source on a nested OR disjunct
+    const js = step({
+      id: "no_js",
+      run: "echo ok=1 >> $GITHUB_OUTPUT",
+      outputs: ["ok"],
+    });
+    const jSrc = job("no_j_src", {
+      runsOn: "ubuntu-latest",
+      steps: [js],
+      outputs: { ok: js.outputs.ok },
+    });
+    const wrappedSuccess = success.not().and(
+      new ExpressionValue(success.toExpression(), jSrc).not(),
+    ).not();
+    const sWrap = step({ name: "SWrap", run: "s" });
+    const wrapOut = workflow({
+      name: "test",
+      on: {},
+      jobs: [
+        jSrc,
+        job("j", {
+          runsOn: "ubuntu-latest",
+          steps: [
+            step.if(success)(sWrap),
+            step.if(b.and(wrappedSuccess.or(c.and(always))))(sWrap),
+          ],
+        }),
+      ],
+    }).toYamlString();
+    assertStringIncludes(wrapOut, "needs:\n      - no_j_src");
+  }
+
+  // 11. 3-bit status lattice OR-cover absorbs `((success() && a) || (b && failure())) && cyc.v`
+  {
+    const s = step({ id: "lat_s", name: "LatS", run: "s", outputs: ["s"] });
+    const cyc = step({
+      id: "lat_cyc",
+      name: "LatCyc",
+      if: s.outputs.s.equals("1"),
+      run: "cyc",
+      outputs: ["v"],
+    });
+    const out = stepsYaml([
+      step.if(always.and(a))(s),
+      step.if(b.and(failure))(s),
+      step.if(
+        success.and(a).or(b.and(failure)).and(cyc.outputs.v.equals("1")),
+      )(s),
+    ]);
+    assertEquals(out.includes("- name: LatCyc\n"), false);
+    assertEquals(out.includes("steps.lat_cyc.outputs.v"), false);
+  }
+});
+
+Deno.test("unconditional leaves vs unconditional dependsOn encounters unify isTrue() with unguarded steps", () => {
+  setup();
+  const a = expr("matrix.a").equals("1");
+  const b = expr("matrix.b").equals("1");
+  const always = conditions.status.always();
+  const failure = conditions.status.failure();
+  const cancelled = conditions.status.cancelled();
+
+  // 1. direct unconditional leaf (unguarded or isTrue()) blocks dependsOn and
+  //    condition-source status propagation in both declaration orders
+  for (
+    const makeLeaf of [
+      (s: Step<string>): StepLike => s,
+      (s: Step<string>): StepLike => step.if(conditions.isTrue())(s),
+    ]
+  ) {
+    const dep = step({ id: "h2_dep", name: "Dep", run: "dep", outputs: ["v"] });
+    const depCaller = step.dependsOn(dep).if(b.and(always))({
+      name: "Caller",
+      run: "call",
+    });
+    const condCaller = step.if(failure)({
+      name: "CondCaller",
+      if: dep.outputs.v.equals("1"),
+      run: "cond",
+    });
+    for (
+      const list of [
+        [makeLeaf(dep), depCaller, condCaller],
+        [depCaller, condCaller, makeLeaf(dep)],
+      ]
+    ) {
+      const out = stepsYaml(list);
+      assertStringIncludes(
+        out,
+        "- name: Dep\n        id: h2_dep\n        run: dep",
+      );
+    }
+  }
+
+  // 2. direct unconditional leaf (unguarded or isTrue()) paired with a direct
+  //    status-check leaf preserves the direct status check as `success() || failure()`
+  //    while still blocking dependsOn status propagation
+  for (
+    const makeLeaf of [
+      (s: Step<string>): StepLike => s,
+      (s: Step<string>): StepLike => step.if(conditions.isTrue())(s),
+    ]
+  ) {
+    const shared = step({ name: "Shared", run: "shared" });
+    const depCaller = step.dependsOn(shared).if(b.and(always))({
+      name: "DepCaller",
+      run: "dep",
+    });
+    const outFwd = stepsYaml([
+      makeLeaf(shared),
+      step.if(failure)(shared),
+      depCaller,
+    ]);
+    assertStringIncludes(
+      outFwd,
+      "- name: Shared\n        if: success() || failure()\n        run: shared",
+    );
+    const outRev = stepsYaml([
+      step.if(failure)(shared),
+      makeLeaf(shared),
+      depCaller,
+    ]);
+    assertStringIncludes(
+      outRev,
+      "- name: Shared\n        if: success() || failure()\n        run: shared",
+    );
+  }
+
+  // 3. unconditional dependsOn encounters (unguarded or isTrue(), grouped or
+  //    separate) preserve sibling status checks via `success() || ...` and omit
+  //    `if:` when no sibling carries a status check
+  for (
+    const buildItems of [
+      (dep: Step<string>) => [
+        step.dependsOn(dep)(
+          { name: "Build", run: "build" },
+          step.if(b.and(always))({ name: "Post", run: "post" }),
+        ),
+      ],
+      (dep: Step<string>) => [
+        step.if(conditions.isTrue()).dependsOn(dep)(
+          { name: "Build", run: "build" },
+          step.if(b.and(always))({ name: "Post", run: "post" }),
+        ),
+      ],
+      (dep: Step<string>) => [
+        step.dependsOn(dep)({ name: "Build", run: "build" }),
+        step.dependsOn(dep).if(b.and(always))({ name: "Post", run: "post" }),
+      ],
+      (dep: Step<string>) => [
+        step.dependsOn(dep).if(b.and(always))({ name: "Post", run: "post" }),
+        step.if(conditions.isTrue()).dependsOn(dep)({
+          name: "Build",
+          run: "build",
+        }),
+      ],
+    ]
+  ) {
+    const dep = step({ name: "Dep", run: "dep" });
+    const out = stepsYaml(buildItems(dep));
+    assertEquals(
+      out.includes(
+        "- name: Dep\n        if: success() || (matrix.b == '1' && always())\n        run: dep",
+      ) ||
+        out.includes(
+          "- name: Dep\n        if: (matrix.b == '1' && always()) || success()\n        run: dep",
+        ),
+      true,
+    );
+  }
+
+  // non-status unconditional dependsOn omits `if:` on dep
+  {
+    const dep = step({ name: "Dep", run: "dep" });
+    const out = stepsYaml([
+      step.if(conditions.isTrue()).dependsOn(dep)({ name: "A", run: "a" }),
+      step.if(b).dependsOn(dep)({ name: "B", run: "b" }),
+    ]);
+    assertStringIncludes(out, "- name: Dep\n        run: dep");
+  }
+
+  // 4. direct unconditional leaf paired with a direct status-check leaf blocks
+  //    dependsOn status-bearing step sources (no false cycle) while keeping
+  //    genuine direct status-leaf cycles detected
+  {
+    const s = step({ id: "ul_s", name: "UL_S", run: "s", outputs: ["s"] });
+    const depB = step({
+      id: "ul_b",
+      name: "UL_B",
+      if: s.outputs.s.equals("1"),
+      run: "b",
+      outputs: ["v"],
+    });
+    const caller = step({ name: "UL_A", run: "a" });
+    const items: StepLike[] = [
+      s,
+      step.if(cancelled)(s),
+      step.dependsOn(step.if(failure.and(depB.outputs.v.equals("1")))(s))(
+        caller,
+      ),
+      depB,
+    ];
+    for (const list of [items, [...items].reverse()]) {
+      const out = stepsYaml(list);
+      assertEquals(out.includes("steps.ul_b.outputs.v"), false);
+      assertStringIncludes(
+        out,
+        "- name: UL_S\n        id: ul_s\n        if: success() || cancelled()\n        run: s",
+      );
+      assertEquals(
+        out.indexOf("- name: UL_S\n") < out.indexOf("- name: UL_B\n"),
+        true,
+      );
+    }
+
+    // genuine cycle when the status-bearing step source is itself a direct leaf
+    // in either declaration order (including under multiple composite roots)
+    const s2 = step({ id: "ul2_s", name: "UL2_S", run: "s", outputs: ["s"] });
+    const depB2 = step({
+      id: "ul2_b",
+      name: "UL2_B",
+      if: s2.outputs.s.equals("1"),
+      run: "b",
+      outputs: ["v"],
+    });
+    const directCycleItems: StepLike[] = [
+      s2,
+      step.if(failure.and(depB2.outputs.v.equals("1")))(s2),
+      depB2,
+    ];
+    for (const list of [directCycleItems, [...directCycleItems].reverse()]) {
+      assertThrows(
+        () => stepsYaml(list),
+        Error,
+        "Cycle detected in step ordering",
+      );
+    }
+
+    // multiple unconditional composite roots retain `fromLeaf` across rebuilds
+    const s3 = step({ id: "ul3_s", name: "UL3_S", run: "s", outputs: ["s"] });
+    const depB3 = step({
+      id: "ul3_b",
+      name: "UL3_B",
+      if: s3.outputs.s.equals("1"),
+      run: "b",
+      outputs: ["v"],
+    });
+    const g1 = step(s3, { name: "UL3_G1", run: "g1" });
+    const g2 = step(s3, { name: "UL3_G2", run: "g2" });
+    const c3 = step({ name: "UL3_C", run: "c" });
+    const multiRootOut = stepsYaml([
+      g1,
+      g2,
+      step.if(cancelled)(s3),
+      step.dependsOn(step.if(failure.and(depB3.outputs.v.equals("1")))(s3))(c3),
+      depB3,
+    ]);
+    assertEquals(multiRootOut.includes("steps.ul3_b.outputs.v"), false);
+    assertStringIncludes(
+      multiRootOut,
+      "- name: UL3_S\n        id: ul3_s\n        if: success() || cancelled()\n        run: s",
+    );
+  }
+
+  // 5. absorption donor merging checks status-mask subsumption before copying
+  //    StepRef sources onto surviving status branches
+  {
+    const extra = step({ name: "Extra", run: "extra" });
+    const s = step({ id: "ms_s", name: "MS_S", run: "s", outputs: ["v"] });
+    const sRef = s.dependsOn(extra);
+    const target = step({ name: "MS_Target", run: "t" });
+    const x = expr("matrix.x").equals("1");
+    const out = stepsYaml([
+      step.if(failure.and(s.outputs.v.equals("1")))(target),
+      step.if(x)(target),
+      step.if(x.and(sRef.outputs.v.equals("1")))(target),
+    ]);
+    assertEquals(out.includes("- name: Extra\n"), false);
+  }
+
+  // 6. simplifyContextAndConfigIf preserves &&-level wrapper-only job sources
+  //    even when ctx orders the same terms differently
+  {
+    const jSrc = job("j_wrap_cfg_src", {
+      runsOn: "ubuntu-latest",
+      steps: [step({ id: "o", run: "echo 1", outputs: ["o"] })],
+      outputs: { o: expr("steps.o.outputs.o") },
+    });
+    const y = expr("matrix.y").equals("1");
+    const x = expr("matrix.x").equals("1");
+    const wrapped = a.and(y).not().and(
+      new ExpressionValue(a.and(y).toExpression(), jSrc).not(),
+    ).not();
+    const s = step({
+      name: "WrapCfgS",
+      if: wrapped.or(b.and(failure)),
+      run: "s",
+    });
+    const out = workflow({
+      name: "test",
+      on: {},
+      jobs: [
+        jSrc,
+        {
+          id: "j",
+          runsOn: "ubuntu-latest",
+          steps: [
+            step.if(y.and(a))(s),
+            step.if(y.and(a).and(x).and(always))(s),
+          ],
+        },
+      ],
+    }).toYamlString();
+    assertStringIncludes(out, "needs:\n      - j_wrap_cfg_src\n");
+  }
+
+  // 7. coversCondition requires STATUS_ALL (not STATUS_SUCCESS) for a bare
+  //    non-status disjunct inside a mixed-status need, and Phase-2 forwarding
+  //    does not synthesize phantom always() from mixed tautology + failure()
+  {
+    const c = step({ id: "ms_c", name: "MS_C", run: "c", outputs: ["c"] });
+    const d = step({ id: "ms_d", name: "MS_D", run: "d", outputs: ["d"] });
+    const mixedNeed = a.or(b.and(failure));
+    const dRef = step.if(c.outputs.c.equals("1"))(d);
+    const consumer = step({
+      id: "ms_cons",
+      name: "MS_Cons",
+      if: dRef.outputs.d.equals("1"),
+      run: "cons",
+    });
+    const holder = step({
+      id: "ms_hold",
+      name: "MS_Hold",
+      if: d.outputs.d.equals("1"),
+      run: "hold",
+    });
+    // separate `a` and `b && failure()` encounters evaluate as
+    // `(success() && a) || (b && failure())`, which does not cover `mixedNeed`
+    // on `failure() && a && !b` or `cancelled() && a`
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(a)(holder),
+          step.if(b.and(failure))(holder),
+          step.if(mixedNeed).dependsOn(consumer)(c),
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
+    // explicit `always() && a` + `b && failure()` covers `mixedNeed` cleanly
+    const coveredOut = stepsYaml([
+      step.if(a.and(always))(holder),
+      step.if(b.and(failure))(holder),
+      step.if(mixedNeed).dependsOn(consumer)(c),
+    ]);
+    assertEquals(coveredOut.includes("steps.ms_c.outputs.c"), false);
+    assertEquals(
+      coveredOut.indexOf("- name: MS_D\n") <
+          coveredOut.indexOf("- name: MS_Cons\n") &&
+        coveredOut.indexOf("- name: MS_Cons\n") <
+          coveredOut.indexOf("- name: MS_C\n"),
+      true,
+    );
+
+    // Phase-2 forwarded `[a, !a, b && failure()]` stays `success() || (b && failure())`
+    // rather than collapsing to `always()` and falsely absorbing `cancelled() && cyc.v`
+    const pA = step({ id: "pf_a", name: "PF_A", run: "a", outputs: ["a"] });
+    const pB = step({
+      id: "pf_b",
+      name: "PF_B",
+      if: pA.outputs.a.equals("1"),
+      run: "b",
+      outputs: ["b"],
+    });
+    const pMid = step({ id: "pf_mid", name: "PF_Mid", run: "m" });
+    assertThrows(
+      () =>
+        stepsYaml([
+          step.if(a).dependsOn(pA)(pMid),
+          step.if(a.not()).dependsOn(pA)(pMid),
+          step.if(b.and(failure)).dependsOn(pA)(pMid),
+          step.if(cancelled.and(pB.outputs.b.equals("1")))(pA),
+          pB,
+        ]),
+      Error,
+      "Cycle detected in step ordering",
+    );
   }
 });
